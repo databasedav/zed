@@ -5737,10 +5737,12 @@ impl AcpThread {
             match entry {
                 AgentThreadEntry::UserMessage(_) => return false,
                 AgentThreadEntry::ToolCall(call)
-                    if matches!(
-                        call.status(),
-                        ToolCallStatus::InProgress | ToolCallStatus::Pending
-                    ) =>
+                    if !call.is_subagent()
+                        && !call.is_background_task()
+                        && matches!(
+                            call.status(),
+                            ToolCallStatus::InProgress | ToolCallStatus::Pending
+                        ) =>
                 {
                     return true;
                 }
@@ -9014,6 +9016,7 @@ impl AcpThread {
                 entry,
                 AgentThreadEntry::ToolCall(call)
                     if !call.is_subagent()
+                        && !call.is_background_task()
                         && matches!(
                             call.status(),
                             ToolCallStatus::Pending
@@ -28891,6 +28894,166 @@ mod tests {
                     ttft_ms: Some(3_150),
                     summary_tokens: Some(3_210),
                 })
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_background_tasks_and_subagents_do_not_block_tool_telemetry(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [Path::new(path!("/test"))], cx).await;
+        let connection = Rc::new(FakeAgentConnection::new().on_user_message(
+            |_params, _thread, _cx| {
+                async move { futures::future::pending::<Result<acp_v1::PromptResponse>>().await }
+                    .boxed_local()
+            },
+        ));
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(project, PathList::new(&[Path::new(path!("/test"))]), cx)
+            })
+            .await
+            .expect("session");
+
+        let _send_task = thread.update(cx, |thread, cx| thread.send_raw("Run build", cx));
+        cx.run_until_parked();
+
+        // 1. A foreground `run_command` enters `ExecutingTools` telemetry.
+        let bg_cmd_id = acp_v1::ToolCallId::new("tc-cmd-1");
+        let mut cmd_meta = acp_v1::Meta::new();
+        cmd_meta.insert("tool_name".to_string(), serde_json::json!("run_command"));
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new(bg_cmd_id.clone(), "Run build")
+                            .kind(acp_v1::ToolKind::Execute)
+                            .status(acp_v1::ToolCallStatus::InProgress)
+                            .meta(cmd_meta),
+                    ),
+                    cx,
+                )
+                .expect("tool call");
+        });
+
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.status(), ThreadStatus::Generating);
+            assert!(thread.has_in_progress_tool_calls());
+            assert!(thread.has_active_tool_calls());
+            assert!(!thread.has_active_background_tasks());
+            assert_eq!(
+                thread.effective_live_telemetry().phase,
+                LiveStreamPhase::ExecutingTools
+            );
+        });
+
+        // 2. Once the command detaches and emits `background_task_info`, it moves
+        // out of blocking foreground tool telemetry while staying active in the shelf.
+        let mut bg_meta = acp_v1::Meta::new();
+        bg_meta.insert("tool_name".to_string(), serde_json::json!("run_command"));
+        bg_meta.insert(
+            BACKGROUND_TASK_INFO_META_KEY.to_string(),
+            serde_json::json!({
+                "kind": "command",
+                "task_id": "task-47761",
+                "label": "Run build",
+                "detail": "cargo build --release",
+                "started_at_ms": 1_700_000_000_000_u64,
+                "can_cancel": true,
+            }),
+        );
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCallUpdate(
+                        acp_v1::ToolCallUpdate::new(
+                            bg_cmd_id.clone(),
+                            acp_v1::ToolCallUpdateFields::new()
+                                .status(acp_v1::ToolCallStatus::InProgress),
+                        )
+                        .meta(bg_meta),
+                    ),
+                    cx,
+                )
+                .expect("bg promotion");
+        });
+
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.has_active_background_tasks());
+            assert!(!thread.has_in_progress_tool_calls());
+            assert!(!thread.has_active_tool_calls());
+            assert_eq!(
+                thread.effective_live_telemetry().phase,
+                LiveStreamPhase::AwaitingTtft
+            );
+        });
+
+        // 3. An in-progress subagent also does not force `ExecutingTools` even
+        // when reported live telemetry is `Idle`.
+        let mut sub_meta = acp_v1::Meta::new();
+        sub_meta.insert("tool_name".to_string(), serde_json::json!("spawn_agent"));
+        let mut idle_usage_meta = acp_v1::Meta::new();
+        idle_usage_meta.insert(
+            LIVE_TELEMETRY_META_KEY.to_string(),
+            serde_json::json!({ "phase": "idle" }),
+        );
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new(acp_v1::ToolCallId::new("tc-sub-1"), "Worker")
+                            .kind(acp_v1::ToolKind::Other)
+                            .status(acp_v1::ToolCallStatus::InProgress)
+                            .meta(sub_meta),
+                    ),
+                    cx,
+                )
+                .expect("subagent call");
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::UsageUpdate(
+                        acp_v1::UsageUpdate::new(1_000, 1_000_000).meta(idle_usage_meta),
+                    ),
+                    cx,
+                )
+                .expect("usage update");
+        });
+
+        thread.read_with(cx, |thread, _| {
+            assert!(!thread.has_in_progress_tool_calls());
+            assert!(!thread.has_active_tool_calls());
+            assert_eq!(
+                thread.effective_live_telemetry().phase,
+                LiveStreamPhase::Idle
+            );
+        });
+
+        // 4. A genuinely foreground tool call still triggers `ExecutingTools`.
+        let mut fg_meta = acp_v1::Meta::new();
+        fg_meta.insert("tool_name".to_string(), serde_json::json!("read_file"));
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new(acp_v1::ToolCallId::new("tc-fg-1"), "Read file")
+                            .kind(acp_v1::ToolKind::Read)
+                            .status(acp_v1::ToolCallStatus::InProgress)
+                            .meta(fg_meta),
+                    ),
+                    cx,
+                )
+                .expect("foreground tool call");
+        });
+
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.has_in_progress_tool_calls());
+            assert!(thread.has_active_tool_calls());
+            assert_eq!(
+                thread.effective_live_telemetry().phase,
+                LiveStreamPhase::ExecutingTools
             );
         });
     }
