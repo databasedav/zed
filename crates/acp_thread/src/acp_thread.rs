@@ -169,6 +169,9 @@ pub fn command_category_from_meta(meta: Option<&acp_v2::Meta>) -> Option<Command
 /// Key used in ACP ToolCall meta to store the session id and message indexes
 pub const SUBAGENT_SESSION_INFO_META_KEY: &str = "subagent_session_info";
 
+/// Key used in ACP ToolCall meta to store background command / scheduled timer metadata
+pub const BACKGROUND_TASK_INFO_META_KEY: &str = "background_task_info";
+
 pub const SANDBOX_AUTHORIZATION_META_KEY: &str = "sandbox_authorization";
 
 /// Stable `PermissionOption` ids for the sandbox-escalation approval prompt.
@@ -348,6 +351,74 @@ pub fn subagent_session_info_from_meta(meta: &Option<acp_v2::Meta>) -> Option<Su
     meta.as_ref()
         .and_then(|m| m.get(SUBAGENT_SESSION_INFO_META_KEY))
         .and_then(|v| serde_json::from_value(v.clone()).ok())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundTaskKind {
+    Command,
+    Timer,
+    Cron,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct BackgroundTaskInfo {
+    pub kind: BackgroundTaskKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_fire_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron_expression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timer_condition: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_daemon: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iterations_fired: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_iterations: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_cancel: bool,
+}
+
+/// Extracts structured background command / scheduled timer metadata from ACP ToolCall meta.
+pub fn background_task_info_from_meta(meta: &Option<acp_v2::Meta>) -> Option<BackgroundTaskInfo> {
+    let meta = meta.as_ref()?;
+    if let Some(value) = meta.get(BACKGROUND_TASK_INFO_META_KEY)
+        && let Ok(info) = serde_json::from_value::<BackgroundTaskInfo>(value.clone())
+    {
+        return Some(info);
+    }
+    let schedule_task_id = meta.get("schedule_task_id").and_then(|v| v.as_str())?;
+    if schedule_task_id.is_empty() {
+        return None;
+    }
+    let kind = if schedule_task_id.starts_with("cron-") {
+        BackgroundTaskKind::Cron
+    } else {
+        BackgroundTaskKind::Timer
+    };
+    Some(BackgroundTaskInfo {
+        kind,
+        task_id: Some(schedule_task_id.to_owned()),
+        label: None,
+        detail: None,
+        started_at_ms: None,
+        next_fire_at_ms: None,
+        cron_expression: None,
+        timer_condition: None,
+        is_daemon: false,
+        iterations_fired: None,
+        max_iterations: None,
+        can_cancel: true,
+    })
 }
 
 #[derive(Debug)]
@@ -1262,6 +1333,7 @@ pub struct ToolCall {
     advertises_cancel: bool,
     pub tool_name: Option<SharedString>,
     pub subagent_session_info: Option<SubagentSessionInfo>,
+    pub background_task_info: Option<BackgroundTaskInfo>,
     pub sandbox_authorization_details: Option<SandboxAuthorizationDetails>,
     pub sandbox_fallback_authorization_details: Option<SandboxFallbackAuthorizationDetails>,
     /// Why this terminal command ran without the OS sandbox even though
@@ -1515,6 +1587,7 @@ impl ToolCall {
         };
         let tool_name = name.clone().or_else(|| tool_name_from_meta(&meta));
         let subagent_session_info = subagent_session_info_from_meta(&meta);
+        let background_task_info = background_task_info_from_meta(&meta);
         let sandbox_authorization_details = sandbox_authorization_details_from_meta(&meta);
         let sandbox_fallback_authorization_details =
             sandbox_fallback_authorization_details_from_meta(&meta);
@@ -1551,6 +1624,7 @@ impl ToolCall {
                 .is_some_and(|capabilities| capabilities.cancel.is_some()),
             tool_name,
             subagent_session_info,
+            background_task_info,
             sandbox_authorization_details,
             sandbox_fallback_authorization_details,
             sandbox_not_applied,
@@ -1580,7 +1654,12 @@ impl ToolCall {
     /// Whether Zed may stop this tool call with `tool_call/cancel`: the agent advertises it
     /// and the tool call hasn't finished.
     pub fn can_cancel(&self) -> bool {
-        self.advertises_cancel
+        let advertises_cancel = self.advertises_cancel
+            || self
+                .background_task_info
+                .as_ref()
+                .is_some_and(|info| info.can_cancel);
+        advertises_cancel
             && matches!(
                 self.underlying_status(),
                 ToolCallStatus::Pending | ToolCallStatus::InProgress | ToolCallStatus::Paused
@@ -1722,6 +1801,9 @@ impl ToolCall {
                 if let Some(value) = subagent_session_info_from_meta(&meta) {
                     self.subagent_session_info = Some(value);
                 }
+                if let Some(value) = background_task_info_from_meta(&meta) {
+                    self.background_task_info = Some(value);
+                }
                 if let Some(value) = sandbox_authorization_details_from_meta(&meta) {
                     self.sandbox_authorization_details = Some(value);
                 }
@@ -1740,6 +1822,7 @@ impl ToolCall {
                 let meta_changed = MetadataUpdate::V2(meta).apply(&mut self.meta) || cleared;
                 if meta_changed {
                     self.subagent_session_info = subagent_session_info_from_meta(&self.meta);
+                    self.background_task_info = background_task_info_from_meta(&self.meta);
                     self.sandbox_authorization_details =
                         sandbox_authorization_details_from_meta(&self.meta);
                     self.sandbox_fallback_authorization_details =
@@ -1958,6 +2041,23 @@ impl ToolCall {
     pub fn is_subagent(&self) -> bool {
         self.tool_name.as_ref().is_some_and(|s| s == "spawn_agent")
             || self.subagent_session_info.is_some()
+    }
+
+    pub fn is_background_task(&self) -> bool {
+        self.background_task_info.is_some()
+    }
+
+    pub fn is_scheduled_task(&self) -> bool {
+        matches!(
+            self.background_task_info.as_ref().map(|info| info.kind),
+            Some(BackgroundTaskKind::Timer | BackgroundTaskKind::Cron)
+        )
+    }
+
+    pub fn is_daemon_background_task(&self) -> bool {
+        self.background_task_info
+            .as_ref()
+            .is_some_and(|info| info.is_daemon)
     }
 
     pub fn to_markdown(&self, cx: &App) -> String {
@@ -5443,13 +5543,13 @@ impl AcpThread {
             return;
         }
         if running {
-            let preserved_telemetry = self
-                .reported_live_telemetry
-                .clone()
-                .filter(|(telemetry, reported_at)| {
-                    telemetry.phase != LiveStreamPhase::Idle
-                        && reported_at.elapsed() < Duration::from_secs(10)
-                });
+            let preserved_telemetry =
+                self.reported_live_telemetry
+                    .clone()
+                    .filter(|(telemetry, reported_at)| {
+                        telemetry.phase != LiveStreamPhase::Idle
+                            && reported_at.elapsed() < Duration::from_secs(10)
+                    });
             let desired = if self.has_pending_turn_action() {
                 acp_v2::StateUpdate::RequiresAction(acp_v2::RequiresActionStateUpdate::new())
             } else {
@@ -7094,6 +7194,24 @@ impl AcpThread {
                             )
                 )
             })
+    }
+
+    pub fn has_active_background_tasks(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            matches!(
+                entry,
+                AgentThreadEntry::ToolCall(call)
+                    if !call.is_subagent()
+                        && call.is_background_task()
+                        && matches!(
+                            call.status(),
+                            ToolCallStatus::Pending
+                                | ToolCallStatus::WaitingForConfirmation
+                                | ToolCallStatus::InProgress
+                                | ToolCallStatus::Paused
+                        )
+            )
+        })
     }
 
     pub fn supports_subagent_messaging(
@@ -9210,7 +9328,9 @@ impl AcpThread {
         for (ix, entry) in self.entries.iter_mut().enumerate() {
             match entry {
                 AgentThreadEntry::ToolCall(call) => {
-                    if !cancel_subagents && call.is_subagent() {
+                    if (!cancel_subagents && (call.is_subagent() || call.is_scheduled_task()))
+                        || call.is_daemon_background_task()
+                    {
                         continue;
                     }
                     let cancel = matches!(
@@ -19474,7 +19594,10 @@ mod tests {
         });
         child.read_with(cx, |child, _| {
             assert_eq!(child.status(), ThreadStatus::Idle);
-            assert_eq!(child.effective_live_telemetry().phase, LiveStreamPhase::Idle);
+            assert_eq!(
+                child.effective_live_telemetry().phase,
+                LiveStreamPhase::Idle
+            );
         });
     }
 

@@ -1093,6 +1093,7 @@ mod test_support {
         next_close_responses: Arc<Mutex<VecDeque<oneshot::Receiver<Result<()>>>>>,
         set_title_calls: Arc<Mutex<Vec<(acp_v2::SessionId, SharedString)>>>,
         cancel_calls: Arc<Mutex<Vec<acp_v2::SessionId>>>,
+        cancel_tool_call_calls: Arc<Mutex<Vec<(acp_v2::SessionId, acp_v2::ToolCallId)>>>,
         shutdown_calls: Arc<AtomicUsize>,
         next_cancel_error: Arc<Mutex<Option<anyhow::Error>>>,
         supports_receipt_submissions: bool,
@@ -1147,6 +1148,7 @@ mod test_support {
                 next_close_responses: Default::default(),
                 set_title_calls: Default::default(),
                 cancel_calls: Default::default(),
+                cancel_tool_call_calls: Default::default(),
                 shutdown_calls: Default::default(),
                 next_cancel_error: Default::default(),
                 permission_requests: HashMap::default(),
@@ -1269,6 +1271,10 @@ mod test_support {
 
         pub fn take_cancel_calls(&self) -> Vec<acp_v2::SessionId> {
             std::mem::take(&mut *self.cancel_calls.lock())
+        }
+
+        pub fn take_cancel_tool_call_calls(&self) -> Vec<(acp_v2::SessionId, acp_v2::ToolCallId)> {
+            std::mem::take(&mut *self.cancel_tool_call_calls.lock())
         }
 
         pub fn set_next_cancel_error(&self, error: anyhow::Error) {
@@ -1667,6 +1673,18 @@ mod test_support {
                     .map_err(|_| anyhow::anyhow!("Prompt observer was released"))?;
             }
             Ok(())
+        }
+
+        fn cancel_tool_call(
+            &self,
+            session_id: &acp_v2::SessionId,
+            tool_call_id: &acp_v2::ToolCallId,
+            _cx: &mut App,
+        ) -> Task<Result<()>> {
+            self.cancel_tool_call_calls
+                .lock()
+                .push((session_id.clone(), tool_call_id.clone()));
+            Task::ready(Ok(()))
         }
 
         fn set_title(

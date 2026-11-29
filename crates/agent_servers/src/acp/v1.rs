@@ -143,6 +143,14 @@ struct ZedMessageSubagentNotification {
     interrupt: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcNotification)]
+#[notification(method = "_zed/cancel_tool_call")]
+#[serde(rename_all = "camelCase")]
+struct ZedCancelToolCallNotification {
+    session_id: acp::SessionId,
+    tool_call_id: acp::ToolCallId,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
 #[request(method = "_zed/truncate_session", response = ZedTruncateSessionResponse)]
 #[serde(rename_all = "camelCase")]
@@ -2329,6 +2337,23 @@ impl AgentConnection for AcpConnection {
             session.suppress_abort_err = true;
         }
         Ok(())
+    }
+
+    fn cancel_tool_call(
+        &self,
+        session_id: &acp_v2::SessionId,
+        tool_call_id: &acp_v2::ToolCallId,
+        _cx: &mut App,
+    ) -> Task<Result<()>> {
+        let params = ZedCancelToolCallNotification {
+            session_id: acp::SessionId::new(session_id.0.clone()),
+            tool_call_id: acp::ToolCallId::new(tool_call_id.0.clone()),
+        };
+        let result = self
+            .connection
+            .send_notification(params)
+            .map_err(map_acp_error);
+        Task::ready(result)
     }
 
     fn request_elicitations(&self) -> Option<Entity<ElicitationStore>> {
@@ -11028,6 +11053,21 @@ exit 7
                 "sessionId": "sub-1",
                 "message": "Focus on crates/agent_ui",
                 "interrupt": true,
+            })
+        );
+
+        let cancel_tc_notif = ZedCancelToolCallNotification {
+            session_id: acp::SessionId::new("sess-1"),
+            tool_call_id: acp::ToolCallId::new("tc-timer-3"),
+        };
+        assert_eq!(cancel_tc_notif.method(), "_zed/cancel_tool_call");
+        let untyped_cancel_tc = cancel_tc_notif.to_untyped_message().unwrap();
+        assert_eq!(untyped_cancel_tc.method, "_zed/cancel_tool_call");
+        assert_eq!(
+            untyped_cancel_tc.params,
+            serde_json::json!({
+                "sessionId": "sess-1",
+                "toolCallId": "tc-timer-3",
             })
         );
 

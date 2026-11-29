@@ -22877,6 +22877,185 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_background_tasks_activity_bar_drawer_and_controls(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+
+        let root_view = active_thread(&conversation_view, cx);
+        let root_thread = root_view.read_with(cx, |view, _| view.thread.clone());
+        let root_session_id = root_thread.read_with(cx, |thread, _| thread.session_id().clone());
+
+        assert!(
+            cx.debug_bounds("background-tasks-summary").is_none(),
+            "background tasks shelf should be hidden when no background tasks are active",
+        );
+        assert!(!root_thread.read_with(cx, |thread, _| thread.has_active_background_tasks()));
+
+        // A regular foreground `Execute` command without `background_task_info` must NOT appear.
+        cx.update(|_, cx| {
+            let fg_call = acp_v1::ToolCall::new("fg-cmd-1", "git status")
+                .kind(acp_v1::ToolKind::Execute)
+                .status(acp_v1::ToolCallStatus::InProgress);
+            connection.send_update(
+                root_session_id.clone(),
+                acp_v1::SessionUpdate::ToolCall(fg_call),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("background-tasks-summary").is_none(),
+            "foreground commands should not flicker the background tasks shelf",
+        );
+
+        // Emit a backgrounded command with `background_task_info`
+        let bg_cmd_meta = acp_v1::Meta::from_iter([(
+            acp_thread::BACKGROUND_TASK_INFO_META_KEY.into(),
+            serde_json::to_value(acp_thread::BackgroundTaskInfo {
+                kind: acp_thread::BackgroundTaskKind::Command,
+                task_id: Some("task-42".into()),
+                label: Some("Bootstrap nc_wave6_a2".into()),
+                detail: Some("colab run nc_wave6_a2 -- pip install nvdiffrast".into()),
+                started_at_ms: Some(1_700_000_000_000),
+                next_fire_at_ms: None,
+                cron_expression: None,
+                timer_condition: None,
+                is_daemon: false,
+                iterations_fired: None,
+                max_iterations: None,
+                can_cancel: true,
+            })
+            .expect("background command info should serialize"),
+        )]);
+        cx.update(|_, cx| {
+            let mut bg_call = acp_v1::ToolCall::new("tc-bg-42", "Bootstrap nc_wave6_a2")
+                .kind(acp_v1::ToolKind::Execute)
+                .status(acp_v1::ToolCallStatus::InProgress);
+            bg_call.meta = Some(bg_cmd_meta.clone());
+            connection.send_update(
+                root_session_id.clone(),
+                acp_v1::SessionUpdate::ToolCall(bg_call),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        assert!(root_thread.read_with(cx, |thread, _| thread.has_active_background_tasks()));
+        assert!(
+            cx.debug_bounds("background-tasks-summary").is_some(),
+            "background tasks summary bar should appear for a backgrounded command",
+        );
+        assert!(cx.debug_bounds("background-task-summary-scroll").is_some());
+        assert!(cx.debug_bounds("background-task-summary-stop").is_some());
+
+        // Subsequent streaming update without `background_task_info` must keep the task visible!
+        cx.update(|_, cx| {
+            let mut stream_update = acp_v1::ToolCallUpdate::new(
+                "tc-bg-42",
+                acp_v1::ToolCallUpdateFields::new().status(acp_v1::ToolCallStatus::InProgress),
+            );
+            stream_update.meta = Some(acp_v1::Meta::from_iter([(
+                "terminal_output".into(),
+                serde_json::json!({"terminal_id": "tc-bg-42", "data": "compiling...\n"}),
+            )]));
+            connection.send_update(
+                root_session_id.clone(),
+                acp_v1::SessionUpdate::ToolCallUpdate(stream_update),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("background-tasks-summary").is_some(),
+            "sticky background_task_info should survive terminal output updates",
+        );
+
+        // Add an active timer alongside the background command and expand the combined shelf
+        let timer_meta = acp_v1::Meta::from_iter([(
+            acp_thread::BACKGROUND_TASK_INFO_META_KEY.into(),
+            serde_json::to_value(acp_thread::BackgroundTaskInfo {
+                kind: acp_thread::BackgroundTaskKind::Timer,
+                task_id: Some("timer-3".into()),
+                label: Some("Check nc_wave6 Proof 2".into()),
+                detail: Some("Pull wave6_out.tar.gz and inspect Pass 1-3 contact sheets".into()),
+                started_at_ms: Some(1_700_000_000_000),
+                next_fire_at_ms: Some(4_102_444_800_000),
+                cron_expression: None,
+                timer_condition: None,
+                is_daemon: false,
+                iterations_fired: None,
+                max_iterations: None,
+                can_cancel: true,
+            })
+            .expect("timer info should serialize"),
+        )]);
+        cx.update(|_, cx| {
+            let mut timer_call = acp_v1::ToolCall::new("tc-timer-3", "Timer: Check nc_wave6")
+                .kind(acp_v1::ToolKind::Other)
+                .status(acp_v1::ToolCallStatus::InProgress);
+            timer_call.meta = Some(timer_meta.clone());
+            connection.send_update(
+                root_session_id.clone(),
+                acp_v1::SessionUpdate::ToolCall(timer_call),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let summary_bounds = cx
+            .debug_bounds("background-tasks-summary")
+            .expect("combined summary bar should be visible");
+        cx.simulate_click(summary_bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("background-task-row-task-42").is_some());
+        assert!(cx.debug_bounds("background-task-row-timer-3").is_some());
+
+        // Clicking Stop on `timer-3` sends `cancel_tool_call` for `tc-timer-3`
+        let stop_timer = cx
+            .debug_bounds("drawer-stop-background-task-timer-3")
+            .expect("timer row should render cancel button");
+        cx.simulate_click(stop_timer.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            connection.take_cancel_tool_call_calls(),
+            vec![(
+                root_session_id.clone(),
+                acp_v2::ToolCallId::new("tc-timer-3")
+            )]
+        );
+
+        // Completing both background tasks auto-hides the shelf
+        cx.update(|_, cx| {
+            for (call_id, meta, status) in [
+                ("tc-bg-42", bg_cmd_meta, acp_v1::ToolCallStatus::Completed),
+                ("tc-timer-3", timer_meta, acp_v1::ToolCallStatus::Failed),
+            ] {
+                let mut done = acp_v1::ToolCallUpdate::new(
+                    call_id,
+                    acp_v1::ToolCallUpdateFields::new().status(status),
+                );
+                done.meta = Some(meta);
+                connection.send_update(
+                    root_session_id.clone(),
+                    acp_v1::SessionUpdate::ToolCallUpdate(done),
+                    cx,
+                );
+            }
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("background-tasks-summary").is_none(),
+            "background tasks shelf should auto-hide once all background tasks finish",
+        );
+        assert!(!root_thread.read_with(cx, |thread, _| thread.has_active_background_tasks()));
+    }
+
+    #[gpui::test]
     async fn test_subagent_tile_messaging_steer_interrupt_and_fullscreen(cx: &mut TestAppContext) {
         init_test(cx);
         let connection = StubAgentConnection::new()

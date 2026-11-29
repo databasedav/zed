@@ -803,6 +803,7 @@ pub struct ThreadView {
     acknowledged_confusable_warnings: HashSet<acp_v2::ToolCallId>,
     pub subagent_scroll_handles: RefCell<HashMap<acp_v2::SessionId, ScrollHandle>>,
     pub running_subagents_expanded: bool,
+    pub background_tasks_expanded: bool,
     subagent_composers: HashMap<acp_v2::SessionId, SubagentComposerState>,
     pub edits_expanded: bool,
     pub plan_expanded: bool,
@@ -823,6 +824,7 @@ pub struct ThreadView {
     elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
     pub _cancel_task: Option<Task<()>>,
     _auxiliary_timer_task: Option<Task<()>>,
+    _background_tasks_timer_task: Option<Task<()>>,
     _save_task: Option<Task<()>>,
     _draft_resolve_task: Option<Task<()>>,
     _sandbox_status_refresh_task: Option<Task<()>>,
@@ -894,6 +896,19 @@ struct RunningSubagentItem {
     can_message: bool,
     subagent_thread: Option<Entity<AcpThread>>,
     subagent_view: Option<Entity<ThreadView>>,
+}
+
+struct BackgroundTaskItem {
+    tool_call_id: acp_v2::ToolCallId,
+    entry_index: usize,
+    kind: acp_thread::BackgroundTaskKind,
+    task_id: Option<SharedString>,
+    label: SharedString,
+    detail: Option<SharedString>,
+    started_at_ms: Option<u64>,
+    next_fire_at_ms: Option<u64>,
+    metadata_badge: Option<SharedString>,
+    can_cancel: bool,
 }
 
 #[derive(Default)]
@@ -1111,7 +1126,10 @@ impl ThreadView {
         let session_id = thread.read(cx).session_id().clone();
         let parent_session_id = thread.read(cx).parent_session_id().cloned();
 
-        subscriptions.push(cx.observe(&thread, |_, _, cx| cx.notify()));
+        subscriptions.push(cx.observe(&thread, |this, _, cx| {
+            this.sync_background_tasks_timer(cx);
+            cx.notify();
+        }));
         subscriptions.push(cx.observe(&conversation, |_, _, cx| cx.notify()));
         subscriptions.push(cx.subscribe(&thread, |this, _, event, cx| {
             if matches!(
@@ -1411,6 +1429,7 @@ impl ThreadView {
             acknowledged_confusable_warnings: HashSet::default(),
             subagent_scroll_handles: RefCell::new(HashMap::default()),
             running_subagents_expanded: false,
+            background_tasks_expanded: false,
             subagent_composers: HashMap::default(),
             edits_expanded: false,
             plan_expanded: false,
@@ -1430,6 +1449,7 @@ impl ThreadView {
             elicitation_form_states: HashMap::default(),
             _cancel_task: None,
             _auxiliary_timer_task: None,
+            _background_tasks_timer_task: None,
             _save_task: None,
             _draft_resolve_task: None,
             _sandbox_status_refresh_task: None,
@@ -1458,6 +1478,7 @@ impl ThreadView {
 
         this.sync_reported_activity(cx);
         this.sync_generating_indicator(cx);
+        this.sync_background_tasks_timer(cx);
         this.sync_editor_mode(cx);
         this.sync_existing_elicitation_states(window, cx);
         let list_state_for_scroll = this.list_state.clone();
@@ -4437,6 +4458,8 @@ impl ThreadView {
         let queue_is_empty = !self.has_queued_messages();
         let running_subagents = self.collect_running_subagents(cx);
         let has_running_subagents = !running_subagents.is_empty();
+        let background_tasks = self.collect_background_tasks(cx);
+        let has_background_tasks = !background_tasks.is_empty();
 
         let awaiting_permission = self
             .render_main_agent_awaiting_permission(window, cx)
@@ -4459,6 +4482,7 @@ impl ThreadView {
             && queue_is_empty
             && !has_awaiting_permission
             && !has_running_subagents
+            && !has_background_tasks
         {
             return None;
         }
@@ -4471,6 +4495,7 @@ impl ThreadView {
         let pending_edits = false;
 
         let running_subagents_expanded = self.running_subagents_expanded;
+        let background_tasks_expanded = self.background_tasks_expanded;
         let plan_expanded = self.plan_expanded;
         let edits_expanded = self.edits_expanded;
         let queue_expanded = self.queue_expanded;
@@ -4507,6 +4532,7 @@ impl ThreadView {
                     .when(
                         has_awaiting_permission
                             && (has_running_subagents
+                                || has_background_tasks
                                 || has_plan
                                 || has_visible_edits
                                 || !queue_is_empty),
@@ -4517,6 +4543,20 @@ impl ThreadView {
                             .when(running_subagents_expanded, |parent| {
                                 parent.child(
                                     self.render_running_subagents_entries(&running_subagents, cx),
+                                )
+                            })
+                            .when(
+                                has_background_tasks || has_plan || has_visible_edits,
+                                |this| {
+                                    this.child(Divider::horizontal().color(DividerColor::Border))
+                                },
+                            )
+                    })
+                    .when(has_background_tasks, |this| {
+                        this.child(self.render_background_tasks_summary(&background_tasks, cx))
+                            .when(background_tasks_expanded, |parent| {
+                                parent.child(
+                                    self.render_background_tasks_entries(&background_tasks, cx),
                                 )
                             })
                             .when(has_plan || has_visible_edits, |this| {
@@ -4551,7 +4591,10 @@ impl ThreadView {
                     })
                     .when(!queue_is_empty, |this| {
                         this.when(
-                            has_running_subagents || has_plan || has_visible_edits,
+                            has_running_subagents
+                                || has_background_tasks
+                                || has_plan
+                                || has_visible_edits,
                             |this| this.child(Divider::horizontal().color(DividerColor::Border)),
                         )
                         .child(self.render_message_queue_summary(window, cx))
@@ -5273,6 +5316,96 @@ impl ThreadView {
         }
 
         by_session.into_values().collect()
+    }
+
+    fn sync_background_tasks_timer(&mut self, cx: &mut Context<Self>) {
+        let has_active = self.thread.read(cx).has_active_background_tasks();
+        if has_active {
+            if self._background_tasks_timer_task.is_none() {
+                self._background_tasks_timer_task = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        let keep_running = this
+                            .update(cx, |this, cx| {
+                                if this.thread.read(cx).has_active_background_tasks() {
+                                    cx.notify();
+                                    true
+                                } else {
+                                    this._background_tasks_timer_task = None;
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if !keep_running {
+                            break;
+                        }
+                    }
+                }));
+            }
+        } else {
+            self._background_tasks_timer_task = None;
+        }
+    }
+
+    fn collect_background_tasks(&self, cx: &App) -> Vec<BackgroundTaskItem> {
+        let thread = self.thread.read(cx);
+        let mut items = Vec::new();
+
+        for (entry_index, entry) in thread.entries().iter().enumerate() {
+            let AgentThreadEntry::ToolCall(tool_call) = entry else {
+                continue;
+            };
+            if tool_call.is_subagent() {
+                continue;
+            }
+            let Some(info) = tool_call.background_task_info.as_ref() else {
+                continue;
+            };
+            if !matches!(
+                tool_call.status(),
+                ToolCallStatus::Pending
+                    | ToolCallStatus::WaitingForConfirmation
+                    | ToolCallStatus::InProgress
+                    | ToolCallStatus::Paused
+            ) {
+                continue;
+            }
+            let label = info
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(SharedString::new)
+                .unwrap_or_else(|| {
+                    SharedString::from(tool_call.label.read(cx).source().trim().to_owned())
+                });
+            let detail = info
+                .detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && *value != label.as_ref())
+                .map(SharedString::new);
+            let metadata_badge = format_background_task_badges(info).map(SharedString::from);
+
+            items.push(BackgroundTaskItem {
+                tool_call_id: tool_call.id.clone(),
+                entry_index,
+                kind: info.kind,
+                task_id: info
+                    .task_id
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .map(SharedString::new),
+                label,
+                detail,
+                started_at_ms: info.started_at_ms,
+                next_fire_at_ms: info.next_fire_at_ms,
+                metadata_badge,
+                can_cancel: tool_call.can_cancel(),
+            });
+        }
+
+        items
     }
 
     fn scroll_icon_for_entry(&self, entry_index: usize) -> IconName {
@@ -6152,6 +6285,336 @@ impl ThreadView {
                             .child(Divider::horizontal().color(DividerColor::BorderVariant))
                             .child(composer_row)
                     })
+            }))
+            .into_any_element()
+    }
+
+    fn render_background_tasks_summary(
+        &self,
+        background_tasks: &[BackgroundTaskItem],
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let count = background_tasks.len();
+        let expanded = self.background_tasks_expanded;
+        let single_item = (count == 1).then(|| background_tasks.first()).flatten();
+        let now_ms = current_unix_millis();
+        let has_running_command = background_tasks
+            .iter()
+            .any(|item| item.kind == acp_thread::BackgroundTaskKind::Command);
+        let (summary_heading, summary_breakdown) =
+            format_background_tasks_summary_labels(background_tasks);
+
+        h_flex()
+            .p_1()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .justify_between()
+            .when(expanded, |this| {
+                this.border_b_1().border_color(cx.theme().colors().border)
+            })
+            .child(
+                h_flex()
+                    .id("background-tasks-summary")
+                    .debug_selector(|| "background-tasks-summary".into())
+                    .cursor_pointer()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(Disclosure::new("background-tasks-disclosure", expanded))
+                    .map(|this| {
+                        if let Some(first) = single_item {
+                            this.child(render_background_task_kind_icon(first.kind))
+                                .child(
+                                    Label::new(background_task_singular_heading(first.kind))
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                )
+                                .child(
+                                    Label::new("•")
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Disabled),
+                                )
+                                .when_some(first.task_id.clone(), |row, task_id| {
+                                    row.child(
+                                        Label::new(task_id)
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted),
+                                    )
+                                })
+                                .child(
+                                    Label::new(first.label.clone())
+                                        .size(LabelSize::Small)
+                                        .truncate(),
+                                )
+                                .when_some(
+                                    format_background_task_timing(first, now_ms),
+                                    |row, timing| {
+                                        row.child(
+                                            Label::new(timing)
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Muted),
+                                        )
+                                    },
+                                )
+                        } else {
+                            this.child(if has_running_command {
+                                SpinnerLabel::new()
+                                    .size(LabelSize::Small)
+                                    .into_any_element()
+                            } else {
+                                Icon::new(IconName::CountdownTimer)
+                                    .size(IconSize::Small)
+                                    .color(Color::Accent)
+                                    .into_any_element()
+                            })
+                            .child(
+                                Label::new(summary_heading)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .when_some(
+                                summary_breakdown,
+                                |row, breakdown| {
+                                    row.child(
+                                        Label::new("•")
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Disabled),
+                                    )
+                                    .child(
+                                        Label::new(breakdown)
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted)
+                                            .truncate(),
+                                    )
+                                },
+                            )
+                        }
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.background_tasks_expanded = !this.background_tasks_expanded;
+                        cx.notify();
+                    })),
+            )
+            .when(!expanded, |this| {
+                this.when_some(single_item, |this, first| {
+                    let entry_index = first.entry_index;
+                    let scroll_icon = self.scroll_icon_for_entry(entry_index);
+                    let tool_call_id = first.tool_call_id.clone();
+                    let can_cancel = first.can_cancel;
+                    let cancel_tooltip = background_task_cancel_tooltip(first.kind);
+
+                    this.child(
+                        h_flex()
+                            .gap_1()
+                            .flex_none()
+                            .child(
+                                div()
+                                    .debug_selector(|| "background-task-summary-scroll".into())
+                                    .child(
+                                        IconButton::new(
+                                            "background-task-summary-scroll",
+                                            scroll_icon,
+                                        )
+                                        .icon_size(IconSize::Small)
+                                        .tooltip(Tooltip::text("Scroll to Background Task"))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.list_state.scroll_to(ListOffset {
+                                                    item_ix: entry_index,
+                                                    offset_in_item: px(0.0),
+                                                });
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .when(can_cancel, |actions| {
+                                actions.child(
+                                    div()
+                                        .debug_selector(|| "background-task-summary-stop".into())
+                                        .child(
+                                            IconButton::new(
+                                                "background-task-summary-stop",
+                                                IconName::Stop,
+                                            )
+                                            .icon_size(IconSize::Small)
+                                            .icon_color(Color::Error)
+                                            .tooltip(Tooltip::text(cancel_tooltip))
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.cancel_tool_call(tool_call_id.clone(), cx);
+                                                }),
+                                            ),
+                                        ),
+                                )
+                            }),
+                    )
+                })
+            })
+            .into_any_element()
+    }
+
+    fn render_background_tasks_entries(
+        &self,
+        background_tasks: &[BackgroundTaskItem],
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let total = background_tasks.len();
+        let editor_bg_color = cx.theme().colors().editor_background;
+        let now_ms = current_unix_millis();
+
+        v_flex()
+            .id("background_tasks_list")
+            .max_h_56()
+            .overflow_y_scroll()
+            .children(background_tasks.iter().enumerate().map(|(index, item)| {
+                let is_last = index + 1 == total;
+                let entry_index = item.entry_index;
+                let scroll_icon = self.scroll_icon_for_entry(entry_index);
+                let selector_key = item
+                    .task_id
+                    .as_deref()
+                    .unwrap_or(item.tool_call_id.0.as_ref());
+                let row_selector = format!("background-task-row-{selector_key}");
+                let scroll_selector = format!("drawer-scroll-background-task-{selector_key}");
+                let stop_selector = format!("drawer-stop-background-task-{selector_key}");
+                let tool_call_id_for_stop = item.tool_call_id.clone();
+                let can_cancel = item.can_cancel;
+                let cancel_tooltip = background_task_cancel_tooltip(item.kind);
+                let timing_text = format_background_task_timing(item, now_ms);
+
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .bg(editor_bg_color)
+                    .when(!is_last, |container| {
+                        container
+                            .border_b_1()
+                            .border_color(cx.theme().colors().border)
+                    })
+                    .child(
+                        h_flex()
+                            .id(("background-task-row", index))
+                            .debug_selector(move || row_selector)
+                            .p_1p5()
+                            .pl_2()
+                            .w_full()
+                            .min_w_0()
+                            .gap_1p5()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                v_flex()
+                                    .id(("background-task-jump", index))
+                                    .cursor_pointer()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .rounded_xs()
+                                    .hover(|style| style.bg(cx.theme().colors().element_hover))
+                                    .tooltip(Tooltip::text("Scroll to Background Task"))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(render_background_task_kind_icon(item.kind))
+                                            .when_some(item.task_id.clone(), |row, task_id| {
+                                                row.child(
+                                                    Label::new(task_id)
+                                                        .size(LabelSize::XSmall)
+                                                        .color(Color::Muted),
+                                                )
+                                            })
+                                            .child(
+                                                Label::new(item.label.clone())
+                                                    .size(LabelSize::Small)
+                                                    .truncate(),
+                                            )
+                                            .when_some(
+                                                item.metadata_badge.clone(),
+                                                |row, badge| {
+                                                    row.child(
+                                                        Label::new(badge)
+                                                            .size(LabelSize::XSmall)
+                                                            .color(Color::Muted)
+                                                            .truncate(),
+                                                    )
+                                                },
+                                            ),
+                                    )
+                                    .when_some(item.detail.clone(), |col, detail| {
+                                        col.child(
+                                            div().pl_5().min_w_0().child(
+                                                Label::new(detail)
+                                                    .size(LabelSize::XSmall)
+                                                    .color(Color::Muted)
+                                                    .truncate(),
+                                            ),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.list_state.scroll_to(ListOffset {
+                                            item_ix: entry_index,
+                                            offset_in_item: px(0.0),
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .flex_none()
+                                    .items_center()
+                                    .when_some(timing_text, |actions, timing| {
+                                        actions.child(
+                                            Label::new(timing)
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Muted),
+                                        )
+                                    })
+                                    .child(
+                                        div().debug_selector(move || scroll_selector).child(
+                                            IconButton::new(
+                                                ("drawer-scroll-background-task", index),
+                                                scroll_icon,
+                                            )
+                                            .icon_size(IconSize::Small)
+                                            .tooltip(Tooltip::text("Scroll to Background Task"))
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.list_state.scroll_to(ListOffset {
+                                                        item_ix: entry_index,
+                                                        offset_in_item: px(0.0),
+                                                    });
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        ),
+                                    )
+                                    .when(can_cancel, |actions| {
+                                        actions.child(
+                                            div().debug_selector(move || stop_selector).child(
+                                                IconButton::new(
+                                                    ("drawer-stop-background-task", index),
+                                                    IconName::Stop,
+                                                )
+                                                .icon_size(IconSize::Small)
+                                                .icon_color(Color::Error)
+                                                .tooltip(Tooltip::text(cancel_tooltip))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.cancel_tool_call(
+                                                        tool_call_id_for_stop.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                            ),
+                                        )
+                                    }),
+                            ),
+                    )
             }))
             .into_any_element()
     }
@@ -15983,7 +16446,10 @@ impl ThreadView {
             .collect();
 
         let show_live_generating = state.status == SubagentStatus::Running
-            && state.entries.as_ref().is_none_or(|entries| entries.end.is_none())
+            && state
+                .entries
+                .as_ref()
+                .is_none_or(|entries| entries.end.is_none())
             && subagent_view.is_effectively_generating(cx);
         let generating_indicator = show_live_generating.then(|| {
             let confirmation = subagent_view.thread.read(cx).is_waiting_for_confirmation();
@@ -17996,6 +18462,189 @@ fn strip_leading_command(text: &str, command_name: &str) -> String {
         .unwrap_or_else(|| trimmed.to_string())
 }
 
+fn current_unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn render_background_task_kind_icon(kind: acp_thread::BackgroundTaskKind) -> AnyElement {
+    match kind {
+        acp_thread::BackgroundTaskKind::Command => h_flex()
+            .gap_1()
+            .items_center()
+            .child(SpinnerLabel::new().size(LabelSize::Small))
+            .child(
+                Icon::new(IconName::ToolTerminal)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .into_any_element(),
+        acp_thread::BackgroundTaskKind::Timer => Icon::new(IconName::CountdownTimer)
+            .size(IconSize::Small)
+            .color(Color::Accent)
+            .into_any_element(),
+        acp_thread::BackgroundTaskKind::Cron => Icon::new(IconName::HistoryRerun)
+            .size(IconSize::Small)
+            .color(Color::Accent)
+            .into_any_element(),
+    }
+}
+
+fn background_task_singular_heading(kind: acp_thread::BackgroundTaskKind) -> &'static str {
+    match kind {
+        acp_thread::BackgroundTaskKind::Command => "1 Background Command",
+        acp_thread::BackgroundTaskKind::Timer => "1 Active Timer",
+        acp_thread::BackgroundTaskKind::Cron => "1 Active Cron",
+    }
+}
+
+fn background_task_cancel_tooltip(kind: acp_thread::BackgroundTaskKind) -> &'static str {
+    match kind {
+        acp_thread::BackgroundTaskKind::Command => "Stop Background Command",
+        acp_thread::BackgroundTaskKind::Timer => "Cancel Timer",
+        acp_thread::BackgroundTaskKind::Cron => "Cancel Cron",
+    }
+}
+
+fn format_background_task_duration(total_seconds: u64) -> String {
+    if total_seconds < 60 {
+        format!("{total_seconds}s")
+    } else if total_seconds < 3600 {
+        let minutes = total_seconds / 60;
+        let seconds = total_seconds % 60;
+        format!("{minutes}m {seconds:02}s")
+    } else {
+        let hours = total_seconds / 3600;
+        let minutes = (total_seconds % 3600) / 60;
+        format!("{hours}h {minutes:02}m")
+    }
+}
+
+fn format_background_task_timing(item: &BackgroundTaskItem, now_ms: u64) -> Option<String> {
+    match item.kind {
+        acp_thread::BackgroundTaskKind::Command => {
+            let started_at_ms = item.started_at_ms?;
+            let elapsed_seconds = now_ms.saturating_sub(started_at_ms) / 1000;
+            Some(format_background_task_duration(elapsed_seconds))
+        }
+        acp_thread::BackgroundTaskKind::Timer | acp_thread::BackgroundTaskKind::Cron => {
+            let next_fire_at_ms = item.next_fire_at_ms?;
+            let wall_clock = i64::try_from(next_fire_at_ms)
+                .ok()
+                .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+                .map(|utc| {
+                    utc.with_timezone(&chrono::Local)
+                        .format("%H:%M:%S")
+                        .to_string()
+                });
+            let remaining_ms = next_fire_at_ms.saturating_sub(now_ms);
+            let countdown = if remaining_ms == 0 {
+                "firing…".to_string()
+            } else {
+                let remaining_seconds = remaining_ms.div_ceil(1000);
+                let prefix = if item.kind == acp_thread::BackgroundTaskKind::Cron {
+                    "next"
+                } else {
+                    "in"
+                };
+                format!(
+                    "{prefix} {}",
+                    format_background_task_duration(remaining_seconds)
+                )
+            };
+            Some(match wall_clock {
+                Some(clock) if remaining_ms > 0 => format!("{countdown} · {clock}"),
+                _ => countdown,
+            })
+        }
+    }
+}
+
+fn format_background_task_badges(info: &acp_thread::BackgroundTaskInfo) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(expression) = info.cron_expression.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(expression.to_string());
+    }
+    if let (Some(fired), Some(max)) = (info.iterations_fired, info.max_iterations) {
+        parts.push(format!("{fired}/{max}"));
+    } else if let Some(fired) = info.iterations_fired
+        && fired > 0
+    {
+        parts.push(format!("{fired}x"));
+    }
+    if info.is_daemon {
+        parts.push("daemon".to_string());
+    }
+    if let Some(condition) = info
+        .timer_condition
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "never")
+    {
+        parts.push(format!("until {condition}"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn format_background_tasks_summary_labels(
+    items: &[BackgroundTaskItem],
+) -> (String, Option<String>) {
+    let total = items.len();
+    let command_count = items
+        .iter()
+        .filter(|item| item.kind == acp_thread::BackgroundTaskKind::Command)
+        .count();
+    let timer_count = items
+        .iter()
+        .filter(|item| item.kind == acp_thread::BackgroundTaskKind::Timer)
+        .count();
+    let cron_count = items
+        .iter()
+        .filter(|item| item.kind == acp_thread::BackgroundTaskKind::Cron)
+        .count();
+
+    if command_count == total {
+        return (format!("{total} Background Commands"), None);
+    }
+    if timer_count == total {
+        return (format!("{total} Active Timers"), None);
+    }
+    if cron_count == total {
+        return (format!("{total} Active Crons"), None);
+    }
+
+    let mut breakdown_parts = Vec::new();
+    if command_count > 0 {
+        breakdown_parts.push(if command_count == 1 {
+            "1 command".to_string()
+        } else {
+            format!("{command_count} commands")
+        });
+    }
+    if timer_count > 0 {
+        breakdown_parts.push(if timer_count == 1 {
+            "1 timer".to_string()
+        } else {
+            format!("{timer_count} timers")
+        });
+    }
+    if cron_count > 0 {
+        breakdown_parts.push(if cron_count == 1 {
+            "1 cron".to_string()
+        } else {
+            format!("{cron_count} crons")
+        });
+    }
+
+    let heading = if command_count == 0 {
+        format!("{total} Scheduled Tasks")
+    } else {
+        format!("{total} Background Tasks")
+    };
+    (heading, Some(breakdown_parts.join(", ")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -18005,6 +18654,77 @@ mod tests {
     use project::{FakeFs, Project};
     use serde_json::json;
     use settings::{SettingsStore, SplicingVec};
+
+    #[test]
+    fn test_background_task_formatting_helpers() {
+        assert_eq!(format_background_task_duration(5), "5s");
+        assert_eq!(format_background_task_duration(322), "5m 22s");
+        assert_eq!(format_background_task_duration(3725), "1h 02m");
+
+        let command_item = BackgroundTaskItem {
+            tool_call_id: acp_v2::ToolCallId::new("tc-cmd"),
+            entry_index: 0,
+            kind: acp_thread::BackgroundTaskKind::Command,
+            task_id: Some("task-42".into()),
+            label: "Bootstrap nc_wave6_a2".into(),
+            detail: Some("colab run nc_wave6_a2".into()),
+            started_at_ms: Some(1_700_000_000_000),
+            next_fire_at_ms: None,
+            metadata_badge: None,
+            can_cancel: true,
+        };
+        assert_eq!(
+            format_background_task_timing(&command_item, 1_700_000_258_000).as_deref(),
+            Some("4m 18s")
+        );
+
+        let timer_item = BackgroundTaskItem {
+            tool_call_id: acp_v2::ToolCallId::new("tc-timer"),
+            entry_index: 1,
+            kind: acp_thread::BackgroundTaskKind::Timer,
+            task_id: Some("timer-3".into()),
+            label: "Check Proof 2".into(),
+            detail: None,
+            started_at_ms: None,
+            next_fire_at_ms: Some(1_700_000_330_000),
+            metadata_badge: None,
+            can_cancel: true,
+        };
+        let timing = format_background_task_timing(&timer_item, 1_700_000_000_000)
+            .expect("timer timing should format");
+        assert!(
+            timing.starts_with("in 5m 30s · "),
+            "unexpected timing: {timing}"
+        );
+        assert_eq!(
+            format_background_task_timing(&timer_item, 1_700_000_335_000).as_deref(),
+            Some("firing…")
+        );
+
+        let cron_info = acp_thread::BackgroundTaskInfo {
+            kind: acp_thread::BackgroundTaskKind::Cron,
+            task_id: Some("cron-1".into()),
+            label: Some("Poll queue".into()),
+            detail: None,
+            started_at_ms: None,
+            next_fire_at_ms: None,
+            cron_expression: Some("*/5 * * * *".into()),
+            timer_condition: None,
+            is_daemon: true,
+            iterations_fired: Some(2),
+            max_iterations: Some(10),
+            can_cancel: true,
+        };
+        assert_eq!(
+            format_background_task_badges(&cron_info).as_deref(),
+            Some("*/5 * * * * · 2/10 · daemon")
+        );
+
+        let (heading, breakdown) =
+            format_background_tasks_summary_labels(&[command_item, timer_item]);
+        assert_eq!(heading, "2 Background Tasks");
+        assert_eq!(breakdown.as_deref(), Some("1 command, 1 timer"));
+    }
     use std::{
         path::Path,
         sync::{Arc, Once},
