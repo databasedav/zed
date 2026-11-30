@@ -8,7 +8,7 @@ use super::{
 };
 use acp_thread::{
     AgentConnection, AgentSessionInfo, AgentSessionList, AgentSessionListRequest,
-    AgentSessionListResponse, ElicitationStore,
+    AgentSessionListResponse, ElicitationStore, StreamingLoadSession,
 };
 use action_log::ActionLog;
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
@@ -53,6 +53,20 @@ pub const GEMINI_TERMINAL_AUTH_METHOD_ID: &str = "spawn-gemini-cli";
 const PARAMETERIZED_MODEL_PICKER_META_KEY: &str = "parameterizedModelPicker";
 const ZED_TRUNCATE_SESSION_META_KEY: &str = "zed_truncate_session";
 const ZED_USER_MESSAGE_ID_META_KEY: &str = "zed_user_message_id";
+
+fn shared_session_error(error: Arc<anyhow::Error>) -> anyhow::Error {
+    if let Some(protocol_error) = error.downcast_ref::<agent_client_protocol::Error>() {
+        map_acp_error(protocol_error.clone())
+    } else if let Some(protocol_error) = error.downcast_ref::<acp::Error>() {
+        anyhow::Error::from(protocol_error.clone())
+    } else if let Some(protocol_error) = error.downcast_ref::<acp_v2::Error>() {
+        anyhow::Error::from(protocol_error.clone())
+    } else if let Some(auth_required) = acp_thread::AuthRequired::from_error(&error) {
+        anyhow::Error::from(auth_required)
+    } else {
+        anyhow!(error)
+    }
+}
 const ZED_VALIDATE_TYPST_META_KEY: &str = "zed_validate_typst";
 const ZED_NATIVE_SUBAGENTS_META_KEY: &str = "zed_native_subagents";
 const ZED_THREAD_HISTORY_META_KEY: &str = "zed_thread_history";
@@ -1291,6 +1305,40 @@ impl AcpConnection {
         + 'static,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
+        let streaming = self.open_or_create_session_streaming(
+            session_id,
+            project,
+            work_dirs,
+            title,
+            replays_history,
+            rpc_call,
+            cx,
+        );
+        cx.foreground_executor().spawn(async move {
+            let StreamingLoadSession { thread, ready } = streaming.await?;
+            ready.await?;
+            Ok(thread)
+        })
+    }
+
+    fn open_or_create_session_streaming(
+        self: Rc<Self>,
+        session_id: acp_v2::SessionId,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        title: Option<SharedString>,
+        replays_history: bool,
+        rpc_call: impl FnOnce(
+            ConnectionTo<Agent>,
+            acp_v2::SessionId,
+            SessionDirectories,
+            Vec<acp::McpServer>,
+            futures::channel::oneshot::Receiver<()>,
+        )
+            -> futures::future::LocalBoxFuture<'static, Result<SessionConfigResponse>>
+        + 'static,
+        cx: &mut App,
+    ) -> Task<Result<StreamingLoadSession>> {
         // Active callers share the thread; an abandoned operation must finish
         // before a replacement can receive notifications under the same ID.
         let pending = self
@@ -1300,15 +1348,15 @@ impl AcpConnection {
             .map(|pending| (pending.thread.clone(), pending.task.clone()));
         if let Some((thread, task)) = pending {
             if let Some(thread) = thread.upgrade() {
-                return cx.foreground_executor().spawn(async move {
-                    task.await.map_err(|err| anyhow!(err))?;
-                    Ok(thread)
-                });
+                let ready = cx
+                    .foreground_executor()
+                    .spawn(async move { task.await.map_err(shared_session_error) });
+                return Task::ready(Ok(StreamingLoadSession { thread, ready }));
             }
             return cx.spawn(async move |cx| {
                 task.await.log_err();
                 cx.update(|cx| {
-                    self.open_or_create_session(
+                    self.open_or_create_session_streaming(
                         session_id,
                         project,
                         work_dirs,
@@ -1329,11 +1377,14 @@ impl AcpConnection {
             .map(|session| session.thread.clone());
         if let Some(thread) = previous_thread {
             if let Some(thread) = thread.upgrade() {
-                return Task::ready(Ok(thread));
+                return Task::ready(Ok(StreamingLoadSession {
+                    thread,
+                    ready: Task::ready(Ok(())),
+                }));
             }
             // Entity-release effects may not have run yet when a view reopens.
             self.release_session(session_id.clone(), thread, cx);
-            return self.open_or_create_session(
+            return self.open_or_create_session_streaming(
                 session_id,
                 project,
                 work_dirs,
@@ -1364,6 +1415,9 @@ impl AcpConnection {
                 cx,
             )
         });
+        if replays_history {
+            thread.update(cx, |thread, cx| thread.set_loading_history(true, cx));
+        }
         self.register_session(session_id.clone(), &thread, None, None, None, cx);
 
         // The connection owns this task, so retaining the thread (which owns the
@@ -1404,6 +1458,11 @@ impl AcpConnection {
                         drain_foreground_queue(&dispatch_tx).await.log_err();
                     }
                     let Some(connection_state) = this.upgrade() else {
+                        if replays_history && let Some(loaded_thread) = thread.upgrade() {
+                            loaded_thread.update(cx, |thread, cx| {
+                                thread.set_loading_history(false, cx);
+                            });
+                        }
                         return Ok(());
                     };
                     let (modes, config_options) = match response
@@ -1411,6 +1470,11 @@ impl AcpConnection {
                     {
                         Ok(state) => state,
                         Err(error) => {
+                            if replays_history && let Some(loaded_thread) = thread.upgrade() {
+                                loaded_thread.update(cx, |thread, cx| {
+                                    thread.set_loading_history(false, cx);
+                                });
+                            }
                             connection_state.remove_session(&session_id, thread.entity_id());
                             connection_state
                                 .remove_pending_session(&session_id, thread.entity_id());
@@ -1425,6 +1489,11 @@ impl AcpConnection {
                                 .get_mut(&session_id)
                                 .filter(|session| session.thread.entity_id() == thread.entity_id())
                             else {
+                                if replays_history {
+                                    loaded_thread.update(cx, |thread, cx| {
+                                        thread.set_loading_history(false, cx);
+                                    });
+                                }
                                 connection_state
                                     .remove_pending_session(&session_id, thread.entity_id());
                                 return Err(Arc::new(anyhow!(
@@ -1436,7 +1505,8 @@ impl AcpConnection {
                         }
                         if replays_history {
                             loaded_thread.update(cx, |thread, cx| {
-                                thread.invalidate_replayed_subagent_state(cx)
+                                thread.invalidate_replayed_subagent_state(cx);
+                                thread.set_loading_history(false, cx);
                             });
                         }
                         connection_state.remove_pending_session(&session_id, thread.entity_id());
@@ -1470,10 +1540,10 @@ impl AcpConnection {
             },
         );
 
-        cx.foreground_executor().spawn(async move {
-            shared_task.await.map_err(|err| anyhow!(err))?;
-            Ok(thread)
-        })
+        let ready = cx
+            .foreground_executor()
+            .spawn(async move { shared_task.await.map_err(shared_session_error) });
+        Task::ready(Ok(StreamingLoadSession { thread, ready }))
     }
 
     fn apply_default_config_options(
@@ -2152,13 +2222,35 @@ impl AgentConnection for AcpConnection {
         title: Option<SharedString>,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
-        if !self.agent_capabilities.load_session {
+        let Some(streaming) =
+            self.load_session_streaming(session_id, project, work_dirs, title, cx)
+        else {
             return Task::ready(Err(anyhow!(LoadError::Other(
                 "Loading sessions is not supported by this agent.".into()
             ))));
+        };
+        cx.foreground_executor().spawn(async move {
+            let StreamingLoadSession { thread, ready } = streaming.await?;
+            ready.await?;
+            Ok(thread)
+        })
+    }
+
+    fn load_session_streaming(
+        self: Rc<Self>,
+        session_id: acp_v2::SessionId,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        title: Option<SharedString>,
+        cx: &mut App,
+    ) -> Option<Task<Result<StreamingLoadSession>>> {
+        if !self.agent_capabilities.load_session {
+            return Some(Task::ready(Err(anyhow!(LoadError::Other(
+                "Loading sessions is not supported by this agent.".into()
+            )))));
         }
 
-        self.open_or_create_session(
+        Some(self.open_or_create_session_streaming(
             session_id,
             project,
             work_dirs,
@@ -2179,7 +2271,7 @@ impl AgentConnection for AcpConnection {
                 })
             },
             cx,
-        )
+        ))
     }
 
     fn resume_session(
@@ -10172,6 +10264,355 @@ exit 7
             vec!["user", "assistant", "compaction"],
             "replayed notifications should be applied to the thread"
         );
+    }
+
+    #[gpui::test]
+    async fn test_load_session_streaming_streams_updates_and_handles_completion_and_errors(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        enum ScriptedLoadOutcome {
+            Success(acp::LoadSessionResponse),
+            Error(agent_client_protocol::Error),
+        }
+
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+
+        let fs = project::FakeFs::new(cx.executor());
+        fs.insert_tree("/", serde_json::json!({ "a": {} })).await;
+        let project = Project::test(fs, [std::path::Path::new("/a")], cx).await;
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+
+        let load_count = Arc::new(AtomicUsize::new(0));
+        let scripted_loads: Arc<
+            std::sync::Mutex<
+                HashMap<
+                    String,
+                    (
+                        Vec<acp::SessionUpdate>,
+                        Option<async_channel::Receiver<()>>,
+                        ScriptedLoadOutcome,
+                    ),
+                >,
+            >,
+        > = Arc::default();
+
+        let agent_future = Agent
+            .v1()
+            .name("fake-streaming-load-agent")
+            .on_receive_request(
+                async move |req: acp::InitializeRequest, responder, _cx| {
+                    responder.respond(
+                        acp::InitializeResponse::new(req.protocol_version).agent_capabilities(
+                            acp::AgentCapabilities::default().load_session(true),
+                        ),
+                    )
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                {
+                    let load_count = load_count.clone();
+                    let scripted_loads = scripted_loads.clone();
+                    async move |req: acp::LoadSessionRequest, responder, cx| {
+                        load_count.fetch_add(1, Ordering::SeqCst);
+                        let Some((updates, gate, outcome)) = scripted_loads
+                            .lock()
+                            .expect("scripted_loads lock")
+                            .remove(req.session_id.0.as_ref())
+                        else {
+                            return responder.respond_with_error(
+                                agent_client_protocol::Error::internal_error(),
+                            );
+                        };
+                        for update in updates {
+                            cx.send_notification(acp::SessionNotification::new(
+                                req.session_id.clone(),
+                                update,
+                            ))?;
+                        }
+                        if let Some(gate) = gate {
+                            gate.recv().await.ok();
+                        }
+                        match outcome {
+                            ScriptedLoadOutcome::Success(response) => responder.respond(response),
+                            ScriptedLoadOutcome::Error(error) => {
+                                responder.respond_with_error(error)
+                            }
+                        }
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_to(agent_transport);
+
+        let _agent_io_task = cx.background_executor.spawn(async move {
+            agent_future.await.ok();
+        });
+
+        let sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>> =
+            Rc::new(RefCell::new(HashMap::default()));
+        let client_session_list: Rc<RefCell<Option<Rc<AcpSessionList>>>> =
+            Rc::new(RefCell::new(None));
+        let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded::<ForegroundWork>();
+        let (connection_tx, connection_rx) = futures::channel::oneshot::channel();
+        let client_future = connect_client_future(
+            "streaming-load-test",
+            client_transport,
+            dispatch_tx.clone(),
+            connection_tx,
+            futures::future::pending(),
+        );
+        let client_io_task = cx.background_executor.spawn(async move {
+            client_future.await.ok();
+        });
+        let client_conn = connection_rx.await.expect("client connection");
+        let init_response = client_conn
+            .send_request(acp::InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await
+            .expect("initialize");
+
+        let request_elicitations = cx.new(|_| ElicitationStore::default());
+        let dispatch_context = ClientContext {
+            sessions: sessions.clone(),
+            session_list: client_session_list,
+            request_elicitations: request_elicitations.clone(),
+            active_request_scopes: None,
+            pending_session_updates: None,
+            accepts_subagent_updates: false,
+        };
+        let dispatch_task = cx.spawn(async move |mut cx| {
+            use futures::StreamExt as _;
+            while let Some(work) = dispatch_rx.next().await {
+                work.run(&mut cx, &dispatch_context);
+            }
+        });
+        let agent_server_store =
+            project.read_with(cx, |project, _| project.agent_server_store().downgrade());
+        let connection = Rc::new(cx.update(|cx| {
+            AcpConnection::new_for_test(
+                client_conn,
+                sessions,
+                init_response.agent_capabilities,
+                false,
+                request_elicitations,
+                agent_server_store,
+                client_io_task,
+                dispatch_tx,
+                dispatch_task,
+                cx,
+            )
+        }));
+
+        let work_dirs = PathList::new(&[std::path::Path::new("/a")]);
+
+        // 1. Streaming load with config options: yields thread early, streams updates live,
+        // reuses pending session on concurrent load, and populates config options on ready.
+        let (config_gate_tx, config_gate_rx) = async_channel::bounded::<()>(1);
+        scripted_loads.lock().expect("scripted_loads lock").insert(
+            "stream-config".to_string(),
+            (
+                vec![
+                    acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
+                        "hello streamed".into(),
+                    )),
+                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                        "reply streamed".into(),
+                    )),
+                ],
+                Some(config_gate_rx),
+                ScriptedLoadOutcome::Success(acp::LoadSessionResponse::new().config_options(vec![
+                    acp::SessionConfigOption::select(
+                        "model",
+                        "Model",
+                        "fast",
+                        vec![acp::SessionConfigSelectOption::new("fast", "Fast")],
+                    ),
+                ])),
+            ),
+        );
+
+        let session_id = acp_v2::SessionId::new("stream-config");
+        let StreamingLoadSession { thread, ready } = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .load_session_streaming(
+                        session_id.clone(),
+                        project.clone(),
+                        work_dirs.clone(),
+                        None,
+                        cx,
+                    )
+                    .expect("v1 connection should support streaming load")
+            })
+            .await
+            .expect("streaming load should yield thread immediately");
+
+        assert!(thread.read_with(cx, |thread, _| thread.is_loading_history()));
+        cx.run_until_parked();
+
+        // Updates arrive live before `session/load` responds, while config options are not yet set.
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.is_loading_history());
+            assert_eq!(thread.entries().len(), 2);
+        });
+        cx.read(|cx| {
+            assert!(connection.session_config_options(&session_id, cx).is_none());
+        });
+
+        // A concurrent streaming load reuses the active in-flight thread without a second RPC.
+        let StreamingLoadSession {
+            thread: joined_thread,
+            ready: joined_ready,
+        } = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .load_session_streaming(
+                        session_id.clone(),
+                        project.clone(),
+                        work_dirs.clone(),
+                        None,
+                        cx,
+                    )
+                    .expect("streaming load")
+            })
+            .await
+            .expect("joined streaming load");
+        assert_eq!(joined_thread.entity_id(), thread.entity_id());
+        assert_eq!(load_count.load(Ordering::SeqCst), 1);
+
+        config_gate_tx.send(()).await.expect("release gate");
+        ready.await.expect("streaming load ready should succeed");
+        joined_ready
+            .await
+            .expect("joined streaming load ready should succeed");
+        cx.run_until_parked();
+
+        assert!(!thread.read_with(cx, |thread, _| thread.is_loading_history()));
+        cx.read(|cx| {
+            let options = connection
+                .session_config_options(&session_id, cx)
+                .expect("config options should be populated after ready");
+            assert_eq!(options.config_options().len(), 1);
+            assert_eq!(options.config_options()[0].config_id.0.as_ref(), "model");
+        });
+
+        // 2. Streaming load with legacy session modes populates session_modes on ready.
+        let (modes_gate_tx, modes_gate_rx) = async_channel::bounded::<()>(1);
+        scripted_loads.lock().expect("scripted_loads lock").insert(
+            "stream-modes".to_string(),
+            (
+                Vec::new(),
+                Some(modes_gate_rx),
+                ScriptedLoadOutcome::Success(acp::LoadSessionResponse::new().modes(
+                    acp::SessionModeState::new("code", vec![acp::SessionMode::new("code", "Code")]),
+                )),
+            ),
+        );
+        let modes_session_id = acp_v2::SessionId::new("stream-modes");
+        let StreamingLoadSession {
+            thread: modes_thread,
+            ready: modes_ready,
+        } = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .load_session_streaming(
+                        modes_session_id.clone(),
+                        project.clone(),
+                        work_dirs.clone(),
+                        None,
+                        cx,
+                    )
+                    .expect("streaming load")
+            })
+            .await
+            .expect("modes streaming load");
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert!(connection.session_modes(&modes_session_id, cx).is_none());
+        });
+        modes_gate_tx.send(()).await.expect("release modes gate");
+        modes_ready.await.expect("modes load ready");
+        assert!(!modes_thread.read_with(cx, |thread, _| thread.is_loading_history()));
+        cx.read(|cx| {
+            let modes = connection
+                .session_modes(&modes_session_id, cx)
+                .expect("session modes should be populated after ready");
+            assert_eq!(modes.current_mode().0.as_ref(), "code");
+        });
+
+        // 3. Failing streaming load clears loading_history and surfaces AuthRequired / errors.
+        let (auth_gate_tx, auth_gate_rx) = async_channel::bounded::<()>(1);
+        scripted_loads.lock().expect("scripted_loads lock").insert(
+            "stream-auth-err".to_string(),
+            (
+                Vec::new(),
+                Some(auth_gate_rx),
+                ScriptedLoadOutcome::Error(agent_client_protocol::Error::auth_required()),
+            ),
+        );
+        let auth_session_id = acp_v2::SessionId::new("stream-auth-err");
+        let StreamingLoadSession {
+            thread: auth_thread,
+            ready: auth_ready,
+        } = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .load_session_streaming(
+                        auth_session_id,
+                        project.clone(),
+                        work_dirs.clone(),
+                        None,
+                        cx,
+                    )
+                    .expect("streaming load")
+            })
+            .await
+            .expect("auth streaming load start");
+        assert!(auth_thread.read_with(cx, |thread, _| thread.is_loading_history()));
+        auth_gate_tx.send(()).await.expect("release auth gate");
+        let auth_error = auth_ready
+            .await
+            .expect_err("auth error should propagate from ready");
+        assert!(acp_thread::AuthRequired::from_error(&auth_error).is_some());
+        assert!(!auth_thread.read_with(cx, |thread, _| thread.is_loading_history()));
+
+        let (err_gate_tx, err_gate_rx) = async_channel::bounded::<()>(1);
+        scripted_loads.lock().expect("scripted_loads lock").insert(
+            "stream-internal-err".to_string(),
+            (
+                Vec::new(),
+                Some(err_gate_rx),
+                ScriptedLoadOutcome::Error(agent_client_protocol::Error::internal_error()),
+            ),
+        );
+        let err_session_id = acp_v2::SessionId::new("stream-internal-err");
+        let StreamingLoadSession {
+            thread: err_thread,
+            ready: err_ready,
+        } = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .load_session_streaming(err_session_id, project, work_dirs, None, cx)
+                    .expect("streaming load")
+            })
+            .await
+            .expect("error streaming load start");
+        assert!(err_thread.read_with(cx, |thread, _| thread.is_loading_history()));
+        err_gate_tx.send(()).await.expect("release err gate");
+        let load_error = err_ready
+            .await
+            .expect_err("internal error should propagate from ready");
+        assert!(acp_thread::AuthRequired::from_error(&load_error).is_none());
+        assert!(!err_thread.read_with(cx, |thread, _| thread.is_loading_history()));
     }
 
     #[gpui::test(iterations = 10)]

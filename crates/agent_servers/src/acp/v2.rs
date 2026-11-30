@@ -10,7 +10,7 @@ use super::{
 use acp_thread::{
     AcpThread, AgentConnection, AgentSessionConfigOptions, AgentSessionInfo, AgentSessionList,
     AgentSessionListRequest, AgentSessionListResponse, ElicitationStore, ProtocolErrorInfo,
-    ReceiptSessionSubmissions, ReceiptSubmission, SubmissionDisconnected,
+    ReceiptSessionSubmissions, ReceiptSubmission, StreamingLoadSession, SubmissionDisconnected,
 };
 use action_log::ActionLog;
 use agent_client_protocol::{
@@ -957,17 +957,6 @@ impl AcpV2Connection {
         Ok(())
     }
 
-    fn initialized_thread(
-        thread: Entity<AcpThread>,
-        initialization: SessionInitialization,
-        cx: &App,
-    ) -> Task<Result<Entity<AcpThread>>> {
-        cx.foreground_executor().spawn(async move {
-            initialization.task.await.map_err(shared_session_error)?;
-            Ok(thread)
-        })
-    }
-
     fn observe_close(
         task: Shared<Task<Result<(), Arc<anyhow::Error>>>>,
         thread: Option<Entity<AcpThread>>,
@@ -988,6 +977,17 @@ impl AcpV2Connection {
             .is_some_and(|session| session.is_subagent && session.thread.upgrade().is_some())
     }
 
+    fn streaming_thread(
+        thread: Entity<AcpThread>,
+        initialization: SessionInitialization,
+        cx: &App,
+    ) -> StreamingLoadSession {
+        let ready = cx
+            .foreground_executor()
+            .spawn(async move { initialization.task.await.map_err(shared_session_error) });
+        StreamingLoadSession { thread, ready }
+    }
+
     fn open_session(
         self: Rc<Self>,
         session_id: acp::SessionId,
@@ -997,8 +997,26 @@ impl AcpV2Connection {
         replay_history: bool,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
+        let streaming =
+            self.open_session_streaming(session_id, project, work_dirs, title, replay_history, cx);
+        cx.foreground_executor().spawn(async move {
+            let StreamingLoadSession { thread, ready } = streaming.await?;
+            ready.await?;
+            Ok(thread)
+        })
+    }
+
+    fn open_session_streaming(
+        self: Rc<Self>,
+        session_id: acp::SessionId,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        title: Option<SharedString>,
+        replay_history: bool,
+        cx: &mut App,
+    ) -> Task<Result<StreamingLoadSession>> {
         if let Some(configurations) = try_mcp_configurations_for_project_sync(&project, cx) {
-            return self.open_session_with_configurations(
+            return self.open_session_with_configurations_streaming(
                 session_id,
                 project,
                 work_dirs,
@@ -1011,7 +1029,7 @@ impl AcpV2Connection {
         cx.spawn(async move |cx| {
             let configurations = resolve_mcp_configurations_for_project(project.clone(), cx).await;
             cx.update(|cx| {
-                self.open_session_with_configurations(
+                self.open_session_with_configurations_streaming(
                     session_id,
                     project,
                     work_dirs,
@@ -1025,7 +1043,7 @@ impl AcpV2Connection {
         })
     }
 
-    fn open_session_with_configurations(
+    fn open_session_with_configurations_streaming(
         self: Rc<Self>,
         session_id: acp::SessionId,
         project: Entity<Project>,
@@ -1034,7 +1052,7 @@ impl AcpV2Connection {
         replay_history: bool,
         configurations: Vec<(String, Arc<ContextServerConfiguration>)>,
         cx: &mut App,
-    ) -> Task<Result<Entity<AcpThread>>> {
+    ) -> Task<Result<StreamingLoadSession>> {
         if is_connection_closed(&self.connection) {
             return Task::ready(Err(anyhow!("Agent connection is closed")));
         }
@@ -1084,8 +1102,13 @@ impl AcpV2Connection {
                     )));
                 }
                 return match initialization {
-                    Some(initialization) => Self::initialized_thread(thread, initialization, cx),
-                    None => Task::ready(Ok(thread)),
+                    Some(initialization) => {
+                        Task::ready(Ok(Self::streaming_thread(thread, initialization, cx)))
+                    }
+                    None => Task::ready(Ok(StreamingLoadSession {
+                        thread,
+                        ready: Task::ready(Ok(())),
+                    })),
                 };
             }
             if let Some(initialization) = initialization {
@@ -1094,7 +1117,14 @@ impl AcpV2Connection {
                         log::debug!("Abandoned session initialization ended: {error:#}");
                     }
                     cx.update(|cx| {
-                        self.open_session(session_id, project, work_dirs, title, replay_history, cx)
+                        self.open_session_streaming(
+                            session_id,
+                            project,
+                            work_dirs,
+                            title,
+                            replay_history,
+                            cx,
+                        )
                     })
                     .await
                 });
@@ -1112,7 +1142,12 @@ impl AcpV2Connection {
                 Ok(thread) => thread,
                 Err(error) => return Task::ready(Err(error)),
             };
-        thread.update(cx, |thread, cx| thread.mark_activity_unconfirmed(cx));
+        thread.update(cx, |thread, cx| {
+            thread.mark_activity_unconfirmed(cx);
+            if replay_history {
+                thread.set_loading_history(true, cx);
+            }
+        });
         let request = self.connection.prepare_request(request);
         let request_id = request.id().clone();
         let cancellation = request.cancellation_handle();
@@ -1138,7 +1173,8 @@ impl AcpV2Connection {
                         // after the response, so this is the RFD's freshness boundary.
                         if replay_history {
                             thread.update(cx, |thread, cx| {
-                                thread.invalidate_replayed_subagent_state(cx)
+                                thread.invalidate_replayed_subagent_state(cx);
+                                thread.set_loading_history(false, cx);
                             });
                         }
                         if !thread.read(cx).has_received_session_state() {
@@ -1165,7 +1201,7 @@ impl AcpV2Connection {
                 let thread = thread.downgrade();
                 let session_id = session_id.clone();
                 let dispatch_tx = self.dispatch_tx.clone();
-                async move |_cx| {
+                async move |cx| {
                     if thread.upgrade().is_none() {
                         if let Some(this) = this.upgrade() {
                             this.remove_session(&session_id, thread.entity_id());
@@ -1175,6 +1211,11 @@ impl AcpV2Connection {
                     let response = response.await;
                     if response.is_err() {
                         drain_foreground_queue(&dispatch_tx).await.log_err();
+                        if replay_history && let Some(loaded_thread) = thread.upgrade() {
+                            loaded_thread.update(cx, |thread, cx| {
+                                thread.set_loading_history(false, cx);
+                            });
+                        }
                     }
                     if let Some(this) = this.upgrade() {
                         if response.is_ok() && thread.upgrade().is_some() {
@@ -1205,12 +1246,15 @@ impl AcpV2Connection {
                 .get_mut(&session_id)
                 .filter(|owner| owner.thread.entity_id() == thread.entity_id())
             else {
+                if replay_history {
+                    thread.update(cx, |thread, cx| thread.set_loading_history(false, cx));
+                }
                 return Task::ready(Err(anyhow!("Session was released before initialization")));
             };
             owner.history_loaded = replay_history;
             owner.initialization = Some(initialization.clone());
         }
-        Self::initialized_thread(thread, initialization, cx)
+        Task::ready(Ok(Self::streaming_thread(thread, initialization, cx)))
     }
 
     fn ordered_response<Request: JsonRpcRequest + 'static>(
@@ -1714,6 +1758,17 @@ impl AgentConnection for AcpV2Connection {
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
         self.open_session(session_id, project, work_dirs, title, true, cx)
+    }
+
+    fn load_session_streaming(
+        self: Rc<Self>,
+        session_id: acp::SessionId,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        title: Option<SharedString>,
+        cx: &mut App,
+    ) -> Option<Task<Result<StreamingLoadSession>>> {
+        Some(self.open_session_streaming(session_id, project, work_dirs, title, true, cx))
     }
 
     fn resume_session(

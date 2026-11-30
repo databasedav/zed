@@ -5,7 +5,7 @@ use acp_thread::{
     PermissionPattern, PermissionRequest, PermissionRequestId, ProtocolErrorInfo, RetryStatus,
     SelectedPermissionOutcome, ThreadStatus, ToolCall, ToolCallContent, ToolCallStatus,
 };
-use acp_thread::{AgentConnection, Plan, PlanContent};
+use acp_thread::{AgentConnection, Plan, PlanContent, StreamingLoadSession};
 use action_log::{ActionLog, ActionLogTelemetry, DiffStats};
 use agent::{NativeAgentServer, NoModelConfiguredError, ThreadStore};
 use agent_client_protocol::v2::schema as acp_v2;
@@ -991,6 +991,7 @@ pub struct ConnectedServerState {
     conversation: Entity<Conversation>,
     _connection_entry_subscription: Subscription,
     _request_elicitation_subscription: Option<Subscription>,
+    _session_load_task: Option<Task<()>>,
 }
 
 enum AuthState {
@@ -1184,6 +1185,7 @@ impl ConversationView {
 
     fn set_server_state(&mut self, state: ServerState, cx: &mut Context<Self>) {
         if matches!(&state, ServerState::LoadError { .. })
+            && self.recovery.is_none()
             && let Some(view) = self.root_thread_view()
             && let Some(recovery) = view.read(cx).snapshot_recovery(cx)
         {
@@ -1419,6 +1421,11 @@ impl ConversationView {
                 thread_location = thread_location
             );
 
+            enum LoadStart {
+                Streaming(StreamingLoadSession),
+                Ready(Entity<AcpThread>),
+            }
+
             let mut resumed_without_history = false;
             let Some(recovering) = this
                 .read_with(cx, |this, _| this.recovery.is_some())
@@ -1429,26 +1436,42 @@ impl ConversationView {
             let result = if let Some(session_id) = resume_session_id.clone() {
                 cx.update(|_, cx| {
                     if connection.supports_load_session() {
-                        connection.clone().load_session(
-                            session_id,
+                        if let Some(streaming_task) = connection.clone().load_session_streaming(
+                            session_id.clone(),
                             project.clone(),
-                            session_work_dirs,
-                            title,
+                            session_work_dirs.clone(),
+                            title.clone(),
                             cx,
-                        )
+                        ) {
+                            cx.foreground_executor().spawn(async move {
+                                streaming_task.await.map(LoadStart::Streaming)
+                            })
+                        } else {
+                            let load_task = connection.clone().load_session(
+                                session_id,
+                                project.clone(),
+                                session_work_dirs,
+                                title,
+                                cx,
+                            );
+                            cx.foreground_executor()
+                                .spawn(async move { load_task.await.map(LoadStart::Ready) })
+                        }
                     } else if recovering {
                         Task::ready(Err(anyhow!(
                             "Reconnecting requires full history replay. Saved input has been kept."
                         )))
                     } else if connection.supports_resume_session() {
                         resumed_without_history = true;
-                        connection.clone().resume_session(
+                        let resume_task = connection.clone().resume_session(
                             session_id,
                             project.clone(),
                             session_work_dirs,
                             title,
                             cx,
-                        )
+                        );
+                        cx.foreground_executor()
+                            .spawn(async move { resume_task.await.map(LoadStart::Ready) })
                     } else {
                         Task::ready(Err(anyhow!(LoadError::Other(
                             "Loading or resuming sessions is not supported by this agent.".into()
@@ -1458,9 +1481,12 @@ impl ConversationView {
                 .log_err()
             } else {
                 cx.update(|_, cx| {
-                    connection
-                        .clone()
-                        .new_session(project.clone(), session_work_dirs, cx)
+                    let new_task =
+                        connection
+                            .clone()
+                            .new_session(project.clone(), session_work_dirs, cx);
+                    cx.foreground_executor()
+                        .spawn(async move { new_task.await.map(LoadStart::Ready) })
                 })
                 .log_err()
             };
@@ -1480,13 +1506,21 @@ impl ConversationView {
                     }
                     Err(error)
                 }
-                Ok(thread) => Ok(thread),
+                Ok(load_start) => Ok(load_start),
             };
 
             this.update_in(cx, |this, window, cx| {
                 match result {
-                    Ok(thread) => {
-                        if let Some(recovery) = &this.recovery {
+                    Ok(load_start) => {
+                        let (thread, ready_task) = match load_start {
+                            LoadStart::Streaming(StreamingLoadSession { thread, ready }) => {
+                                (thread, Some(ready))
+                            }
+                            LoadStart::Ready(thread) => (thread, None),
+                        };
+                        let is_streaming_load = ready_task.is_some();
+
+                        if !is_streaming_load && let Some(recovery) = &this.recovery {
                             thread.update(cx, |thread, cx| {
                                 thread.set_draft_prompt(Some(recovery.draft.clone()), cx);
                             });
@@ -1494,8 +1528,12 @@ impl ConversationView {
                         // A load that replayed no history leaves the user in
                         // the same place as a resume (e.g. a freshly forked
                         // session whose transcript the agent hasn't written
-                        // yet), so show the same notice.
-                        if resume_session_id.is_some() && thread.read(cx).entries().is_empty() {
+                        // yet), so show the same notice. Only check once
+                        // history replay has completed.
+                        if !is_streaming_load
+                            && resume_session_id.is_some()
+                            && thread.read(cx).entries().is_empty()
+                        {
                             resumed_without_history = true;
                         }
                         this.clear_resolved_request_elicitations_for_connection(&connection, cx);
@@ -1508,7 +1546,7 @@ impl ConversationView {
                         });
 
                         let current = this.new_thread_view(
-                            thread,
+                            thread.clone(),
                             conversation.clone(),
                             resumed_without_history,
                             initial_content,
@@ -1516,13 +1554,25 @@ impl ConversationView {
                             cx,
                         );
 
-                        if let Some(recovery) = &this.recovery {
-                            current.update(cx, |view, cx| {
-                                view.restore_recovery(recovery, window, cx);
-                            });
-                        }
+                        if !is_streaming_load {
+                            if let Some(recovery) = &this.recovery {
+                                current.update(cx, |view, cx| {
+                                    view.restore_recovery(recovery, window, cx);
+                                });
+                            }
 
-                        if this.has_pending_selections() {
+                            if this.has_pending_selections() {
+                                current.update(cx, |thread, cx| {
+                                    thread.message_editor.update(cx, |editor, cx| {
+                                        for selection in
+                                            std::mem::take(&mut this.pending_selections)
+                                        {
+                                            editor.insert_selections(selection, window, cx);
+                                        }
+                                    });
+                                });
+                            }
+                        } else if this.recovery.is_none() && this.has_pending_selections() {
                             current.update(cx, |thread, cx| {
                                 thread.message_editor.update(cx, |editor, cx| {
                                     for selection in std::mem::take(&mut this.pending_selections) {
@@ -1540,6 +1590,130 @@ impl ConversationView {
                                 .focus(window, cx);
                         }
 
+                        let session_load_task = ready_task.map(|ready| {
+                            let thread = thread.clone();
+                            let current = current.clone();
+                            let root_session_id = root_session_id.clone();
+                            let connection = connection.clone();
+                            let is_resumed_session = resume_session_id.is_some();
+                            cx.spawn_in(window, async move |this, cx| {
+                                let ready_result = ready.await;
+                                this.update_in(cx, |this, window, cx| {
+                                    let is_current_root =
+                                        this.thread_view(&root_session_id).is_some_and(|view| {
+                                            view == current && view.read(cx).thread == thread
+                                        });
+                                    if !is_current_root {
+                                        return;
+                                    }
+                                    match ready_result {
+                                        Ok(()) => {
+                                            let (
+                                                config_options_view,
+                                                mode_selector,
+                                                model_selector,
+                                            ) = this.build_session_selectors(
+                                                &connection,
+                                                &root_session_id,
+                                                window,
+                                                cx,
+                                            );
+                                            let empty_history = is_resumed_session
+                                                && thread.read(cx).entries().is_empty();
+                                            current.update(cx, |view, cx| {
+                                                view.config_options_view = config_options_view;
+                                                view.mode_selector = mode_selector;
+                                                view.model_selector = model_selector;
+                                                if empty_history {
+                                                    view.resumed_without_history = true;
+                                                }
+                                                cx.notify();
+                                            });
+                                            if thread.read(cx).subagents().next().is_some()
+                                                || subagent_sessions_referenced_by_tool_calls(
+                                                    thread.read(cx),
+                                                )
+                                                .next()
+                                                .is_some()
+                                            {
+                                                this.add_subagent_thread_views(
+                                                    &root_session_id,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                            if let Some(recovery) = this.recovery.take() {
+                                                thread.update(cx, |thread, cx| {
+                                                    thread.set_draft_prompt(
+                                                        Some(recovery.draft.clone()),
+                                                        cx,
+                                                    );
+                                                });
+                                                current.update(cx, |view, cx| {
+                                                    view.restore_draft(
+                                                        recovery.draft.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    view.restore_recovery(&recovery, window, cx);
+                                                });
+                                                this.saved_submissions.extend(recovery.submissions);
+                                            }
+                                            if this.has_pending_selections() {
+                                                current.update(cx, |view, cx| {
+                                                    view.message_editor.update(cx, |editor, cx| {
+                                                        for selection in std::mem::take(
+                                                            &mut this.pending_selections,
+                                                        ) {
+                                                            editor.insert_selections(
+                                                                selection, window, cx,
+                                                            );
+                                                        }
+                                                    });
+                                                });
+                                            }
+                                            current.update(cx, |view, cx| {
+                                                view.finish_history_load(window, cx);
+                                            });
+                                            cx.emit(RootThreadUpdated);
+                                            cx.notify();
+                                        }
+                                        Err(error) => {
+                                            if current
+                                                .read(cx)
+                                                .message_editor
+                                                .focus_handle(cx)
+                                                .is_focused(window)
+                                            {
+                                                this.focus_handle.focus(window, cx);
+                                            }
+                                            if let Some(connected) = this.as_connected_mut() {
+                                                connected.threads.clear();
+                                                connected.active_id = None;
+                                            }
+                                            if let Some(auth_required) =
+                                                AuthRequired::from_error(&error)
+                                            {
+                                                this.apply_auth_required(
+                                                    auth_required,
+                                                    connection,
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.handle_load_error(
+                                                    LoadError::Other(error.to_string().into()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                    }
+                                })
+                                .log_err();
+                            })
+                        });
+
                         this.root_session_id = Some(root_session_id.clone());
                         let request_elicitation_subscription =
                             Self::request_elicitation_subscription(&connection, cx);
@@ -1553,10 +1727,11 @@ impl ConversationView {
                                 conversation,
                                 _connection_entry_subscription: connection_entry_subscription,
                                 _request_elicitation_subscription: request_elicitation_subscription,
+                                _session_load_task: session_load_task,
                             }),
                             cx,
                         );
-                        if let Some(recovery) = this.recovery.take() {
+                        if !is_streaming_load && let Some(recovery) = this.recovery.take() {
                             this.saved_submissions.extend(recovery.submissions);
                         }
                     }
@@ -1662,46 +1837,8 @@ impl ConversationView {
 
         let connection = thread.read(cx).connection().clone();
         let session_id = thread.read(cx).session_id().clone();
-
-        // Check for config options first
-        // Config options take precedence over legacy mode/model selectors
-        let config_options_provider = connection.session_config_options(&session_id, cx);
-
-        let config_options_view;
-        let mode_selector;
-        let model_selector;
-        if let Some(config_options) = config_options_provider {
-            // Use config options - don't create mode_selector or model_selector
-            let agent_server = self.agent.clone();
-            let fs = self.project.read(cx).fs().clone();
-            config_options_view =
-                Some(cx.new(|cx| {
-                    ConfigOptionsView::new(config_options, agent_server, fs, window, cx)
-                }));
-            model_selector = None;
-            mode_selector = None;
-        } else {
-            // Fall back to dedicated mode/model selectors
-            config_options_view = None;
-            model_selector = connection.model_selector(&session_id).map(|selector| {
-                cx.new(|cx| {
-                    ModelSelectorPopover::new(
-                        selector,
-                        PopoverMenuHandle::default(),
-                        self.focus_handle(cx),
-                        window,
-                        cx,
-                    )
-                })
-            });
-
-            mode_selector = connection
-                .session_modes(&session_id, cx)
-                .map(|session_modes| {
-                    let fs = self.project.read(cx).fs().clone();
-                    cx.new(|_cx| ModeSelector::new(session_modes, self.agent.clone(), fs))
-                });
-        }
+        let (config_options_view, mode_selector, model_selector) =
+            self.build_session_selectors(&connection, &session_id, window, cx);
 
         let subscriptions = vec![
             cx.subscribe_in(&thread, window, Self::handle_thread_event),
@@ -1789,6 +1926,47 @@ impl ConversationView {
         })
     }
 
+    fn build_session_selectors(
+        &self,
+        connection: &Rc<dyn AgentConnection>,
+        session_id: &acp_v2::SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (
+        Option<Entity<ConfigOptionsView>>,
+        Option<Entity<ModeSelector>>,
+        Option<Entity<ModelSelectorPopover>>,
+    ) {
+        if let Some(config_options) = connection.session_config_options(session_id, cx) {
+            let agent_server = self.agent.clone();
+            let fs = self.project.read(cx).fs().clone();
+            let config_options_view =
+                Some(cx.new(|cx| {
+                    ConfigOptionsView::new(config_options, agent_server, fs, window, cx)
+                }));
+            (config_options_view, None, None)
+        } else {
+            let model_selector = connection.model_selector(session_id).map(|selector| {
+                cx.new(|cx| {
+                    ModelSelectorPopover::new(
+                        selector,
+                        PopoverMenuHandle::default(),
+                        self.focus_handle(cx),
+                        window,
+                        cx,
+                    )
+                })
+            });
+            let mode_selector = connection
+                .session_modes(session_id, cx)
+                .map(|session_modes| {
+                    let fs = self.project.read(cx).fs().clone();
+                    cx.new(|_cx| ModeSelector::new(session_modes, self.agent.clone(), fs))
+                });
+            (None, mode_selector, model_selector)
+        }
+    }
+
     fn handle_auth_required(
         this: WeakEntity<Self>,
         err: AuthRequired,
@@ -1797,51 +1975,62 @@ impl ConversationView {
         cx: &mut App,
     ) {
         this.update(cx, |this, cx| {
-            let description = err
-                .description
-                .map(|desc| cx.new(|cx| Markdown::new(desc.into(), None, None, cx)));
-            let auth_state = AuthState::Unauthenticated {
-                pending_auth_method: None,
-                description,
-            };
-            if let Some(connected) = this.as_connected_mut() {
-                connected.auth_state = auth_state;
-                if let Some(view) = connected.active_view() {
-                    view.update(cx, |view, cx| {
-                        view.message_queue.pause();
-                        cx.notify();
-                    });
-                }
-                cx.emit(StateChange);
-                if let Some(view) = connected.active_view()
-                    && view
-                        .read(cx)
-                        .message_editor
-                        .focus_handle(cx)
-                        .is_focused(window)
-                {
-                    this.focus_handle.focus(window, cx)
-                }
-            } else {
-                let request_elicitation_subscription =
-                    Self::request_elicitation_subscription(&connection, cx);
-                this.set_server_state(
-                    ServerState::Connected(ConnectedServerState {
-                        auth_state,
-                        active_id: None,
-                        threads: HashMap::default(),
-                        loading_subagent_sessions: HashSet::default(),
-                        connection,
-                        conversation: cx.new(|_cx| Conversation::default()),
-                        _connection_entry_subscription: Subscription::new(|| {}),
-                        _request_elicitation_subscription: request_elicitation_subscription,
-                    }),
-                    cx,
-                );
-            }
-            cx.notify();
+            this.apply_auth_required(err, connection, window, cx);
         })
         .ok();
+    }
+
+    fn apply_auth_required(
+        &mut self,
+        err: AuthRequired,
+        connection: Rc<dyn AgentConnection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let description = err
+            .description
+            .map(|desc| cx.new(|cx| Markdown::new(desc.into(), None, None, cx)));
+        let auth_state = AuthState::Unauthenticated {
+            pending_auth_method: None,
+            description,
+        };
+        if let Some(connected) = self.as_connected_mut() {
+            connected.auth_state = auth_state;
+            if let Some(view) = connected.active_view() {
+                view.update(cx, |view, cx| {
+                    view.message_queue.pause();
+                    cx.notify();
+                });
+            }
+            cx.emit(StateChange);
+            if let Some(view) = connected.active_view()
+                && view
+                    .read(cx)
+                    .message_editor
+                    .focus_handle(cx)
+                    .is_focused(window)
+            {
+                self.focus_handle.focus(window, cx)
+            }
+        } else {
+            let request_elicitation_subscription =
+                Self::request_elicitation_subscription(&connection, cx);
+            self.set_server_state(
+                ServerState::Connected(ConnectedServerState {
+                    auth_state,
+                    active_id: None,
+                    threads: HashMap::default(),
+                    loading_subagent_sessions: HashSet::default(),
+                    connection,
+                    conversation: cx.new(|_cx| Conversation::default()),
+                    _connection_entry_subscription: Subscription::new(|| {}),
+                    _request_elicitation_subscription: request_elicitation_subscription,
+                    _session_load_task: None,
+                }),
+                cx,
+            );
+        }
+        cx.notify();
     }
 
     fn handle_load_error(&mut self, err: LoadError, window: &mut Window, cx: &mut Context<Self>) {
@@ -2033,37 +2222,72 @@ impl ConversationView {
                 }
             }
             AcpThreadEvent::NewEntry => {
-                let len = thread.read(cx).entries().len();
-                let index = len - 1;
+                let (len, is_loading_history) = {
+                    let thread = thread.read(cx);
+                    (thread.entries().len(), thread.is_loading_history())
+                };
+                let mut synced_range = None;
                 if let Some(active) = self.thread_view(&session_id) {
                     let entry_view_state = active.read(cx).entry_view_state.clone();
                     let list_state = active.read(cx).list_state.clone();
-                    entry_view_state.update(cx, |view_state, cx| {
-                        view_state.sync_entry(index, thread, window, cx);
-                        list_state.splice_focusable(
-                            index..index,
-                            [view_state
-                                .entry(index)
-                                .and_then(|entry| entry.focus_handle(cx))],
-                        );
-                    });
-                    active.update(cx, |active, cx| {
-                        active.sync_elicitation_state_for_entry(index, window, cx);
-                        active.sync_editor_mode(cx);
-                        active.sync_generating_indicator(cx);
-                    });
+                    let start_index = entry_view_state.read(cx).len();
+                    if start_index < len {
+                        entry_view_state.update(cx, |view_state, cx| {
+                            for index in start_index..len {
+                                if is_loading_history {
+                                    view_state.sync_entry_initial(index, thread, window, cx);
+                                } else {
+                                    view_state.sync_entry(index, thread, window, cx);
+                                }
+                            }
+                            list_state.splice_focusable(
+                                start_index..start_index,
+                                (start_index..len).map(|index| {
+                                    view_state
+                                        .entry(index)
+                                        .and_then(|entry| entry.focus_handle(cx))
+                                }),
+                            );
+                        });
+                        active.update(cx, |active, cx| {
+                            for index in start_index..len {
+                                active.sync_elicitation_state_for_entry(index, window, cx);
+                            }
+                            active.sync_editor_mode(cx);
+                            active.sync_generating_indicator(cx);
+                        });
+                        synced_range = Some(start_index..len);
+                    }
+                } else if len > 0 {
+                    synced_range = Some((len - 1)..len);
                 }
-                self.load_subagent_session_for_entry(thread, index, cx);
+                if let Some(range) = synced_range {
+                    for index in range {
+                        self.load_subagent_session_for_entry(thread, index, cx);
+                    }
+                }
             }
             AcpThreadEvent::EntryUpdated(index) => {
                 let index = *index;
+                let is_loading_history = thread.read(cx).is_loading_history();
                 if let Some(active) = self.thread_view(&session_id) {
                     let entry_view_state = active.read(cx).entry_view_state.clone();
                     let list_state = active.read(cx).list_state.clone();
-                    entry_view_state.update(cx, |view_state, cx| {
-                        view_state.sync_entry(index, thread, window, cx);
+                    let updated = entry_view_state.update(cx, |view_state, cx| {
+                        if index < view_state.len() {
+                            if is_loading_history {
+                                view_state.sync_entry_initial(index, thread, window, cx);
+                            } else {
+                                view_state.sync_entry(index, thread, window, cx);
+                            }
+                            true
+                        } else {
+                            false
+                        }
                     });
-                    list_state.remeasure_items(index..index + 1);
+                    if updated {
+                        list_state.remeasure_items(index..index + 1);
+                    }
                     active.update(cx, |active, cx| {
                         if active.editing_message == Some(index)
                             && !active.can_edit_user_message(index, cx)
@@ -2072,7 +2296,9 @@ impl ConversationView {
                             cx.notify();
                         }
                         active.sync_elicitation_state_for_entry(index, window, cx);
-                        active.auto_expand_streaming_thought(cx);
+                        if !is_loading_history {
+                            active.auto_expand_streaming_thought(cx);
+                        }
                         active.sync_generating_indicator(cx);
                     });
                 }
@@ -7795,6 +8021,356 @@ pub(crate) mod tests {
             let state = view.active_thread().unwrap();
             assert!(state.read(cx).resumed_without_history);
             assert_eq!(state.read(cx).list_state.item_count(), 0);
+        });
+    }
+
+    struct StubStreamingConfigOptions {
+        options: Vec<acp_v2::SessionConfigOption>,
+    }
+
+    impl acp_thread::AgentSessionConfigOptions for StubStreamingConfigOptions {
+        fn config_options(&self) -> Vec<acp_v2::SessionConfigOption> {
+            self.options.clone()
+        }
+
+        fn set_config_option(
+            &self,
+            _config_id: acp_v2::SessionConfigId,
+            _value: acp_v2::SessionConfigOptionValue,
+            _cx: &mut App,
+        ) -> Task<Result<Vec<acp_v2::SessionConfigOption>>> {
+            Task::ready(Ok(self.options.clone()))
+        }
+    }
+
+    #[derive(Clone)]
+    struct StreamingLoadAgentConnection {
+        ready_rx: Arc<Mutex<Option<futures::channel::oneshot::Receiver<Result<()>>>>>,
+        thread_slot: Arc<Mutex<Option<Entity<AcpThread>>>>,
+        config_options_ready: Arc<std::sync::atomic::AtomicBool>,
+        prompt_count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl StreamingLoadAgentConnection {
+        fn new(ready_rx: futures::channel::oneshot::Receiver<Result<()>>) -> Self {
+            Self {
+                ready_rx: Arc::new(Mutex::new(Some(ready_rx))),
+                thread_slot: Arc::new(Mutex::new(None)),
+                config_options_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                prompt_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl AgentConnection for StreamingLoadAgentConnection {
+        fn agent_id(&self) -> AgentId {
+            AgentId::new("streaming-load-test")
+        }
+
+        fn telemetry_id(&self) -> SharedString {
+            "streaming-load-test".into()
+        }
+
+        fn new_session(
+            self: Rc<Self>,
+            project: Entity<Project>,
+            _work_dirs: PathList,
+            cx: &mut App,
+        ) -> Task<Result<Entity<AcpThread>>> {
+            Task::ready(Ok(build_test_thread(
+                self,
+                project,
+                "StreamingLoadAgentConnection",
+                acp_v2::SessionId::new("new-session"),
+                cx,
+            )))
+        }
+
+        fn supports_load_session(&self) -> bool {
+            true
+        }
+
+        fn load_session_streaming(
+            self: Rc<Self>,
+            session_id: acp_v2::SessionId,
+            project: Entity<Project>,
+            _work_dirs: PathList,
+            _title: Option<SharedString>,
+            cx: &mut App,
+        ) -> Option<Task<Result<StreamingLoadSession>>> {
+            let thread = build_test_thread(
+                self.clone(),
+                project,
+                "StreamingLoadAgentConnection",
+                session_id,
+                cx,
+            );
+            thread.update(cx, |thread, cx| thread.set_loading_history(true, cx));
+            *self.thread_slot.lock() = Some(thread.clone());
+            let ready_rx = self.ready_rx.lock().take();
+            let config_options_ready = self.config_options_ready.clone();
+            let weak_thread = thread.downgrade();
+            let ready = cx.spawn(async move |cx| {
+                let result = match ready_rx {
+                    Some(rx) => rx.await.unwrap_or_else(|_| Err(anyhow!("load canceled"))),
+                    None => Ok(()),
+                };
+                if result.is_ok() {
+                    config_options_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if let Some(loaded_thread) = weak_thread.upgrade() {
+                    loaded_thread.update(cx, |thread, cx| thread.set_loading_history(false, cx));
+                }
+                result
+            });
+            Some(Task::ready(Ok(StreamingLoadSession { thread, ready })))
+        }
+
+        fn session_config_options(
+            &self,
+            _session_id: &acp_v2::SessionId,
+            _cx: &App,
+        ) -> Option<Rc<dyn acp_thread::AgentSessionConfigOptions>> {
+            if !self
+                .config_options_ready
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return None;
+            }
+            Some(Rc::new(StubStreamingConfigOptions {
+                options: vec![acp_v2::SessionConfigOption::select(
+                    "model",
+                    "Model",
+                    "fast",
+                    vec![acp_v2::SessionConfigSelectOption::new("fast", "Fast")],
+                )],
+            }))
+        }
+
+        fn auth_methods(&self) -> &[acp_v2::AuthMethod] {
+            &[]
+        }
+
+        fn authenticate(
+            &self,
+            _method_id: acp_v2::AuthMethodId,
+            _cx: &mut App,
+        ) -> Task<Result<()>> {
+            Task::ready(Ok(()))
+        }
+
+        fn prompt(
+            &self,
+            _params: acp_v2::PromptRequest,
+            _cx: &mut App,
+        ) -> Task<Result<acp_v1::PromptResponse>> {
+            self.prompt_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Task::ready(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+        }
+
+        fn cancel(&self, _session_id: &acp_v2::SessionId, _cx: &mut App) -> Result<()> {
+            Ok(())
+        }
+
+        fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
+            self
+        }
+    }
+
+    #[gpui::test]
+    async fn test_load_session_streaming_renders_progressively_and_refreshes_config_options(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
+        let connection_store =
+            cx.update(|_window, cx| cx.new(|cx| AgentConnectionStore::new(project.clone(), cx)));
+
+        let (ready_tx, ready_rx) = futures::channel::oneshot::channel();
+        let connection = StreamingLoadAgentConnection::new(ready_rx);
+        let thread_slot = connection.thread_slot.clone();
+        let prompt_count = connection.prompt_count.clone();
+
+        let conversation_view = cx.update(|window, cx| {
+            cx.new(|cx| {
+                ConversationView::new(
+                    Rc::new(StubAgentServer::new(connection)),
+                    connection_store,
+                    Agent::Custom { id: "Test".into() },
+                    Some(acp_v2::SessionId::new("streaming-session")),
+                    None,
+                    None,
+                    None,
+                    None,
+                    workspace.downgrade(),
+                    project,
+                    Some(thread_store),
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+            })
+        });
+
+        cx.run_until_parked();
+
+        // Connected immediately before `ready` resolves, without marking empty history prematurely.
+        let thread_view = conversation_view.read_with(cx, |view, cx| {
+            let thread_view = view
+                .active_thread()
+                .expect("view should attach progressively before ready resolves")
+                .clone();
+            let state = thread_view.read(cx);
+            assert!(state.thread.read(cx).is_loading_history());
+            assert!(!state.resumed_without_history);
+            assert!(state.config_options_view.is_none());
+            assert_eq!(state.list_state.item_count(), 0);
+            thread_view
+        });
+
+        // Stream entries live while `session/load` is still in flight.
+        let thread = thread_slot
+            .lock()
+            .clone()
+            .expect("streaming thread should be registered");
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk::new(
+                        "First message".into(),
+                    )),
+                    cx,
+                )
+                .expect("user chunk should apply");
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                        "First response".into(),
+                    )),
+                    cx,
+                )
+                .expect("agent chunk should apply");
+        });
+        cx.run_until_parked();
+
+        thread_view.read_with(cx, |state, cx| {
+            assert!(state.thread.read(cx).is_loading_history());
+            assert_eq!(state.list_state.item_count(), 2);
+            assert!(state.config_options_view.is_none());
+        });
+
+        // Submitting while history is still replaying is guarded so it does not race session/load.
+        let editor = message_editor(&conversation_view, cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Too early", window, cx);
+        });
+        thread_view.update_in(cx, |view, window, cx| {
+            view.send(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(prompt_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Complete the load: history flag clears and config_options_view refreshes.
+        ready_tx.send(Ok(())).expect("send ready ok");
+        cx.run_until_parked();
+
+        thread_view.read_with(cx, |state, cx| {
+            assert!(!state.thread.read(cx).is_loading_history());
+            assert!(!state.resumed_without_history);
+            assert!(state.config_options_view.is_some());
+            assert_eq!(state.list_state.item_count(), 2);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_load_session_streaming_handles_empty_history_and_ready_failures(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let open_streaming_view = |ready_rx, cx: &mut VisualTestContext| {
+            let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
+            let connection_store = cx
+                .update(|_window, cx| cx.new(|cx| AgentConnectionStore::new(project.clone(), cx)));
+            let connection = StreamingLoadAgentConnection::new(ready_rx);
+            cx.update(|window, cx| {
+                cx.new(|cx| {
+                    ConversationView::new(
+                        Rc::new(StubAgentServer::new(connection)),
+                        connection_store,
+                        Agent::Custom { id: "Test".into() },
+                        Some(acp_v2::SessionId::new("streaming-edge-session")),
+                        None,
+                        None,
+                        None,
+                        None,
+                        workspace.downgrade(),
+                        project.clone(),
+                        Some(thread_store),
+                        AgentThreadSource::AgentPanel,
+                        window,
+                        cx,
+                    )
+                })
+            })
+        };
+
+        // 1. Empty history marks resumed_without_history only once ready finishes.
+        let (empty_tx, empty_rx) = futures::channel::oneshot::channel();
+        let empty_view = open_streaming_view(empty_rx, cx);
+        cx.run_until_parked();
+        empty_view.read_with(cx, |view, cx| {
+            let state = view.active_thread().expect("streaming view").read(cx);
+            assert!(!state.resumed_without_history);
+        });
+        empty_tx.send(Ok(())).expect("finish empty load");
+        cx.run_until_parked();
+        empty_view.read_with(cx, |view, cx| {
+            let state = view.active_thread().expect("streaming view").read(cx);
+            assert!(state.resumed_without_history);
+            assert!(!state.thread.read(cx).is_loading_history());
+        });
+
+        // 2. Non-auth ready error transitions to ServerState::LoadError.
+        let (err_tx, err_rx) = futures::channel::oneshot::channel();
+        let err_view = open_streaming_view(err_rx, cx);
+        cx.run_until_parked();
+        err_tx
+            .send(Err(anyhow!("replay failed")))
+            .expect("send load failure");
+        cx.run_until_parked();
+        err_view.read_with(cx, |view, _| {
+            assert!(matches!(view.server_state, ServerState::LoadError { .. }));
+        });
+
+        // 3. AuthRequired ready error transitions to Unauthenticated with no active thread.
+        let (auth_tx, auth_rx) = futures::channel::oneshot::channel();
+        let auth_view = open_streaming_view(auth_rx, cx);
+        cx.run_until_parked();
+        auth_tx
+            .send(Err(AuthRequired::new().into()))
+            .expect("send auth failure");
+        cx.run_until_parked();
+        auth_view.read_with(cx, |view, _| {
+            let connected = view
+                .as_connected()
+                .expect("auth required should remain connected in unauthenticated state");
+            assert!(!connected.auth_state.is_ok());
+            assert!(connected.active_view().is_none());
         });
     }
 

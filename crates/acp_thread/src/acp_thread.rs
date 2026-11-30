@@ -1735,6 +1735,7 @@ impl ToolCall {
                     None,
                     MarkdownOptions {
                         render_typst: true,
+                        defer_parsing: true,
                         ..Default::default()
                     },
                     cx,
@@ -3817,6 +3818,7 @@ impl Plan {
                                 render_metadata_blocks: true,
                                 render_typst: true,
                                 prefer_typst_markup: true,
+                                defer_parsing: true,
                                 ..Default::default()
                             },
                             cx,
@@ -3874,6 +3876,7 @@ impl PlanEntry {
                     MarkdownOptions {
                         render_typst: true,
                         prefer_typst_markup: true,
+                        defer_parsing: true,
                         ..Default::default()
                     },
                     cx,
@@ -4247,6 +4250,7 @@ pub struct AcpThread {
     end_turn_at_next_boundary: bool,
     pending_subagent_continuation: bool,
     separate_next_assistant_chunk: bool,
+    loading_history: bool,
     idle_sleep_prevention: IdleSleepPrevention,
 }
 
@@ -4614,6 +4618,7 @@ impl AcpThread {
             end_turn_at_next_boundary: false,
             pending_subagent_continuation: false,
             separate_next_assistant_chunk: false,
+            loading_history: false,
             idle_sleep_prevention: IdleSleepPrevention::Inactive,
             cancelling_follow_up_task: None,
             follow_up_interrupts_in_flight: 0,
@@ -4670,6 +4675,17 @@ impl AcpThread {
                 subagent.clear_session_state(cx).log_err();
                 subagent.invalidate_replayed_subagent_state(cx);
             });
+        }
+    }
+
+    pub fn is_loading_history(&self) -> bool {
+        self.loading_history
+    }
+
+    pub fn set_loading_history(&mut self, loading: bool, cx: &mut Context<Self>) {
+        if self.loading_history != loading {
+            self.loading_history = loading;
+            cx.notify();
         }
     }
 
@@ -20263,6 +20279,7 @@ mod tests {
                 )
                 .expect("tool call should convert")
             });
+            call.label.update(cx, |label, cx| label.ensure_parsed(cx));
             cx.run_until_parked();
             cx.read(|cx| {
                 let label = call.label.read(cx);
@@ -20361,6 +20378,7 @@ mod tests {
                 )
                 .expect("tool label update should apply");
             });
+            call.label.update(cx, |label, cx| label.ensure_parsed(cx));
             cx.run_until_parked();
             cx.read(|cx| {
                 let label = call.label.read(cx);
@@ -20373,6 +20391,116 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    async fn test_tool_call_label_and_plan_defer_parsing(cx: &mut TestAppContext) {
+        use markdown::parser::{MarkdownEvent, MarkdownTag};
+
+        init_test(cx);
+        let languages =
+            cx.update(|cx| Arc::new(LanguageRegistry::test(cx.background_executor().clone())));
+
+        let call = cx.update(|cx| {
+            ToolCall::from_acp(
+                acp_v1::ToolCall::new("tool", "Reading **file**").kind(acp_v1::ToolKind::Read),
+                Some(ToolCallStatus::Pending),
+                languages.clone(),
+                &HashMap::default(),
+                cx,
+            )
+            .expect("tool call should convert")
+        });
+        cx.run_until_parked();
+        call.label.read_with(cx, |label, _| {
+            assert_eq!(label.source().as_ref(), "Reading **file**");
+            assert!(!label.is_parsing());
+            assert!(!label.has_pending_render());
+            assert!(label.parsed_markdown().source().is_empty());
+        });
+        call.label.update(cx, |label, cx| label.ensure_parsed(cx));
+        cx.run_until_parked();
+        call.label.read_with(cx, |label, _| {
+            assert_eq!(
+                label.parsed_markdown().source().as_ref(),
+                "Reading **file**"
+            );
+            assert!(
+                label.parsed_markdown().events().iter().any(|(_, event)| {
+                    matches!(event, MarkdownEvent::Start(MarkdownTag::Strong))
+                })
+            );
+        });
+
+        let thread = new_test_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::Plan(acp_v1::Plan::new(vec![acp_v1::PlanEntry::new(
+                        "Ship **streaming** load",
+                        acp_v1::PlanEntryPriority::High,
+                        acp_v1::PlanEntryStatus::InProgress,
+                    )])),
+                    cx,
+                )
+                .expect("plan items update should apply");
+            thread.upsert_plan_markdown(
+                acp_v2::PlanMarkdown::new("markdown-plan", "# Plan\n\n*Step 1*"),
+                None,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let (item_markdown, plan_markdown) = thread.read_with(cx, |thread, _| {
+            let item_markdown = thread
+                .plans
+                .values()
+                .find_map(|plan| match &plan.content {
+                    PlanContent::Items(entries) => {
+                        entries.first().map(|entry| entry.content.clone())
+                    }
+                    PlanContent::Markdown { .. } => None,
+                })
+                .expect("items plan should exist");
+            let plan_markdown = thread
+                .plans
+                .values()
+                .find_map(|plan| match &plan.content {
+                    PlanContent::Markdown { markdown, .. } => Some(markdown.clone()),
+                    PlanContent::Items(_) => None,
+                })
+                .expect("markdown plan should exist");
+            (item_markdown, plan_markdown)
+        });
+
+        item_markdown.read_with(cx, |markdown, _| {
+            assert!(!markdown.is_parsing());
+            assert!(!markdown.has_pending_render());
+            assert!(markdown.parsed_markdown().source().is_empty());
+        });
+        plan_markdown.read_with(cx, |markdown, _| {
+            assert!(!markdown.is_parsing());
+            assert!(!markdown.has_pending_render());
+            assert!(markdown.parsed_markdown().source().is_empty());
+        });
+
+        item_markdown.update(cx, |markdown, cx| markdown.ensure_parsed(cx));
+        plan_markdown.update(cx, |markdown, cx| markdown.ensure_parsed(cx));
+        cx.run_until_parked();
+
+        item_markdown.read_with(cx, |markdown, _| {
+            assert_eq!(
+                markdown.parsed_markdown().source().as_ref(),
+                "Ship **streaming** load"
+            );
+        });
+        plan_markdown.read_with(cx, |markdown, _| {
+            assert_eq!(
+                markdown.parsed_markdown().source().as_ref(),
+                "# Plan\n\n*Step 1*"
+            );
+        });
     }
 
     #[gpui::test]

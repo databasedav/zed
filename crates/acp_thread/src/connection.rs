@@ -102,6 +102,14 @@ pub fn build_terminal_auth_task(
 
 pub const ZED_SUBAGENT_CONTINUATION_PROMPT: &str = "__zed_subagent_continuation__";
 
+/// Handle returned by [`AgentConnection::load_session_streaming`] as soon as
+/// the [`AcpThread`] is registered, allowing streamed replay notifications to
+/// appear in the UI before `session/load` finishes.
+pub struct StreamingLoadSession {
+    pub thread: Entity<AcpThread>,
+    pub ready: Task<Result<()>>,
+}
+
 pub trait AgentConnection {
     fn agent_id(&self) -> AgentId;
 
@@ -138,6 +146,20 @@ pub trait AgentConnection {
         _cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
         Task::ready(Err(anyhow::Error::msg("Loading sessions is not supported")))
+    }
+
+    /// Load an existing session by ID and return the thread immediately once
+    /// registered so replayed updates can stream live while `ready` awaits the
+    /// `session/load` response.
+    fn load_session_streaming(
+        self: Rc<Self>,
+        _session_id: acp_v2::SessionId,
+        _project: Entity<Project>,
+        _work_dirs: PathList,
+        _title: Option<SharedString>,
+        _cx: &mut App,
+    ) -> Option<Task<Result<StreamingLoadSession>>> {
+        None
     }
 
     /// Whether this agent supports explicitly closing existing sessions.

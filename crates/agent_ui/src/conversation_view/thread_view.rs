@@ -819,6 +819,7 @@ pub struct ThreadView {
     pub turn_fields: TurnFields,
     pub discarded_partial_edits: HashSet<acp_v2::ToolCallId>,
     pub is_loading_contents: bool,
+    pending_auto_submit: bool,
     pub new_server_version_available: Option<SharedString>,
     pub resumed_without_history: bool,
     elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
@@ -1080,6 +1081,29 @@ impl ThreadView {
         })
     }
 
+    pub(super) fn restore_draft(
+        &mut self,
+        blocks: Vec<acp_v2::ContentBlock>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if blocks.is_empty() || !self.message_editor.read(cx).is_empty(cx) {
+            return;
+        }
+        let thread = self.thread.clone();
+        self.message_editor.update(cx, |editor, cx| {
+            if blocks.iter().all(acp_thread::content::can_convert_to_v1) {
+                editor.set_message(blocks, window, cx);
+            } else {
+                thread.update(cx, |thread, cx| {
+                    thread.set_draft_prompt(Some(blocks.clone()), cx);
+                });
+                editor.set_read_only(true, cx);
+                editor.set_source_message(blocks, window, cx);
+            }
+        });
+    }
+
     pub(super) fn restore_recovery(
         &mut self,
         recovery: &ThreadRecovery,
@@ -1095,6 +1119,14 @@ impl ThreadView {
             );
         }
         self.message_queue.pause();
+    }
+
+    pub(super) fn finish_history_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_auto_submit && !self.thread.read(cx).is_loading_history() {
+            self.pending_auto_submit = false;
+            self.send(window, cx);
+        }
+        cx.notify();
     }
 
     pub(crate) fn new(
@@ -1445,6 +1477,7 @@ impl ThreadView {
             turn_fields: TurnFields::default(),
             discarded_partial_edits: HashSet::default(),
             is_loading_contents: false,
+            pending_auto_submit: false,
             new_server_version_available: None,
             elicitation_form_states: HashMap::default(),
             _cancel_task: None,
@@ -1505,7 +1538,11 @@ impl ThreadView {
             });
 
         if should_auto_submit {
-            this.send(window, cx);
+            if this.thread.read(cx).is_loading_history() {
+                this.pending_auto_submit = true;
+            } else {
+                this.send(window, cx);
+            }
         }
         this
     }
@@ -2465,7 +2502,7 @@ impl ThreadView {
         }
         let thread = &self.thread;
 
-        if self.is_loading_contents {
+        if self.is_loading_contents || thread.read(cx).is_loading_history() {
             return;
         }
 
@@ -7761,8 +7798,32 @@ impl ThreadView {
             .into_any()
     }
 
-    fn render_activity_status_label(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+    fn render_activity_status_label(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let thread = self.thread.read(cx);
+        if thread.is_loading_history() {
+            return Some(
+                h_flex()
+                    .id("loading-history-status")
+                    .debug_selector(|| "loading-history-status".into())
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Icon::new(IconName::LoadCircle)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted)
+                            .with_rotate_animation(3),
+                    )
+                    .child(
+                        Label::new("Loading history…")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .tooltip(Tooltip::text(
+                        "Loading previous messages from the agent session.",
+                    ))
+                    .into_any_element(),
+            );
+        }
         let (id, label, tooltip): (_, SharedString, _) = match thread.foreground_activity() {
             ForegroundActivity::Unconfirmed => (
                 "activity-unconfirmed",
@@ -7796,7 +7857,8 @@ impl ThreadView {
                 .id(id)
                 .debug_selector(move || id.into())
                 .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
-                .tooltip(Tooltip::text(tooltip)),
+                .tooltip(Tooltip::text(tooltip))
+                .into_any_element(),
         )
     }
 
@@ -8880,6 +8942,7 @@ impl ThreadView {
         let focus_handle = message_editor.focus_handle(cx);
 
         let is_generating = self.is_effectively_generating(cx);
+        let is_loading_history = self.thread.read(cx).is_loading_history();
         let is_unconfirmed = self.thread.read(cx).status() == ThreadStatus::Unconfirmed;
 
         if self.is_loading_contents {
@@ -8889,7 +8952,7 @@ impl ThreadView {
                 .tooltip(Tooltip::text("Loading Added Context…"))
                 .child(loading_contents_spinner(IconSize::default()))
                 .into_any_element()
-        } else if (is_generating || is_unconfirmed) && is_editor_empty {
+        } else if !is_loading_history && (is_generating || is_unconfirmed) && is_editor_empty {
             div()
                 .debug_selector(|| "stop-generation".into())
                 .child(
@@ -8919,14 +8982,16 @@ impl ThreadView {
             IconButton::new("send-message", send_icon)
                 .style(ButtonStyle::Filled)
                 .map(|this| {
-                    if is_editor_empty && !is_generating {
+                    if is_loading_history || (is_editor_empty && !is_generating) {
                         this.disabled(true).icon_color(Color::Muted)
                     } else {
                         this.icon_color(Color::Accent)
                     }
                 })
                 .tooltip(move |_window, cx| {
-                    if is_editor_empty && !is_generating {
+                    if is_loading_history {
+                        Tooltip::text("Loading history…")(_window, cx)
+                    } else if is_editor_empty && !is_generating {
                         Tooltip::for_action("Type to Send", &Chat, cx)
                     } else if is_generating {
                         let focus_handle = focus_handle.clone();
