@@ -1,4 +1,5 @@
 mod debug_log;
+mod mcp_oauth_proxy;
 mod runtime;
 mod session_updates;
 mod terminal_updates;
@@ -8,6 +9,7 @@ mod v2;
 
 use debug_log::AcpDebugLog;
 pub use debug_log::{AcpDebugMessage, AcpDebugMessageContent, AcpDebugMessageDirection};
+use mcp_oauth_proxy::McpOAuthProxy;
 use session_updates::{InboundSessionNotification, InboundSessionUpdate, PendingSessionUpdates};
 pub use terminal_updates::{DecodedTerminalNotification, DecodedTerminalUpdate};
 #[cfg(any(test, feature = "test-support"))]
@@ -33,7 +35,7 @@ use futures::{Future, channel::mpsc};
 use gpui::{App, AppContext as _, AsyncApp, Entity, SharedString, Subscription, Task, WeakEntity};
 use project::agent_server_store::{AgentServerCommand, AgentServerStore};
 use project::context_server_store::{
-    ContextServerConfiguration, ContextServerId, ContextServerOAuthToken, ContextServerStatus,
+    ContextServerConfiguration, ContextServerId, ContextServerOAuthProvider, ContextServerStatus,
     ContextServerStore,
 };
 use project::{AgentId, Project};
@@ -92,60 +94,166 @@ fn with_bearer_auth_header(
     }))
 }
 
+fn with_oauth_proxy_or_bearer(
+    id: &ContextServerId,
+    configuration: &Arc<ContextServerConfiguration>,
+    bearer_token: &str,
+    is_local: bool,
+    context_server_store: &Entity<ContextServerStore>,
+    cx: &mut App,
+) -> Arc<ContextServerConfiguration> {
+    if is_local
+        && let ContextServerConfiguration::Http {
+            url,
+            headers,
+            timeout,
+            oauth,
+        } = configuration.as_ref()
+    {
+        let shared_providers = context_server_store.read(cx).shared_oauth_providers();
+        let store_entity_id = context_server_store.entity_id();
+        match McpOAuthProxy::register_for_app(
+            cx,
+            store_entity_id,
+            shared_providers,
+            id.clone(),
+            url.clone(),
+            headers.clone(),
+        ) {
+            Ok((proxy_url, proxy_secret)) => {
+                let mut proxy_headers = HashMap::default();
+                proxy_headers.insert(
+                    "Authorization".to_string(),
+                    format!("Bearer {proxy_secret}"),
+                );
+                return Arc::new(ContextServerConfiguration::Http {
+                    url: proxy_url,
+                    headers: proxy_headers,
+                    timeout: *timeout,
+                    oauth: oauth.clone(),
+                });
+            }
+            Err(error) => {
+                log::warn!(
+                    "Failed to register loopback MCP OAuth proxy for '{}'; falling back to static bearer header: {error:#}",
+                    id
+                );
+            }
+        }
+    }
+    with_bearer_auth_header(configuration, bearer_token).unwrap_or_else(|| configuration.clone())
+}
+
 fn collect_mcp_configurations_for_project(
     project: &Entity<Project>,
-    cx: &App,
+    cx: &mut App,
 ) -> Vec<PendingMcpConfiguration> {
-    let store = project.read(cx).context_server_store().read(cx);
+    let context_server_store = project.read(cx).context_server_store();
     let is_local = project.read(cx).is_local();
-    store
-        .configured_server_ids()
-        .iter()
-        .filter_map(|id| {
-            let configuration = store.configuration_for_server(id)?;
-            match &*configuration {
-                ContextServerConfiguration::Custom { remote, .. }
-                | ContextServerConfiguration::Extension { remote, .. }
-                    if !is_local && !remote =>
-                {
-                    None
-                }
-                ContextServerConfiguration::Http { oauth, .. }
-                    if !configuration.has_static_auth_header() =>
-                {
-                    let status = store.status_for_server(id);
-                    if is_awaiting_oauth(status.as_ref()) || store.server_has_auth_challenge(id) {
-                        log::info!(
-                            "Skipping HTTP MCP server '{}' for ACP session because it requires authentication",
-                            id
-                        );
-                        return None;
+    enum CollectedEntry {
+        Ready(String, Arc<ContextServerConfiguration>),
+        CachedOAuth {
+            id: ContextServerId,
+            name: String,
+            configuration: Arc<ContextServerConfiguration>,
+            bearer_token: String,
+        },
+        PendingHttpOAuth {
+            id: ContextServerId,
+            name: String,
+            configuration: Arc<ContextServerConfiguration>,
+            has_oauth_config: bool,
+        },
+    }
+
+    let entries: Vec<CollectedEntry> = {
+        let store = context_server_store.read(cx);
+        store
+            .configured_server_ids()
+            .iter()
+            .filter_map(|id| {
+                let configuration = store.configuration_for_server(id)?;
+                match &*configuration {
+                    ContextServerConfiguration::Custom { remote, .. }
+                    | ContextServerConfiguration::Extension { remote, .. }
+                        if !is_local && !remote =>
+                    {
+                        None
                     }
-                    if let Some(token) = store.cached_oauth_bearer_token_for_server(id) {
-                        let resolved = with_bearer_auth_header(&configuration, &token)
-                            .unwrap_or(configuration);
-                        Some(PendingMcpConfiguration::Ready(id.0.to_string(), resolved))
-                    } else {
-                        Some(PendingMcpConfiguration::PendingHttpOAuth {
-                            id: id.clone(),
-                            name: id.0.to_string(),
-                            has_oauth_config: oauth.is_some(),
-                            configuration,
-                        })
+                    ContextServerConfiguration::Http { oauth, .. }
+                        if !configuration.has_static_auth_header() =>
+                    {
+                        let status = store.status_for_server(id);
+                        if is_awaiting_oauth(status.as_ref()) || store.server_has_auth_challenge(id)
+                        {
+                            log::info!(
+                                "Skipping HTTP MCP server '{}' for ACP session because it requires authentication",
+                                id
+                            );
+                            return None;
+                        }
+                        if let Some(bearer_token) = store.cached_oauth_bearer_token_for_server(id) {
+                            Some(CollectedEntry::CachedOAuth {
+                                id: id.clone(),
+                                name: id.0.to_string(),
+                                configuration,
+                                bearer_token,
+                            })
+                        } else {
+                            Some(CollectedEntry::PendingHttpOAuth {
+                                id: id.clone(),
+                                name: id.0.to_string(),
+                                has_oauth_config: oauth.is_some(),
+                                configuration,
+                            })
+                        }
                     }
+                    _ => Some(CollectedEntry::Ready(id.0.to_string(), configuration)),
                 }
-                _ => Some(PendingMcpConfiguration::Ready(
-                    id.0.to_string(),
-                    configuration,
-                )),
+            })
+            .collect()
+    };
+
+    entries
+        .into_iter()
+        .map(|entry| match entry {
+            CollectedEntry::Ready(name, configuration) => {
+                PendingMcpConfiguration::Ready(name, configuration)
             }
+            CollectedEntry::CachedOAuth {
+                id,
+                name,
+                configuration,
+                bearer_token,
+            } => {
+                let resolved = with_oauth_proxy_or_bearer(
+                    &id,
+                    &configuration,
+                    &bearer_token,
+                    is_local,
+                    &context_server_store,
+                    cx,
+                );
+                PendingMcpConfiguration::Ready(name, resolved)
+            }
+            CollectedEntry::PendingHttpOAuth {
+                id,
+                name,
+                configuration,
+                has_oauth_config,
+            } => PendingMcpConfiguration::PendingHttpOAuth {
+                id,
+                name,
+                configuration,
+                has_oauth_config,
+            },
         })
         .collect()
 }
 
 fn try_mcp_configurations_for_project_sync(
     project: &Entity<Project>,
-    cx: &App,
+    cx: &mut App,
 ) -> Option<Vec<(String, Arc<ContextServerConfiguration>)>> {
     let pending = collect_mcp_configurations_for_project(project, cx);
     let mut resolved = Vec::with_capacity(pending.len());
@@ -164,9 +272,10 @@ async fn resolve_mcp_configurations_for_project(
     project: Entity<Project>,
     cx: &mut AsyncApp,
 ) -> Vec<(String, Arc<ContextServerConfiguration>)> {
-    let (context_server_store, pending) = cx.update(|cx| {
+    let (context_server_store, is_local, pending) = cx.update(|cx| {
         (
             project.read(cx).context_server_store(),
+            project.read(cx).is_local(),
             collect_mcp_configurations_for_project(&project, cx),
         )
     });
@@ -183,14 +292,17 @@ async fn resolve_mcp_configurations_for_project(
                 configuration,
                 has_oauth_config,
             } => {
-                match ContextServerStore::oauth_token_for_server(
+                match ContextServerStore::resolve_oauth_token_provider(
                     context_server_store.clone(),
                     id.clone(),
                     cx,
                 )
                 .await
                 {
-                    ContextServerOAuthToken::Bearer(token) => {
+                    ContextServerOAuthProvider::Ready {
+                        provider: _,
+                        access_token,
+                    } => {
                         let auth_blocked = context_server_store.read_with(cx, |store, _| {
                             let status = store.status_for_server(&id);
                             is_awaiting_oauth(status.as_ref())
@@ -202,18 +314,26 @@ async fn resolve_mcp_configurations_for_project(
                                 id
                             );
                         } else {
-                            let configuration = with_bearer_auth_header(&configuration, &token)
-                                .unwrap_or(configuration);
+                            let configuration = cx.update(|cx| {
+                                with_oauth_proxy_or_bearer(
+                                    &id,
+                                    &configuration,
+                                    &access_token,
+                                    is_local,
+                                    &context_server_store,
+                                    cx,
+                                )
+                            });
                             resolved.push((name, configuration));
                         }
                     }
-                    ContextServerOAuthToken::Unavailable => {
+                    ContextServerOAuthProvider::Unavailable => {
                         log::info!(
                             "Skipping HTTP MCP server '{}' for ACP session because its OAuth token is expired or unavailable",
                             id
                         );
                     }
-                    ContextServerOAuthToken::NotConfigured => {
+                    ContextServerOAuthProvider::NotConfigured => {
                         let is_ready_unauthenticated = !has_oauth_config
                             && context_server_store.read_with(cx, |store, _| {
                                 matches!(
@@ -1671,7 +1791,12 @@ done
 mod mcp_oauth_tests {
     use super::*;
     use gpui::TestAppContext;
+    use http_client::{AsyncBody, FakeHttpClient, Response, Url};
+    use parking_lot::Mutex;
     use project::context_server_store::TestHttpServerOAuth;
+    use std::io::{Read as _, Write as _};
+    use std::net::{Ipv4Addr, TcpStream};
+    use std::time::Duration;
 
     #[gpui::test]
     async fn test_resolve_mcp_configurations_forwards_oauth_bearer_and_skips_auth_required(
@@ -1681,13 +1806,35 @@ mod mcp_oauth_tests {
             let store = settings::SettingsStore::test(cx);
             cx.set_global(store);
         });
+        let seen_upstream: Arc<Mutex<Vec<(String, Option<String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_for_http = seen_upstream.clone();
+        let fake_http = FakeHttpClient::create(move |request| {
+            let seen = seen_for_http.clone();
+            async move {
+                let uri = request.uri().to_string();
+                let auth = request
+                    .headers()
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    .map(String::from);
+                seen.lock().push((uri, auth));
+                Ok(Response::builder()
+                    .status(200)
+                    .header("Content-Type", "application/json")
+                    .body(AsyncBody::from(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#))
+                    .unwrap())
+            }
+        });
+        cx.update(|cx| cx.set_http_client(fake_http));
+
         let fs = fs::FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
         let context_server_store =
             project.read_with(cx, |project, _| project.context_server_store());
 
         context_server_store.update(cx, |store, cx| {
-            // 1. Authenticated OAuth HTTP MCP server (e.g. runpod): must forward Bearer token.
+            // 1. Authenticated OAuth HTTP MCP server (e.g. runpod): routed via local OAuth proxy.
             store.test_insert_http_server(
                 "runpod",
                 "https://mcp.runpod.io/",
@@ -1723,7 +1870,7 @@ mod mcp_oauth_tests {
                 ContextServerStatus::Running,
                 cx,
             );
-            // 5. Static Authorization header: must be preserved untouched.
+            // 5. Static Authorization header: must be preserved untouched without proxying.
             store.test_insert_http_server(
                 "static-auth",
                 "https://mcp.static.example/",
@@ -1735,7 +1882,7 @@ mod mcp_oauth_tests {
                 ContextServerStatus::Running,
                 cx,
             );
-            // 6. Running public HTTP MCP server without auth: forwarded as-is.
+            // 6. Running public HTTP MCP server without auth: forwarded as-is without proxying.
             store.test_insert_http_server(
                 "public-docs",
                 "https://mcp.public.example/",
@@ -1764,18 +1911,61 @@ mod mcp_oauth_tests {
             "Expired OAuth HTTP MCP server should be skipped instead of forwarded without auth"
         );
 
-        match by_name.get("runpod").map(|config| config.as_ref()) {
-            Some(ContextServerConfiguration::Http { headers, .. }) => {
-                assert_eq!(
-                    headers.get("Authorization").map(String::as_str),
-                    Some("Bearer oauth-access-token")
+        let (proxy_url, proxy_auth) = match by_name.get("runpod").map(|config| config.as_ref()) {
+            Some(ContextServerConfiguration::Http { url, headers, .. }) => {
+                assert_eq!(url.scheme(), "http");
+                assert_eq!(url.host_str(), Some("127.0.0.1"));
+                assert!(url.path().starts_with("/mcp/"));
+                let auth = headers
+                    .get("Authorization")
+                    .cloned()
+                    .expect("proxy Authorization header");
+                assert!(auth.starts_with("Bearer "));
+                assert_ne!(
+                    auth, "Bearer oauth-access-token",
+                    "raw OAuth token must stay inside Zed proxy"
                 );
+                (url.clone(), auth)
             }
             other => panic!("expected HTTP config for runpod, got {other:?}"),
-        }
+        };
+
+        // Calling the loopback proxy URL must attach the real OAuth bearer token upstream.
+        let port = proxy_url.port().expect("loopback proxy port");
+        let path = proxy_url.path();
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+        let mut stream =
+            TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect to local OAuth proxy");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set write timeout");
+        let request_text = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {proxy_auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request_text.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut response_bytes = Vec::new();
+        stream.read_to_end(&mut response_bytes).unwrap();
+        let response_text = String::from_utf8(response_bytes).expect("UTF-8 response");
+        assert!(
+            response_text.starts_with("HTTP/1.1 200 OK\r\n"),
+            "got: {response_text}"
+        );
+        let upstream_calls = seen_upstream.lock().clone();
+        assert_eq!(upstream_calls.len(), 1);
+        assert_eq!(upstream_calls[0].0, "https://mcp.runpod.io/");
+        assert_eq!(
+            upstream_calls[0].1.as_deref(),
+            Some("Bearer oauth-access-token")
+        );
 
         match by_name.get("static-auth").map(|config| config.as_ref()) {
-            Some(ContextServerConfiguration::Http { headers, .. }) => {
+            Some(ContextServerConfiguration::Http { url, headers, .. }) => {
+                assert_eq!(url.as_str(), "https://mcp.static.example/");
                 assert_eq!(
                     headers.get("Authorization").map(String::as_str),
                     Some("Bearer static-secret")
@@ -1785,10 +1975,39 @@ mod mcp_oauth_tests {
         }
 
         match by_name.get("public-docs").map(|config| config.as_ref()) {
-            Some(ContextServerConfiguration::Http { headers, .. }) => {
+            Some(ContextServerConfiguration::Http { url, headers, .. }) => {
+                assert_eq!(url.as_str(), "https://mcp.public.example/");
                 assert!(headers.is_empty());
             }
             other => panic!("expected HTTP config for public-docs, got {other:?}"),
+        }
+
+        // Non-local (remote) projects must keep the upstream URL with static Bearer auth.
+        let remote_config = Arc::new(ContextServerConfiguration::Http {
+            url: Url::parse("https://mcp.cloudflare.com/mcp").unwrap(),
+            headers: HashMap::default(),
+            timeout: None,
+            oauth: None,
+        });
+        let remote_resolved = cx.update(|cx| {
+            with_oauth_proxy_or_bearer(
+                &ContextServerId(Arc::from("cloudflare")),
+                &remote_config,
+                "remote-oauth-token",
+                false,
+                &context_server_store,
+                cx,
+            )
+        });
+        match remote_resolved.as_ref() {
+            ContextServerConfiguration::Http { url, headers, .. } => {
+                assert_eq!(url.as_str(), "https://mcp.cloudflare.com/mcp");
+                assert_eq!(
+                    headers.get("Authorization").map(String::as_str),
+                    Some("Bearer remote-oauth-token")
+                );
+            }
+            other => panic!("expected remote HTTP config, got {other:?}"),
         }
     }
 }

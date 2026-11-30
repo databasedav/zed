@@ -1197,6 +1197,15 @@ pub trait OAuthTokenProvider: Send + Sync {
     /// Attempts to refresh the access token. Returns `true` if a new token was
     /// obtained and the request should be retried.
     async fn try_refresh(&self) -> Result<bool>;
+
+    /// Attempts to refresh the access token, deduplicating concurrent refreshes
+    /// so single-use rotating refresh tokens are not replayed.
+    ///
+    /// Pass `None` for proactive refresh after [`Self::access_token`] returned
+    /// `None`, or `Some(token)` after `token` was rejected with HTTP `401`.
+    async fn try_refresh_for_token(&self, _failed_token: Option<&str>) -> Result<bool> {
+        self.try_refresh().await
+    }
 }
 
 /// Concrete `OAuthTokenProvider` backed by a full persisted OAuth session and
@@ -1205,6 +1214,9 @@ pub trait OAuthTokenProvider: Send + Sync {
 /// the keychain on startup.
 pub struct McpOAuthTokenProvider {
     session: SyncMutex<OAuthSession>,
+    // Serializes concurrent refresh calls across HTTP transport and loopback
+    // proxy requests so rotating refresh tokens are only exchanged once.
+    refresh_lock: futures::lock::Mutex<()>,
     http_client: Arc<dyn HttpClient>,
     token_refresh_tx: Option<mpsc::UnboundedSender<OAuthSession>>,
 }
@@ -1217,6 +1229,7 @@ impl McpOAuthTokenProvider {
     ) -> Self {
         Self {
             session: SyncMutex::new(session),
+            refresh_lock: futures::lock::Mutex::new(()),
             http_client,
             token_refresh_tx,
         }
@@ -1229,21 +1242,24 @@ impl McpOAuthTokenProvider {
                 .is_some_and(|now_with_buffer| expires_at <= now_with_buffer)
         })
     }
-}
 
-#[async_trait]
-impl OAuthTokenProvider for McpOAuthTokenProvider {
-    fn access_token(&self) -> Option<String> {
-        let session = self.session.lock();
-        if Self::access_token_is_expired(&session.tokens) {
-            return None;
-        }
-        Some(session.tokens.access_token.clone())
-    }
-
-    async fn try_refresh(&self) -> Result<bool> {
+    async fn refresh_locked(
+        &self,
+        failed_token: Option<&str>,
+        force_refresh: bool,
+    ) -> Result<bool> {
+        let _refresh_guard = self.refresh_lock.lock().await;
         let (refresh_token, token_endpoint, resource, client_id, client_secret) = {
             let session = self.session.lock();
+            if !force_refresh && !Self::access_token_is_expired(&session.tokens) {
+                let already_refreshed = match failed_token {
+                    Some(failed) => session.tokens.access_token != failed,
+                    None => true,
+                };
+                if already_refreshed {
+                    return Ok(true);
+                }
+            }
             match session.tokens.refresh_token.clone() {
                 Some(refresh_token) => (
                     refresh_token,
@@ -1289,6 +1305,25 @@ impl OAuthTokenProvider for McpOAuthTokenProvider {
                 Ok(false)
             }
         }
+    }
+}
+
+#[async_trait]
+impl OAuthTokenProvider for McpOAuthTokenProvider {
+    fn access_token(&self) -> Option<String> {
+        let session = self.session.lock();
+        if Self::access_token_is_expired(&session.tokens) {
+            return None;
+        }
+        Some(session.tokens.access_token.clone())
+    }
+
+    async fn try_refresh(&self) -> Result<bool> {
+        self.refresh_locked(None, true).await
+    }
+
+    async fn try_refresh_for_token(&self, failed_token: Option<&str>) -> Result<bool> {
+        self.refresh_locked(failed_token, false).await
     }
 }
 
@@ -2891,6 +2926,59 @@ mod tests {
             assert!(!refreshed);
             // The old token should still be in place.
             assert_eq!(provider.access_token().as_deref(), Some("old-access"));
+        });
+    }
+
+    #[test]
+    fn test_mcp_oauth_provider_deduplicates_concurrent_expiry_and_401_refreshes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        gpui::block_on(async {
+            let expired = SystemTime::now() - Duration::from_secs(60);
+            let session = make_test_session("expired-access", Some("rotating-rt-1"), Some(expired));
+            let refresh_calls = Arc::new(AtomicUsize::new(0));
+            let refresh_calls_for_http = refresh_calls.clone();
+
+            let http_client = make_fake_http_client(move |_req| {
+                let count = refresh_calls_for_http.fetch_add(1, Ordering::SeqCst) + 1;
+                Box::pin(async move {
+                    json_response(
+                        200,
+                        &format!(
+                            r#"{{
+                                "access_token": "fresh-access-{count}",
+                                "refresh_token": "rotating-rt-{}",
+                                "expires_in": 3600
+                            }}"#,
+                            count + 1
+                        ),
+                    )
+                })
+            });
+
+            let provider = Arc::new(McpOAuthTokenProvider::new(session, http_client, None));
+
+            // Concurrent proactive refreshes on an expired token must exchange once.
+            let (first, second) = futures::future::join(
+                provider.try_refresh_for_token(None),
+                provider.try_refresh_for_token(None),
+            )
+            .await;
+            assert!(first.unwrap());
+            assert!(second.unwrap());
+            assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(provider.access_token().as_deref(), Some("fresh-access-1"));
+
+            // Concurrent 401 refreshes for the same rejected token must also exchange once.
+            let (third, fourth) = futures::future::join(
+                provider.try_refresh_for_token(Some("fresh-access-1")),
+                provider.try_refresh_for_token(Some("fresh-access-1")),
+            )
+            .await;
+            assert!(third.unwrap());
+            assert!(fourth.unwrap());
+            assert_eq!(refresh_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(provider.access_token().as_deref(), Some("fresh-access-2"));
         });
     }
 }

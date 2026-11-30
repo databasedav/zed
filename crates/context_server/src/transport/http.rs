@@ -103,7 +103,11 @@ impl HttpTransport {
     /// Build a POST request for the given message body, attaching all standard
     /// headers (content-type, accept, session ID, static headers, and bearer
     /// token if available).
-    fn build_request(&self, message: &[u8]) -> Result<http_client::Request<AsyncBody>> {
+    fn build_request(
+        &self,
+        message: &[u8],
+        bearer_token: Option<&str>,
+    ) -> Result<http_client::Request<AsyncBody>> {
         let mut request_builder = Request::builder()
             .method(Method::POST)
             .uri(&self.endpoint)
@@ -118,7 +122,7 @@ impl HttpTransport {
         }
 
         // Attach bearer token when a token provider is present.
-        if let Some(token) = self.token_provider.as_ref().and_then(|p| p.access_token()) {
+        if let Some(token) = bearer_token {
             request_builder = request_builder.header("Authorization", format!("Bearer {}", token));
         }
 
@@ -159,13 +163,22 @@ impl HttpTransport {
         // If we currently have no access token, try refreshing before sending
         // the request so restored but expired sessions do not need an initial
         // 401 round-trip before they can recover.
-        if let Some(ref provider) = self.token_provider {
-            if provider.access_token().is_none() {
-                provider.try_refresh().await.unwrap_or(false);
+        let sent_token = if let Some(ref provider) = self.token_provider {
+            match provider.access_token() {
+                Some(token) => Some(token),
+                None => {
+                    if provider.try_refresh_for_token(None).await.unwrap_or(false) {
+                        provider.access_token()
+                    } else {
+                        None
+                    }
+                }
             }
-        }
+        } else {
+            None
+        };
 
-        let request = self.build_request(message.as_bytes())?;
+        let request = self.build_request(message.as_bytes(), sent_token.as_deref())?;
         let mut response = self.http_client.send(request).await?;
 
         // On 401, try refreshing the token and retry once.
@@ -185,9 +198,15 @@ impl HttpTransport {
                 });
 
             if let Some(ref provider) = self.token_provider {
-                if provider.try_refresh().await.unwrap_or(false) {
+                if provider
+                    .try_refresh_for_token(sent_token.as_deref())
+                    .await
+                    .unwrap_or(false)
+                {
                     // Retry with the refreshed token.
-                    let retry_request = self.build_request(message.as_bytes())?;
+                    let refreshed_token = provider.access_token();
+                    let retry_request =
+                        self.build_request(message.as_bytes(), refreshed_token.as_deref())?;
                     response = self.http_client.send(retry_request).await?;
 
                     // If still 401 after refresh, give up.

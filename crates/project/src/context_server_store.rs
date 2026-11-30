@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result};
 use collections::{HashMap, HashSet};
 pub use context_server::ContextServerId;
 use context_server::client::StdinPrefix;
+pub use context_server::oauth::OAuthTokenProvider;
 use context_server::oauth::{self, McpOAuthTokenProvider, OAuthDiscovery, OAuthSession};
 use context_server::transport::HttpTransport;
 use context_server::{ContextServer, ContextServerCommand};
@@ -74,6 +75,50 @@ pub enum ContextServerOAuthToken {
     NotConfigured,
     /// A valid OAuth bearer access token ready to attach as an `Authorization` header.
     Bearer(String),
+    /// The server uses OAuth, but its token is expired and could not be refreshed.
+    Unavailable,
+}
+
+/// Thread-safe handle to the active OAuth token providers managed by a
+/// [`ContextServerStore`]. Shared with local ACP loopback proxies so long-lived
+/// ACP sessions always read the latest provider (including after token refresh
+/// or interactive re-authentication) without blocking on the UI thread.
+#[derive(Clone, Default)]
+pub struct SharedOAuthTokenProviders(
+    Arc<parking_lot::RwLock<HashMap<ContextServerId, Arc<dyn OAuthTokenProvider>>>>,
+);
+
+impl SharedOAuthTokenProviders {
+    pub fn get(&self, id: &ContextServerId) -> Option<Arc<dyn OAuthTokenProvider>> {
+        self.0.read().get(id).cloned()
+    }
+
+    fn insert(&self, id: ContextServerId, provider: Arc<dyn OAuthTokenProvider>) {
+        self.0.write().insert(id, provider);
+    }
+
+    fn get_or_insert(
+        &self,
+        id: ContextServerId,
+        provider: Arc<dyn OAuthTokenProvider>,
+    ) -> Arc<dyn OAuthTokenProvider> {
+        self.0.write().entry(id).or_insert(provider).clone()
+    }
+
+    fn remove(&self, id: &ContextServerId) {
+        self.0.write().remove(id);
+    }
+}
+
+pub enum ContextServerOAuthProvider {
+    /// No OAuth token provider or stored OAuth session exists for this server.
+    NotConfigured,
+    /// A live or keychain-restored OAuth token provider with a currently valid
+    /// access token ready for immediate use and future automatic refreshes.
+    Ready {
+        provider: Arc<dyn OAuthTokenProvider>,
+        access_token: String,
+    },
     /// The server uses OAuth, but its token is expired and could not be refreshed.
     Unavailable,
 }
@@ -321,6 +366,7 @@ pub struct ContextServerStore {
     state: ContextServerStoreState,
     context_server_settings: HashMap<Arc<str>, ContextServerSettingsEntry>,
     servers: HashMap<ContextServerId, ContextServerState>,
+    shared_oauth_providers: SharedOAuthTokenProviders,
     server_ids: Vec<ContextServerId>,
     worktree_store: Entity<WorktreeStore>,
     project: Option<WeakEntity<Project>>,
@@ -537,6 +583,28 @@ impl ContextServerStore {
                 )))
             }
         };
+        self.test_insert_http_server_with_provider(
+            id.0.as_ref(),
+            url.as_str(),
+            headers,
+            token_provider,
+            status,
+            cx,
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn test_insert_http_server_with_provider(
+        &mut self,
+        id: &str,
+        url: &str,
+        headers: HashMap<String, String>,
+        token_provider: Option<Arc<dyn oauth::OAuthTokenProvider>>,
+        status: ContextServerStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let id = ContextServerId(Arc::from(id));
+        let url = url::Url::parse(url).expect("valid test MCP HTTP URL");
         let transport = HttpTransport::new_with_token_provider(
             cx.http_client(),
             url.to_string(),
@@ -626,6 +694,7 @@ impl ContextServerStore {
         if !self.server_ids.contains(&id) {
             self.server_ids.push(id.clone());
         }
+        self.sync_shared_oauth_provider(&id, &state);
         self.servers.insert(id, state);
     }
 
@@ -715,6 +784,7 @@ impl ContextServerStore {
             needs_server_update: false,
             ai_disabled,
             servers: HashMap::default(),
+            shared_oauth_providers: SharedOAuthTokenProviders::default(),
             server_ids: Default::default(),
             update_servers_task: None,
             context_server_factory,
@@ -750,7 +820,20 @@ impl ContextServerStore {
     }
 
     pub fn cached_oauth_bearer_token_for_server(&self, id: &ContextServerId) -> Option<String> {
-        self.get_server(id)?.oauth_token_provider()?.access_token()
+        self.oauth_token_provider_for_server(id)?.access_token()
+    }
+
+    pub fn oauth_token_provider_for_server(
+        &self,
+        id: &ContextServerId,
+    ) -> Option<Arc<dyn OAuthTokenProvider>> {
+        self.get_server(id)
+            .and_then(|server| server.oauth_token_provider())
+            .or_else(|| self.shared_oauth_providers.get(id))
+    }
+
+    pub fn shared_oauth_providers(&self) -> SharedOAuthTokenProviders {
+        self.shared_oauth_providers.clone()
     }
 
     pub fn server_has_auth_challenge(&self, id: &ContextServerId) -> bool {
@@ -763,10 +846,23 @@ impl ContextServerStore {
         id: ContextServerId,
         cx: &mut AsyncApp,
     ) -> ContextServerOAuthToken {
-        let (live_provider, server_url) = store.read_with(cx, |store, _| {
-            let live_provider = store
-                .get_server(&id)
-                .and_then(|server| server.oauth_token_provider());
+        match Self::resolve_oauth_token_provider(store, id, cx).await {
+            ContextServerOAuthProvider::Ready { access_token, .. } => {
+                ContextServerOAuthToken::Bearer(access_token)
+            }
+            ContextServerOAuthProvider::Unavailable => ContextServerOAuthToken::Unavailable,
+            ContextServerOAuthProvider::NotConfigured => ContextServerOAuthToken::NotConfigured,
+        }
+    }
+
+    pub async fn resolve_oauth_token_provider(
+        store: Entity<Self>,
+        id: ContextServerId,
+        cx: &mut AsyncApp,
+    ) -> ContextServerOAuthProvider {
+        let (live_provider, shared_providers, server_url) = store.read_with(cx, |store, _| {
+            let live_provider = store.oauth_token_provider_for_server(&id);
+            let shared_providers = store.shared_oauth_providers.clone();
             let server_url =
                 store
                     .configuration_for_server(&id)
@@ -778,36 +874,43 @@ impl ContextServerStore {
                         }
                         _ => None,
                     });
-            (live_provider, server_url)
+            (live_provider, shared_providers, server_url)
         });
 
         if let Some(provider) = live_provider {
-            if let Some(token) = provider.access_token() {
-                return ContextServerOAuthToken::Bearer(token);
+            shared_providers.insert(id.clone(), provider.clone());
+            if let Some(access_token) = provider.access_token() {
+                return ContextServerOAuthProvider::Ready {
+                    provider,
+                    access_token,
+                };
             }
-            return match provider.try_refresh().await {
+            return match provider.try_refresh_for_token(None).await {
                 Ok(true) => provider
                     .access_token()
-                    .map(ContextServerOAuthToken::Bearer)
-                    .unwrap_or(ContextServerOAuthToken::Unavailable),
-                Ok(false) => ContextServerOAuthToken::Unavailable,
+                    .map(|access_token| ContextServerOAuthProvider::Ready {
+                        provider,
+                        access_token,
+                    })
+                    .unwrap_or(ContextServerOAuthProvider::Unavailable),
+                Ok(false) => ContextServerOAuthProvider::Unavailable,
                 Err(error) => {
                     log::warn!("{id} OAuth token refresh failed: {error}");
-                    ContextServerOAuthToken::Unavailable
+                    ContextServerOAuthProvider::Unavailable
                 }
             };
         }
 
         let Some(server_url) = server_url else {
-            return ContextServerOAuthToken::NotConfigured;
+            return ContextServerOAuthProvider::NotConfigured;
         };
         let credentials_provider = cx.update(|cx| zed_credentials_provider::global(cx));
         let session = match Self::load_session(&credentials_provider, &server_url, cx).await {
             Ok(Some(session)) => session,
-            Ok(None) => return ContextServerOAuthToken::NotConfigured,
+            Ok(None) => return ContextServerOAuthProvider::NotConfigured,
             Err(error) => {
                 log::warn!("{id} failed to load cached OAuth session: {error}");
-                return ContextServerOAuthToken::NotConfigured;
+                return ContextServerOAuthProvider::NotConfigured;
             }
         };
 
@@ -820,18 +923,25 @@ impl ContextServerStore {
             credentials_provider,
             cx,
         );
-        if let Some(token) = provider.access_token() {
-            return ContextServerOAuthToken::Bearer(token);
+        let provider = shared_providers.get_or_insert(id.clone(), provider);
+        if let Some(access_token) = provider.access_token() {
+            return ContextServerOAuthProvider::Ready {
+                provider,
+                access_token,
+            };
         }
-        match provider.try_refresh().await {
+        match provider.try_refresh_for_token(None).await {
             Ok(true) => provider
                 .access_token()
-                .map(ContextServerOAuthToken::Bearer)
-                .unwrap_or(ContextServerOAuthToken::Unavailable),
-            Ok(false) => ContextServerOAuthToken::Unavailable,
+                .map(|access_token| ContextServerOAuthProvider::Ready {
+                    provider,
+                    access_token,
+                })
+                .unwrap_or(ContextServerOAuthProvider::Unavailable),
+            Ok(false) => ContextServerOAuthProvider::Unavailable,
             Err(error) => {
                 log::warn!("{id} cached OAuth session refresh failed: {error}");
-                ContextServerOAuthToken::Unavailable
+                ContextServerOAuthProvider::Unavailable
             }
         }
     }
@@ -1150,6 +1260,7 @@ impl ContextServerStore {
             .servers
             .remove(id)
             .context("Context server not found")?;
+        self.shared_oauth_providers.remove(id);
         self.server_working_directories.remove(id);
 
         if let ContextServerConfiguration::Http { url, .. } = state.configuration().as_ref() {
@@ -1988,6 +2099,7 @@ impl ContextServerStore {
         };
 
         let id = id.clone();
+        self.shared_oauth_providers.remove(&id);
         self.stop_server(&id, cx)?;
 
         cx.spawn(async move |this, cx| {
@@ -2012,6 +2124,20 @@ impl ContextServerStore {
         Ok(())
     }
 
+    fn sync_shared_oauth_provider(&self, id: &ContextServerId, state: &ContextServerState) {
+        let status = ContextServerStatus::from_state(state);
+        if matches!(
+            status,
+            ContextServerStatus::AuthRequired
+                | ContextServerStatus::ClientSecretRequired { .. }
+                | ContextServerStatus::Authenticating
+        ) {
+            self.shared_oauth_providers.remove(id);
+        } else if let Some(provider) = state.server().oauth_token_provider() {
+            self.shared_oauth_providers.insert(id.clone(), provider);
+        }
+    }
+
     fn update_server_state(
         &mut self,
         id: ContextServerId,
@@ -2019,6 +2145,7 @@ impl ContextServerStore {
         cx: &mut Context<Self>,
     ) {
         let status = ContextServerStatus::from_state(&state);
+        self.sync_shared_oauth_provider(&id, &state);
         self.servers.insert(id.clone(), state);
         cx.emit(ServerStatusChangedEvent {
             server_id: id,
