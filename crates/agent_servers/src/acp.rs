@@ -119,12 +119,9 @@ fn with_oauth_proxy_or_bearer(
             oauth,
         } = configuration.as_ref()
     {
-        let shared_providers = context_server_store.read(cx).shared_oauth_providers();
-        let store_entity_id = context_server_store.entity_id();
         match McpOAuthProxy::register_for_app(
             cx,
-            store_entity_id,
-            shared_providers,
+            context_server_store,
             id.clone(),
             url.clone(),
             headers.clone(),
