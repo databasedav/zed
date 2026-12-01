@@ -57,6 +57,8 @@ pub const GEMINI_TERMINAL_AUTH_METHOD_ID: &str = "spawn-gemini-cli";
 const PARAMETERIZED_MODEL_PICKER_META_KEY: &str = "parameterizedModelPicker";
 const ZED_TRUNCATE_SESSION_META_KEY: &str = "zed_truncate_session";
 const ZED_USER_MESSAGE_ID_META_KEY: &str = "zed_user_message_id";
+const ZED_LOADABLE_SUBAGENTS_META_KEY: &str = "zed_loadable_subagents";
+const ZED_SUBAGENT_MESSAGING_META_KEY: &str = "zed_subagent_messaging";
 
 fn shared_session_error(error: Arc<anyhow::Error>) -> anyhow::Error {
     if let Some(protocol_error) = error.downcast_ref::<agent_client_protocol::Error>() {
@@ -875,7 +877,7 @@ fn client_capabilities_for_agent(agent_id: &AgentId) -> acp::ClientCapabilities 
         ("zed_diagnostics".into(), true.into()),
         ("zed_steer_at_boundary".into(), true.into()),
         ("zed_async_subagents".into(), true.into()),
-        ("zed_subagent_messaging".into(), true.into()),
+        (ZED_SUBAGENT_MESSAGING_META_KEY.into(), true.into()),
         (ZED_NATIVE_SUBAGENTS_META_KEY.into(), true.into()),
         (ZED_THREAD_HISTORY_META_KEY.into(), true.into()),
         (ZED_TRUNCATE_SESSION_META_KEY.into(), true.into()),
@@ -1955,14 +1957,20 @@ fn supports_openable_session_fork(agent_capabilities: &acp::AgentCapabilities) -
             || agent_capabilities.session_capabilities.resume.is_some())
 }
 
-fn supports_zed_session_truncate(agent_capabilities: &acp::AgentCapabilities) -> bool {
-    let has_truncate_flag = |meta: &Option<acp::Meta>| {
-        meta.as_ref()
-            .and_then(|meta| meta.get(ZED_TRUNCATE_SESSION_META_KEY))
-            == Some(&serde_json::Value::Bool(true))
+fn agent_meta_flag(agent_capabilities: &acp::AgentCapabilities, key: &str) -> bool {
+    let has_flag = |meta: &Option<acp::Meta>| {
+        meta.as_ref().and_then(|meta| meta.get(key)) == Some(&serde_json::Value::Bool(true))
     };
-    has_truncate_flag(&agent_capabilities.meta)
-        || has_truncate_flag(&agent_capabilities.session_capabilities.meta)
+    has_flag(&agent_capabilities.meta) || has_flag(&agent_capabilities.session_capabilities.meta)
+}
+
+fn supports_zed_session_truncate(agent_capabilities: &acp::AgentCapabilities) -> bool {
+    agent_meta_flag(agent_capabilities, ZED_TRUNCATE_SESSION_META_KEY)
+}
+
+fn supports_zed_loadable_subagents(agent_capabilities: &acp::AgentCapabilities) -> bool {
+    agent_meta_flag(agent_capabilities, ZED_LOADABLE_SUBAGENTS_META_KEY)
+        || agent_meta_flag(agent_capabilities, ZED_SUBAGENT_MESSAGING_META_KEY)
 }
 
 fn send_prompt_request(
@@ -2292,7 +2300,7 @@ impl AgentConnection for AcpConnection {
     }
 
     fn announces_subagents(&self) -> bool {
-        self.accepts_subagent_updates
+        self.accepts_subagent_updates && !supports_zed_loadable_subagents(&self.agent_capabilities)
     }
 
     fn supports_resume_session(&self) -> bool {
@@ -11976,6 +11984,156 @@ exit 7
                 thread.to_markdown(cx),
                 "## User\n\nTurn 1\n\n## Assistant\n\nAnswer 1\n\n"
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_zed_loadable_subagents_disables_announced_subagents_and_enables_messaging(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+
+        let fs = project::FakeFs::new(cx.executor());
+        let project = Project::test(fs, [std::path::Path::new("/a")], cx).await;
+
+        async fn connect_with_caps(
+            project: &Entity<Project>,
+            agent_capabilities: acp::AgentCapabilities,
+            cx: &mut gpui::TestAppContext,
+        ) -> (Rc<AcpConnection>, Task<()>) {
+            let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+            let agent_future = Agent
+                .v1()
+                .name("fake-subagent-caps-agent")
+                .on_receive_request(
+                    async move |req: acp::InitializeRequest, responder, _cx| {
+                        responder.respond(
+                            acp::InitializeResponse::new(req.protocol_version)
+                                .agent_capabilities(agent_capabilities.clone()),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_transport);
+
+            let agent_io_task = cx.background_executor.spawn(async move {
+                agent_future.await.ok();
+            });
+
+            let sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>> =
+                Rc::new(RefCell::new(HashMap::default()));
+            let client_session_list: Rc<RefCell<Option<Rc<AcpSessionList>>>> =
+                Rc::new(RefCell::new(None));
+            let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded::<ForegroundWork>();
+            let (connection_tx, connection_rx) = futures::channel::oneshot::channel();
+            let client_future = connect_client_future(
+                "zed-loadable-subagents-test",
+                client_transport,
+                dispatch_tx.clone(),
+                connection_tx,
+                futures::future::pending(),
+            );
+            let client_io_task = cx.background_executor.spawn(async move {
+                client_future.await.ok();
+            });
+            let client_conn = connection_rx.await.expect("client connection");
+            let init_response = client_conn
+                .send_request(
+                    acp::InitializeRequest::new(ProtocolVersion::V1)
+                        .client_capabilities(client_capabilities_for_agent(&AgentId::new("test"))),
+                )
+                .block_task()
+                .await
+                .expect("initialize");
+
+            let request_elicitations = cx.new(|_| ElicitationStore::default());
+            let dispatch_context = ClientContext {
+                sessions: sessions.clone(),
+                session_list: client_session_list,
+                request_elicitations: request_elicitations.clone(),
+                active_request_scopes: None,
+                pending_session_updates: None,
+                accepts_subagent_updates: true,
+                auth_status: Default::default(),
+            };
+            let dispatch_task = cx.spawn(async move |mut cx| {
+                use futures::StreamExt as _;
+                while let Some(work) = dispatch_rx.next().await {
+                    work.run(&mut cx, &dispatch_context);
+                }
+            });
+            let agent_server_store =
+                project.read_with(cx, |project, _| project.agent_server_store().downgrade());
+            let connection = Rc::new(cx.update(|cx| {
+                AcpConnection::new_for_test(
+                    client_conn,
+                    sessions,
+                    init_response.agent_capabilities,
+                    true,
+                    request_elicitations,
+                    agent_server_store,
+                    client_io_task,
+                    dispatch_tx,
+                    dispatch_task,
+                    cx,
+                )
+            }));
+            (connection, agent_io_task)
+        }
+
+        let subagent_id = acp_v2::SessionId::new("subagent-1");
+
+        // 1. Default ACP v1 agent with load_session=true and no Zed meta flags follows the RFD.
+        let (rfd_conn, _rfd_agent) = connect_with_caps(
+            &project,
+            acp::AgentCapabilities::default().load_session(true),
+            cx,
+        )
+        .await;
+        cx.update(|cx| {
+            assert!(rfd_conn.announces_subagents());
+            assert!(!rfd_conn.supports_subagent_messaging(&subagent_id, cx));
+        });
+
+        // 2. Agent advertising `zed_loadable_subagents: true` on `agent_capabilities._meta`
+        // opts into session/load subagents and messaging.
+        let loadable_meta = acp::Meta::from_iter([(
+            ZED_LOADABLE_SUBAGENTS_META_KEY.into(),
+            serde_json::Value::Bool(true),
+        )]);
+        let (loadable_conn, _loadable_agent) = connect_with_caps(
+            &project,
+            acp::AgentCapabilities::default()
+                .load_session(true)
+                .meta(loadable_meta),
+            cx,
+        )
+        .await;
+        cx.update(|cx| {
+            assert!(!loadable_conn.announces_subagents());
+            assert!(loadable_conn.supports_subagent_messaging(&subagent_id, cx));
+        });
+
+        // 3. Agent advertising `zed_subagent_messaging: true` on `session_capabilities._meta`
+        // also opts into session/load subagents and messaging.
+        let session_meta = acp::Meta::from_iter([(
+            ZED_SUBAGENT_MESSAGING_META_KEY.into(),
+            serde_json::Value::Bool(true),
+        )]);
+        let (session_meta_conn, _session_meta_agent) = connect_with_caps(
+            &project,
+            acp::AgentCapabilities::default()
+                .load_session(true)
+                .session_capabilities(acp::SessionCapabilities::new().meta(session_meta)),
+            cx,
+        )
+        .await;
+        cx.update(|cx| {
+            assert!(!session_meta_conn.announces_subagents());
+            assert!(session_meta_conn.supports_subagent_messaging(&subagent_id, cx));
         });
     }
 
