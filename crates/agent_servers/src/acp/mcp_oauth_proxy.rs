@@ -1,11 +1,11 @@
 use anyhow::{Context as _, Result, anyhow};
 use collections::{HashMap, HashSet};
 use futures::{AsyncReadExt as _, AsyncWriteExt as _, FutureExt as _, select_biased};
-use gpui::{App, EntityId, Global};
+use gpui::{App, Entity, EntityId, Global};
 use http_client::{AsyncBody, HttpClient, Request, Url, http};
 use parking_lot::{Mutex, RwLock};
 use project::context_server_store::{
-    ContextServerId, OAuthTokenProvider, SharedOAuthTokenProviders,
+    ContextServerId, ContextServerStore, OAuthTokenProvider, SharedOAuthTokenProviders,
 };
 use rand::RngCore as _;
 use smol::net::{TcpListener, TcpStream};
@@ -32,8 +32,6 @@ struct ProxyRoute {
 struct RegisteredRoute {
     route_id: String,
     proxy_secret: String,
-    upstream_url: Url,
-    static_headers: HashMap<String, String>,
 }
 
 /// Per-`App` loopback HTTP reverse proxy for OAuth-authenticated HTTP MCP servers
@@ -49,6 +47,9 @@ pub(super) struct McpOAuthProxy {
     port: u16,
     routes: Arc<RwLock<HashMap<String, Arc<ProxyRoute>>>>,
     route_index: Mutex<HashMap<(EntityId, ContextServerId), RegisteredRoute>>,
+    observed_stores: Mutex<HashSet<EntityId>>,
+    #[cfg(test)]
+    active_connections: Arc<AtomicUsize>,
     shutdown_tx: Option<async_channel::Sender<()>>,
 }
 
@@ -63,8 +64,7 @@ impl Drop for McpOAuthProxy {
 impl McpOAuthProxy {
     pub(super) fn register_for_app(
         cx: &mut App,
-        store_entity_id: EntityId,
-        shared_providers: SharedOAuthTokenProviders,
+        context_server_store: &Entity<ContextServerStore>,
         server_id: ContextServerId,
         upstream_url: Url,
         static_headers: HashMap<String, String>,
@@ -73,15 +73,33 @@ impl McpOAuthProxy {
             let proxy = Self::spawn()?;
             cx.set_global(proxy);
         }
+        let store_entity_id = context_server_store.entity_id();
+        let shared_providers = context_server_store.read(cx).shared_oauth_providers();
         let http_client = cx.http_client();
-        cx.global::<Self>().register_route(
+        let registered = cx.global::<Self>().register_route(
             store_entity_id,
             shared_providers,
             server_id,
             upstream_url,
             static_headers,
             http_client,
-        )
+        )?;
+
+        let should_observe_store = cx
+            .global::<Self>()
+            .observed_stores
+            .lock()
+            .insert(store_entity_id);
+        if should_observe_store {
+            cx.observe_release(context_server_store, move |_store, cx| {
+                if let Some(proxy) = cx.try_global::<Self>() {
+                    proxy.remove_routes_for_store(store_entity_id);
+                }
+            })
+            .detach();
+        }
+
+        Ok(registered)
     }
 
     fn spawn() -> Result<Self> {
@@ -97,9 +115,13 @@ impl McpOAuthProxy {
 
         let routes: Arc<RwLock<HashMap<String, Arc<ProxyRoute>>>> =
             Arc::new(RwLock::new(HashMap::default()));
+        let active_connections = Arc::new(AtomicUsize::new(0));
         let (shutdown_tx, shutdown_rx) = async_channel::bounded::<()>(1);
 
         let routes_for_worker = routes.clone();
+        #[cfg(test)]
+        let active_connections_for_struct = active_connections.clone();
+        let active_connections_for_worker = active_connections;
         thread::Builder::new()
             .name("mcp-oauth-proxy".to_string())
             .spawn(move || {
@@ -115,7 +137,6 @@ impl McpOAuthProxy {
                             return;
                         }
                     };
-                    let active_connections = Arc::new(AtomicUsize::new(0));
                     loop {
                         let accepted = select_biased! {
                             _ = shutdown_rx.recv().fuse() => break,
@@ -123,9 +144,10 @@ impl McpOAuthProxy {
                         };
                         match accepted {
                             Ok((stream, _peer_address)) => {
-                                let previous = active_connections.fetch_add(1, Ordering::AcqRel);
+                                let previous =
+                                    active_connections_for_worker.fetch_add(1, Ordering::AcqRel);
                                 if previous >= MAX_CONCURRENT_CONNECTIONS {
-                                    active_connections.fetch_sub(1, Ordering::AcqRel);
+                                    active_connections_for_worker.fetch_sub(1, Ordering::AcqRel);
                                     log::warn!(
                                         "Loopback MCP OAuth proxy reached connection limit ({MAX_CONCURRENT_CONNECTIONS})"
                                     );
@@ -133,7 +155,7 @@ impl McpOAuthProxy {
                                     continue;
                                 }
                                 let routes = routes_for_worker.clone();
-                                let counter = active_connections.clone();
+                                let counter = active_connections_for_worker.clone();
                                 executor_for_loop
                                     .spawn(async move {
                                         let _guard = ConnectionCounterGuard(counter);
@@ -158,6 +180,9 @@ impl McpOAuthProxy {
             port,
             routes,
             route_index: Mutex::new(HashMap::default()),
+            observed_stores: Mutex::new(HashSet::default()),
+            #[cfg(test)]
+            active_connections: active_connections_for_struct,
             shutdown_tx: Some(shutdown_tx),
         })
     }
@@ -172,15 +197,19 @@ impl McpOAuthProxy {
         http_client: Arc<dyn HttpClient>,
     ) -> Result<(Url, String)> {
         let index_key = (store_entity_id, server_id.clone());
-        let mut route_index = self.route_index.lock();
-
-        if let Some(existing) = route_index.get(&index_key)
-            && existing.upstream_url == upstream_url
-            && existing.static_headers == static_headers
-        {
-            let route_id = existing.route_id.clone();
-            let proxy_secret = existing.proxy_secret.clone();
-            let updated_route = Arc::new(ProxyRoute {
+        let (route_id, proxy_secret) = {
+            let mut route_index = self.route_index.lock();
+            // Reuse the existing route_id and proxy_secret so already-running ACP
+            // sessions keep working seamlessly when the server's config changes.
+            let registered = route_index
+                .entry(index_key)
+                .or_insert_with(|| RegisteredRoute {
+                    route_id: random_hex_token(16),
+                    proxy_secret: random_hex_token(32),
+                });
+            let route_id = registered.route_id.clone();
+            let proxy_secret = registered.proxy_secret.clone();
+            let route = Arc::new(ProxyRoute {
                 server_id,
                 upstream_url,
                 static_headers,
@@ -188,43 +217,38 @@ impl McpOAuthProxy {
                 shared_providers,
                 http_client,
             });
-            self.routes.write().insert(route_id.clone(), updated_route);
-            let proxy_url = Url::parse(&format!("http://127.0.0.1:{}/mcp/{route_id}", self.port))
-                .context("failed to format loopback MCP OAuth proxy URL")?;
-            return Ok((proxy_url, proxy_secret));
-        }
-
-        let route_id = random_hex_token(16);
-        let proxy_secret = random_hex_token(32);
-        let route = Arc::new(ProxyRoute {
-            server_id,
-            upstream_url: upstream_url.clone(),
-            static_headers: static_headers.clone(),
-            proxy_secret: proxy_secret.clone(),
-            shared_providers,
-            http_client,
-        });
-
-        let previous = route_index.insert(
-            index_key,
-            RegisteredRoute {
-                route_id: route_id.clone(),
-                proxy_secret: proxy_secret.clone(),
-                upstream_url,
-                static_headers,
-            },
-        );
-        {
-            let mut routes = self.routes.write();
-            if let Some(previous_route) = previous {
-                routes.remove(&previous_route.route_id);
-            }
-            routes.insert(route_id.clone(), route);
-        }
+            self.routes.write().insert(route_id.clone(), route);
+            (route_id, proxy_secret)
+        };
 
         let proxy_url = Url::parse(&format!("http://127.0.0.1:{}/mcp/{route_id}", self.port))
             .context("failed to format loopback MCP OAuth proxy URL")?;
         Ok((proxy_url, proxy_secret))
+    }
+
+    fn remove_routes_for_store(&self, store_entity_id: EntityId) {
+        self.observed_stores.lock().remove(&store_entity_id);
+        let mut route_index = self.route_index.lock();
+        let mut removed_route_ids = Vec::new();
+        route_index.retain(|(entity_id, _), registered| {
+            if *entity_id == store_entity_id {
+                removed_route_ids.push(registered.route_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !removed_route_ids.is_empty() {
+            let mut routes = self.routes.write();
+            for route_id in removed_route_ids {
+                routes.remove(&route_id);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn active_connections(&self) -> usize {
+        self.active_connections.load(Ordering::Acquire)
     }
 }
 
@@ -689,19 +713,26 @@ async fn resolve_refreshed_token_after_401(
     }
 }
 
+enum StreamReadOutcome {
+    UpstreamChunk(std::io::Result<usize>),
+    ClientDisconnected,
+}
+
 async fn handle_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     routes: Arc<RwLock<HashMap<String, Arc<ProxyRoute>>>>,
 ) -> Result<()> {
     stream.set_nodelay(true).log_err();
+    let mut stream_reader = stream.clone();
+    let mut stream_writer = stream;
     let mut read_buffer = Vec::new();
 
     loop {
-        let head = match read_request_head(&mut stream, &mut read_buffer).await? {
+        let head = match read_request_head(&mut stream_reader, &mut read_buffer).await? {
             ReadHeadOutcome::Eof => break,
             ReadHeadOutcome::HeaderTooLarge => {
                 write_simple_response(
-                    &mut stream,
+                    &mut stream_writer,
                     431,
                     "Request Header Fields Too Large",
                     "Request headers too large",
@@ -712,7 +743,7 @@ async fn handle_connection(
             }
             ReadHeadOutcome::BadRequest => {
                 write_simple_response(
-                    &mut stream,
+                    &mut stream_writer,
                     400,
                     "Bad Request",
                     "Malformed HTTP request",
@@ -735,40 +766,43 @@ async fn handle_connection(
             name.eq_ignore_ascii_case("expect") && value.eq_ignore_ascii_case("100-continue")
         });
         if expects_continue {
-            stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
-            stream.flush().await?;
+            stream_writer
+                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .await?;
+            stream_writer.flush().await?;
         }
 
-        let body = match read_request_body(&mut stream, &mut read_buffer, &head.headers).await {
-            Ok(body) => body,
-            Err(BodyReadError::BadRequest) => {
-                write_simple_response(
-                    &mut stream,
-                    400,
-                    "Bad Request",
-                    "Malformed HTTP request body",
-                    true,
-                )
-                .await?;
-                break;
-            }
-            Err(BodyReadError::PayloadTooLarge) => {
-                write_simple_response(
-                    &mut stream,
-                    413,
-                    "Payload Too Large",
-                    "HTTP request body exceeds proxy limit",
-                    true,
-                )
-                .await?;
-                break;
-            }
-            Err(BodyReadError::Io(error)) => return Err(error),
-        };
+        let body =
+            match read_request_body(&mut stream_reader, &mut read_buffer, &head.headers).await {
+                Ok(body) => body,
+                Err(BodyReadError::BadRequest) => {
+                    write_simple_response(
+                        &mut stream_writer,
+                        400,
+                        "Bad Request",
+                        "Malformed HTTP request body",
+                        true,
+                    )
+                    .await?;
+                    break;
+                }
+                Err(BodyReadError::PayloadTooLarge) => {
+                    write_simple_response(
+                        &mut stream_writer,
+                        413,
+                        "Payload Too Large",
+                        "HTTP request body exceeds proxy limit",
+                        true,
+                    )
+                    .await?;
+                    break;
+                }
+                Err(BodyReadError::Io(error)) => return Err(error),
+            };
 
         if head.method.eq_ignore_ascii_case("OPTIONS") {
             write_simple_response(
-                &mut stream,
+                &mut stream_writer,
                 403,
                 "Forbidden",
                 "Forbidden",
@@ -788,7 +822,7 @@ async fn handle_connection(
 
         let Some(route_rest) = request_path.strip_prefix("/mcp/") else {
             write_simple_response(
-                &mut stream,
+                &mut stream_writer,
                 404,
                 "Not Found",
                 "Unknown MCP OAuth proxy route",
@@ -809,7 +843,7 @@ async fn handle_connection(
         let route = routes.read().get(route_id).cloned();
         let Some(route) = route else {
             write_simple_response(
-                &mut stream,
+                &mut stream_writer,
                 404,
                 "Not Found",
                 "Unknown MCP OAuth proxy route",
@@ -824,7 +858,7 @@ async fn handle_connection(
 
         if !verify_bearer_secret(&head.headers, &route.proxy_secret) {
             write_simple_response(
-                &mut stream,
+                &mut stream_writer,
                 401,
                 "Unauthorized",
                 "Unauthorized",
@@ -839,7 +873,7 @@ async fn handle_connection(
 
         let Some(provider) = route.shared_providers.get(&route.server_id) else {
             write_simple_response(
-                &mut stream,
+                &mut stream_writer,
                 401,
                 "Unauthorized",
                 "MCP server OAuth session unavailable; sign in again in Zed",
@@ -873,7 +907,7 @@ async fn handle_connection(
                     route.server_id
                 );
                 write_simple_response(
-                    &mut stream,
+                    &mut stream_writer,
                     502,
                     "Bad Gateway",
                     "Upstream MCP server request failed",
@@ -914,7 +948,7 @@ async fn handle_connection(
                             route.server_id
                         );
                         write_simple_response(
-                            &mut stream,
+                            &mut stream_writer,
                             502,
                             "Bad Gateway",
                             "Upstream MCP server request failed after OAuth refresh",
@@ -975,34 +1009,78 @@ async fn handle_connection(
             header_bytes.extend_from_slice(b"Connection: keep-alive\r\n\r\n");
         }
 
-        stream.write_all(&header_bytes).await?;
-        stream.flush().await?;
+        stream_writer.write_all(&header_bytes).await?;
+        stream_writer.flush().await?;
 
+        let mut client_disconnected = false;
         if !no_body && !known_zero_length {
             let mut chunk_buffer = [0u8; STREAM_CHUNK_BYTES];
+            let mut peer_probe_buffer = [0u8; 4096];
+            let mut discarded_peer_bytes = 0usize;
             let body_reader = upstream_response.body_mut();
             loop {
-                let bytes_read = body_reader.read(&mut chunk_buffer).await?;
+                let outcome = {
+                    let mut body_read = std::pin::pin!(body_reader.read(&mut chunk_buffer).fuse());
+                    loop {
+                        // Watch the client read half while upstream is idle so disconnected SSE
+                        // clients promptly drop the upstream stream and release the connection slot.
+                        let can_poll_peer = if force_close {
+                            discarded_peer_bytes < MAX_HEADER_BYTES
+                        } else {
+                            read_buffer.len() < MAX_HEADER_BYTES
+                        };
+                        if !can_poll_peer {
+                            break StreamReadOutcome::UpstreamChunk(body_read.await);
+                        }
+                        select_biased! {
+                            result = body_read => break StreamReadOutcome::UpstreamChunk(result),
+                            peer_read = stream_reader.read(&mut peer_probe_buffer).fuse() => {
+                                match peer_read {
+                                    Ok(0) | Err(_) => break StreamReadOutcome::ClientDisconnected,
+                                    Ok(bytes_from_peer) => {
+                                        if force_close {
+                                            discarded_peer_bytes = discarded_peer_bytes
+                                                .saturating_add(bytes_from_peer);
+                                        } else {
+                                            read_buffer.extend_from_slice(
+                                                &peer_probe_buffer[..bytes_from_peer],
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+
+                let bytes_read = match outcome {
+                    StreamReadOutcome::ClientDisconnected => {
+                        client_disconnected = true;
+                        break;
+                    }
+                    StreamReadOutcome::UpstreamChunk(result) => result?,
+                };
+
                 if bytes_read == 0 {
                     if use_chunked {
-                        stream.write_all(b"0\r\n\r\n").await?;
-                        stream.flush().await?;
+                        stream_writer.write_all(b"0\r\n\r\n").await?;
+                        stream_writer.flush().await?;
                     }
                     break;
                 }
                 if use_chunked {
                     let prefix = format!("{bytes_read:x}\r\n");
-                    stream.write_all(prefix.as_bytes()).await?;
-                    stream.write_all(&chunk_buffer[..bytes_read]).await?;
-                    stream.write_all(b"\r\n").await?;
+                    stream_writer.write_all(prefix.as_bytes()).await?;
+                    stream_writer.write_all(&chunk_buffer[..bytes_read]).await?;
+                    stream_writer.write_all(b"\r\n").await?;
                 } else {
-                    stream.write_all(&chunk_buffer[..bytes_read]).await?;
+                    stream_writer.write_all(&chunk_buffer[..bytes_read]).await?;
                 }
-                stream.flush().await?;
+                stream_writer.flush().await?;
             }
         }
 
-        if force_close {
+        if client_disconnected || force_close {
             break;
         }
     }
@@ -1020,8 +1098,8 @@ mod tests {
     use project::context_server_store::ContextServerStatus;
     use std::io::{Read as _, Write as _};
     use std::net::TcpStream as StdTcpStream;
-    use std::sync::atomic::AtomicUsize;
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::time::{Duration, Instant};
 
     struct RotatingTestOAuthProvider {
         token: Mutex<Option<String>>,
@@ -1240,11 +1318,9 @@ mod tests {
         });
 
         let (proxy_url, proxy_secret) = cx.update(|cx| {
-            let shared_providers = context_server_store.read(cx).shared_oauth_providers();
             McpOAuthProxy::register_for_app(
                 cx,
-                context_server_store.entity_id(),
-                shared_providers,
+                &context_server_store,
                 ContextServerId(Arc::from("cloudflare")),
                 Url::parse("https://mcp.cloudflare.com/mcp").unwrap(),
                 HashMap::from_iter([("X-Static-Config".to_string(), "kept".to_string())]),
@@ -1395,11 +1471,9 @@ mod tests {
         });
 
         let (proxy_url, proxy_secret) = cx.update(|cx| {
-            let shared_providers = context_server_store.read(cx).shared_oauth_providers();
             McpOAuthProxy::register_for_app(
                 cx,
-                context_server_store.entity_id(),
-                shared_providers,
+                &context_server_store,
                 ContextServerId(Arc::from("stream-mcp")),
                 Url::parse("https://mcp.stream.example/mcp").unwrap(),
                 HashMap::default(),
@@ -1445,5 +1519,477 @@ mod tests {
             text.contains("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1}\n\n"),
             "got: {text}"
         );
+    }
+
+    struct IdleSseBodyState {
+        initial_chunk: Vec<u8>,
+        wakers: Vec<std::task::Waker>,
+    }
+
+    struct IdleSseBody {
+        state: Mutex<IdleSseBodyState>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl IdleSseBody {
+        fn new(initial_chunk: &[u8], dropped: Arc<AtomicBool>) -> Self {
+            Self {
+                state: Mutex::new(IdleSseBodyState {
+                    initial_chunk: initial_chunk.to_vec(),
+                    wakers: Vec::new(),
+                }),
+                dropped,
+            }
+        }
+    }
+
+    impl Drop for IdleSseBody {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl futures::AsyncRead for IdleSseBody {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buffer: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let mut state = self.state.lock();
+            if !state.initial_chunk.is_empty() {
+                let copy_length = state.initial_chunk.len().min(buffer.len());
+                buffer[..copy_length].copy_from_slice(&state.initial_chunk[..copy_length]);
+                state.initial_chunk.drain(..copy_length);
+                return std::task::Poll::Ready(Ok(copy_length));
+            }
+            state.wakers.push(cx.waker().clone());
+            std::task::Poll::Pending
+        }
+    }
+
+    #[gpui::test]
+    async fn test_proxy_re_registration_updates_route_in_place_without_404(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+
+        let seen_requests: Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_for_http = seen_requests.clone();
+
+        let fake_http = FakeHttpClient::create(move |request| {
+            let seen = seen_for_http.clone();
+            async move {
+                let uri = request.uri().to_string();
+                let config_version = request
+                    .headers()
+                    .get("x-config-version")
+                    .and_then(|value| value.to_str().ok())
+                    .map(String::from);
+                let extra_header = request
+                    .headers()
+                    .get("x-extra-header")
+                    .and_then(|value| value.to_str().ok())
+                    .map(String::from);
+                seen.lock()
+                    .push((uri.clone(), config_version, extra_header));
+
+                Ok(Response::builder()
+                    .status(200)
+                    .header("Content-Type", "application/json")
+                    .body(AsyncBody::from(format!(r#"{{"uri":"{uri}"}}"#)))
+                    .unwrap())
+            }
+        });
+        cx.update(|cx| cx.set_http_client(fake_http));
+
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let context_server_store =
+            project.read_with(cx, |project, _| project.context_server_store());
+
+        let provider: Arc<dyn OAuthTokenProvider> =
+            Arc::new(RotatingTestOAuthProvider::new(Some("oauth-token"), vec![]));
+        context_server_store.update(cx, |store, cx| {
+            store.test_insert_http_server_with_provider(
+                "cloudflare",
+                "https://mcp-v1.example/mcp",
+                HashMap::from_iter([("X-Config-Version".to_string(), "v1".to_string())]),
+                Some(provider),
+                ContextServerStatus::Running,
+                cx,
+            );
+        });
+
+        let (initial_url, initial_secret) = cx.update(|cx| {
+            McpOAuthProxy::register_for_app(
+                cx,
+                &context_server_store,
+                ContextServerId(Arc::from("cloudflare")),
+                Url::parse("https://mcp-v1.example/mcp").unwrap(),
+                HashMap::from_iter([("X-Config-Version".to_string(), "v1".to_string())]),
+            )
+            .expect("register initial route")
+        });
+
+        let port = initial_url.port().expect("loopback port");
+        let path = initial_url.path().to_string();
+
+        let (status_before, _, body_before) = send_raw_http_request(
+            port,
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {initial_secret}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(status_before, 200);
+        assert!(body_before.contains("https://mcp-v1.example/mcp"));
+
+        let (updated_url, updated_secret) = cx.update(|cx| {
+            McpOAuthProxy::register_for_app(
+                cx,
+                &context_server_store,
+                ContextServerId(Arc::from("cloudflare")),
+                Url::parse("https://mcp-v2.example/v2/mcp").unwrap(),
+                HashMap::from_iter([
+                    ("X-Config-Version".to_string(), "v2".to_string()),
+                    ("X-Extra-Header".to_string(), "added".to_string()),
+                ]),
+            )
+            .expect("re-register route with updated config")
+        });
+
+        assert_eq!(updated_url, initial_url);
+        assert_eq!(updated_secret, initial_secret);
+
+        let (status_after, _, body_after) = send_raw_http_request(
+            port,
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {initial_secret}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(status_after, 200);
+        assert!(body_after.contains("https://mcp-v2.example/v2/mcp"));
+
+        let recorded = seen_requests.lock().clone();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].0, "https://mcp-v1.example/mcp");
+        assert_eq!(recorded[0].1.as_deref(), Some("v1"));
+        assert_eq!(recorded[0].2, None);
+        assert_eq!(recorded[1].0, "https://mcp-v2.example/v2/mcp");
+        assert_eq!(recorded[1].1.as_deref(), Some("v2"));
+        assert_eq!(recorded[1].2.as_deref(), Some("added"));
+
+        cx.read(|cx| {
+            let proxy = cx.global::<McpOAuthProxy>();
+            assert_eq!(proxy.routes.read().len(), 1);
+            assert_eq!(proxy.route_index.lock().len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_proxy_cleans_up_idle_sse_stream_on_client_disconnect(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+
+        let sse_body_dropped = Arc::new(AtomicBool::new(false));
+        let sse_body_dropped_for_http = sse_body_dropped.clone();
+
+        let fake_http = FakeHttpClient::create(move |request| {
+            let dropped = sse_body_dropped_for_http.clone();
+            async move {
+                let accept = request
+                    .headers()
+                    .get("accept")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("");
+                if accept.contains("text/event-stream") {
+                    Ok(Response::builder()
+                        .status(200)
+                        .header("Content-Type", "text/event-stream")
+                        .body(AsyncBody::from_reader(IdleSseBody::new(
+                            b"event: ready\ndata: ok\n\n",
+                            dropped,
+                        )))
+                        .unwrap())
+                } else {
+                    Ok(Response::builder()
+                        .status(200)
+                        .header("Content-Type", "application/json")
+                        .body(AsyncBody::from(r#"{"pong":true}"#))
+                        .unwrap())
+                }
+            }
+        });
+        cx.update(|cx| cx.set_http_client(fake_http));
+
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let context_server_store =
+            project.read_with(cx, |project, _| project.context_server_store());
+
+        let provider: Arc<dyn OAuthTokenProvider> =
+            Arc::new(RotatingTestOAuthProvider::new(Some("sse-token"), vec![]));
+        context_server_store.update(cx, |store, cx| {
+            store.test_insert_http_server_with_provider(
+                "sse-server",
+                "https://mcp.sse.example/mcp",
+                HashMap::default(),
+                Some(provider),
+                ContextServerStatus::Running,
+                cx,
+            );
+        });
+
+        let (proxy_url, proxy_secret) = cx.update(|cx| {
+            McpOAuthProxy::register_for_app(
+                cx,
+                &context_server_store,
+                ContextServerId(Arc::from("sse-server")),
+                Url::parse("https://mcp.sse.example/mcp").unwrap(),
+                HashMap::default(),
+            )
+            .expect("register SSE proxy route")
+        });
+        let port = proxy_url.port().expect("loopback port");
+        let path = proxy_url.path().to_string();
+
+        let mut sse_stream =
+            StdTcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect SSE stream");
+        sse_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        sse_stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set write timeout");
+        let sse_request = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {proxy_secret}\r\nAccept: text/event-stream\r\n\r\n"
+        );
+        sse_stream
+            .write_all(sse_request.as_bytes())
+            .expect("write SSE request");
+        sse_stream.flush().expect("flush SSE request");
+
+        let mut received = String::new();
+        let mut read_chunk = [0u8; 1024];
+        while !received.contains("event: ready\ndata: ok\n\n") {
+            let bytes_read = sse_stream
+                .read(&mut read_chunk)
+                .expect("read initial SSE chunk");
+            assert!(bytes_read > 0, "unexpected EOF before initial SSE event");
+            received.push_str(std::str::from_utf8(&read_chunk[..bytes_read]).expect("UTF-8 SSE"));
+        }
+
+        let active_while_connected =
+            cx.read(|cx| cx.global::<McpOAuthProxy>().active_connections());
+        assert_eq!(active_while_connected, 1);
+        assert!(!sse_body_dropped.load(Ordering::SeqCst));
+
+        // Disconnect the client while upstream remains idle forever.
+        drop(sse_stream);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let active = cx.read(|cx| cx.global::<McpOAuthProxy>().active_connections());
+            if active == 0 && sse_body_dropped.load(Ordering::SeqCst) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "idle SSE connection did not clean up promptly (active={active}, body_dropped={})",
+                sse_body_dropped.load(Ordering::SeqCst)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Verify pipelined keep-alive with non-empty chunked responses still works cleanly.
+        let mut keep_alive_stream =
+            StdTcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect keep-alive stream");
+        keep_alive_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        keep_alive_stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set write timeout");
+        let first_request = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {proxy_secret}\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        let second_request = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {proxy_secret}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        keep_alive_stream
+            .write_all(first_request.as_bytes())
+            .expect("write first pipelined request");
+        keep_alive_stream
+            .write_all(second_request.as_bytes())
+            .expect("write second pipelined request");
+        keep_alive_stream.flush().expect("flush pipelined requests");
+        let mut combined_response = Vec::new();
+        keep_alive_stream
+            .read_to_end(&mut combined_response)
+            .expect("read pipelined responses");
+        let combined_text =
+            String::from_utf8(combined_response).expect("UTF-8 pipelined responses");
+        assert_eq!(
+            combined_text.matches(r#"{"pong":true}"#).count(),
+            2,
+            "got: {combined_text}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_proxy_prunes_routes_when_context_server_store_drops(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+
+        let fake_http = FakeHttpClient::create(|_request| async move {
+            Ok(Response::builder()
+                .status(200)
+                .header("Content-Type", "application/json")
+                .body(AsyncBody::from(r#"{"ok":true}"#))
+                .unwrap())
+        });
+        cx.update(|cx| cx.set_http_client(fake_http));
+
+        let fs_a = fs::FakeFs::new(cx.executor());
+        let project_a = Project::test(fs_a, [], cx).await;
+        let store_a = project_a.read_with(cx, |project, _| project.context_server_store());
+        let store_a_id = store_a.entity_id();
+
+        let fs_b = fs::FakeFs::new(cx.executor());
+        let project_b = Project::test(fs_b, [], cx).await;
+        let store_b = project_b.read_with(cx, |project, _| project.context_server_store());
+        let store_b_id = store_b.entity_id();
+
+        let provider_a1: Arc<dyn OAuthTokenProvider> =
+            Arc::new(RotatingTestOAuthProvider::new(Some("token-a1"), vec![]));
+        let provider_a2: Arc<dyn OAuthTokenProvider> =
+            Arc::new(RotatingTestOAuthProvider::new(Some("token-a2"), vec![]));
+        store_a.update(cx, |store, cx| {
+            store.test_insert_http_server_with_provider(
+                "server-a1",
+                "https://a1.example/mcp",
+                HashMap::default(),
+                Some(provider_a1),
+                ContextServerStatus::Running,
+                cx,
+            );
+            store.test_insert_http_server_with_provider(
+                "server-a2",
+                "https://a2.example/mcp",
+                HashMap::default(),
+                Some(provider_a2),
+                ContextServerStatus::Running,
+                cx,
+            );
+        });
+
+        let provider_b1: Arc<dyn OAuthTokenProvider> =
+            Arc::new(RotatingTestOAuthProvider::new(Some("token-b1"), vec![]));
+        store_b.update(cx, |store, cx| {
+            store.test_insert_http_server_with_provider(
+                "server-b1",
+                "https://b1.example/mcp",
+                HashMap::default(),
+                Some(provider_b1),
+                ContextServerStatus::Running,
+                cx,
+            );
+        });
+
+        let (url_a1, secret_a1) = cx.update(|cx| {
+            McpOAuthProxy::register_for_app(
+                cx,
+                &store_a,
+                ContextServerId(Arc::from("server-a1")),
+                Url::parse("https://a1.example/mcp").unwrap(),
+                HashMap::default(),
+            )
+            .expect("register server-a1")
+        });
+        let (url_a2, secret_a2) = cx.update(|cx| {
+            McpOAuthProxy::register_for_app(
+                cx,
+                &store_a,
+                ContextServerId(Arc::from("server-a2")),
+                Url::parse("https://a2.example/mcp").unwrap(),
+                HashMap::default(),
+            )
+            .expect("register server-a2")
+        });
+        let (url_b1, secret_b1) = cx.update(|cx| {
+            McpOAuthProxy::register_for_app(
+                cx,
+                &store_b,
+                ContextServerId(Arc::from("server-b1")),
+                Url::parse("https://b1.example/mcp").unwrap(),
+                HashMap::default(),
+            )
+            .expect("register server-b1")
+        });
+
+        let port = url_a1.port().expect("loopback port");
+        let send_check = |url: &Url, secret: &str| {
+            let path = url.path();
+            send_raw_http_request(
+                port,
+                format!(
+                    "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {secret}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                )
+                .as_bytes(),
+            )
+            .0
+        };
+
+        assert_eq!(send_check(&url_a1, &secret_a1), 200);
+        assert_eq!(send_check(&url_a2, &secret_a2), 200);
+        assert_eq!(send_check(&url_b1, &secret_b1), 200);
+
+        cx.read(|cx| {
+            let proxy = cx.global::<McpOAuthProxy>();
+            assert_eq!(proxy.routes.read().len(), 3);
+            assert_eq!(proxy.route_index.lock().len(), 3);
+            assert_eq!(proxy.observed_stores.lock().len(), 2);
+            assert!(proxy.observed_stores.lock().contains(&store_a_id));
+            assert!(proxy.observed_stores.lock().contains(&store_b_id));
+        });
+
+        drop(store_a);
+        drop(project_a);
+        cx.update(|_| {});
+        cx.run_until_parked();
+
+        assert_eq!(send_check(&url_a1, &secret_a1), 404);
+        assert_eq!(send_check(&url_a2, &secret_a2), 404);
+        assert_eq!(send_check(&url_b1, &secret_b1), 200);
+
+        cx.read(|cx| {
+            let proxy = cx.global::<McpOAuthProxy>();
+            assert_eq!(proxy.routes.read().len(), 1);
+            assert_eq!(proxy.route_index.lock().len(), 1);
+            assert!(!proxy.observed_stores.lock().contains(&store_a_id));
+            assert!(proxy.observed_stores.lock().contains(&store_b_id));
+        });
+
+        drop(store_b);
+        drop(project_b);
+        cx.update(|_| {});
+        cx.run_until_parked();
+
+        assert_eq!(send_check(&url_b1, &secret_b1), 404);
+        cx.read(|cx| {
+            let proxy = cx.global::<McpOAuthProxy>();
+            assert!(proxy.routes.read().is_empty());
+            assert!(proxy.route_index.lock().is_empty());
+            assert!(proxy.observed_stores.lock().is_empty());
+        });
     }
 }
