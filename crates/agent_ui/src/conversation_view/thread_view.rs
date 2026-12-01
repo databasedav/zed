@@ -91,6 +91,23 @@ pub(super) struct ThreadRecovery {
     queued: Vec<QueuedMessageRecovery>,
 }
 
+#[cfg(test)]
+impl ThreadRecovery {
+    pub(super) fn test_with_draft(
+        session_id: acp_v2::SessionId,
+        draft: Vec<acp_v2::ContentBlock>,
+    ) -> Self {
+        Self {
+            session_id,
+            work_dirs: None,
+            title: None,
+            submissions: Vec::new(),
+            draft,
+            queued: Vec::new(),
+        }
+    }
+}
+
 struct QueuedMessageRecovery {
     content: Vec<acp_v2::ContentBlock>,
     tracked_buffers: Vec<Entity<Buffer>>,
@@ -869,7 +886,9 @@ impl Focusable for ThreadView {
 impl ThreadView {
     pub(crate) fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
         if self.parent_session_id.is_some() {
-            if let Some(composer) = self.subagent_composers.get(&self.session_id) {
+            if let Some(composer) = self.subagent_composers.get(&self.session_id)
+                && composer.open_surface == Some(SubagentComposerSurface::Fullscreen)
+            {
                 return composer.editor.focus_handle(cx);
             }
             self.focus_handle.clone()
@@ -879,11 +898,37 @@ impl ThreadView {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SubagentComposerSurface {
+    Drawer,
+    Card(SubagentCardId),
+    Fullscreen,
+}
+
 struct SubagentComposerState {
     editor: Entity<Editor>,
     interrupt: bool,
-    is_open: bool,
+    placeholder: &'static str,
+    open_surface: Option<SubagentComposerSurface>,
     _subscription: Subscription,
+}
+
+impl SubagentComposerState {
+    fn sync_placeholder(
+        &mut self,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        if self.placeholder == placeholder {
+            return false;
+        }
+        self.placeholder = placeholder;
+        self.editor.update(cx, |editor, cx| {
+            editor.set_placeholder_text(placeholder, window, cx);
+        });
+        true
+    }
 }
 
 struct RunningSubagentItem {
@@ -964,6 +1009,30 @@ impl ToolCallLayout {
             ToolCallLayout::Embedded => "embedded",
             ToolCallLayout::Floating => "floating",
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CollapsibleCommandMode {
+    CollapsedSingleLine,
+    InlineConfirmationScroll,
+    Full,
+}
+
+fn collapsible_command_mode(
+    is_expanded: bool,
+    needs_confirmation: bool,
+    layout: ToolCallLayout,
+    command_line_count: usize,
+) -> CollapsibleCommandMode {
+    if layout == ToolCallLayout::Floating {
+        CollapsibleCommandMode::Full
+    } else if !is_expanded {
+        CollapsibleCommandMode::CollapsedSingleLine
+    } else if needs_confirmation && command_line_count > 12 {
+        CollapsibleCommandMode::InlineConfirmationScroll
+    } else {
+        CollapsibleCommandMode::Full
     }
 }
 
@@ -1807,7 +1876,12 @@ impl ThreadView {
                 }
             }
             ViewEvent::NewTerminal(tool_call_id) => {
-                if AgentSettings::get_global(cx).expand_terminal_card {
+                let awaiting_authorization = self
+                    .thread
+                    .read(cx)
+                    .tool_call(tool_call_id)
+                    .is_some_and(|(_, call)| call.authorization_id().is_some());
+                if AgentSettings::get_global(cx).expand_terminal_card || awaiting_authorization {
                     self.entry_view_state.update(cx, |state, _cx| {
                         state.expand_tool_call(tool_call_id.clone());
                     });
@@ -5538,23 +5612,45 @@ impl ThreadView {
         }
     }
 
+    fn subagent_composer_surface_affects_card_layout(
+        previous: Option<&SubagentComposerSurface>,
+        next: Option<&SubagentComposerSurface>,
+    ) -> bool {
+        previous != next
+            && (matches!(previous, Some(SubagentComposerSurface::Card(_)))
+                || matches!(next, Some(SubagentComposerSurface::Card(_))))
+    }
+
+    fn close_subagent_composer(&mut self, subagent_session_id: &acp_v2::SessionId) {
+        let previous_surface = self
+            .subagent_composers
+            .get_mut(subagent_session_id)
+            .and_then(|composer| composer.open_surface.take());
+        if Self::subagent_composer_surface_affects_card_layout(previous_surface.as_ref(), None) {
+            self.remeasure_all_list_items();
+        }
+    }
+
     fn ensure_subagent_composer(
         &mut self,
         subagent_session_id: acp_v2::SessionId,
         is_running: bool,
-        open: bool,
+        surface: SubagentComposerSurface,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<Editor> {
         if let Some(existing) = self.subagent_composers.get_mut(&subagent_session_id) {
             let placeholder = Self::subagent_composer_placeholder(is_running, existing.interrupt);
-            existing.editor.update(cx, |editor, cx| {
-                editor.set_placeholder_text(placeholder, window, cx);
-            });
-            if open {
-                existing.is_open = true;
+            existing.sync_placeholder(placeholder, window, cx);
+            let previous_surface = existing.open_surface.replace(surface.clone());
+            let editor = existing.editor.clone();
+            if Self::subagent_composer_surface_affects_card_layout(
+                previous_surface.as_ref(),
+                Some(&surface),
+            ) {
+                self.remeasure_all_list_items();
             }
-            return existing.editor.clone();
+            return editor;
         }
 
         let placeholder = Self::subagent_composer_placeholder(is_running, false);
@@ -5581,15 +5677,20 @@ impl ThreadView {
             editor
         });
         let subscription = cx.observe(&editor, |_, _, cx| cx.notify());
+        let should_remeasure = matches!(surface, SubagentComposerSurface::Card(_));
         self.subagent_composers.insert(
             subagent_session_id,
             SubagentComposerState {
                 editor: editor.clone(),
                 interrupt: false,
-                is_open: open,
+                placeholder,
+                open_surface: Some(surface),
                 _subscription: subscription,
             },
         );
+        if should_remeasure {
+            self.remeasure_all_list_items();
+        }
         editor
     }
 
@@ -5603,27 +5704,38 @@ impl ThreadView {
             .map(|composer| composer.editor.clone())
     }
 
+    #[cfg(test)]
+    pub(super) fn subagent_composer_sync_placeholder_changed(
+        &mut self,
+        subagent_session_id: &acp_v2::SessionId,
+        is_running: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        let composer = self.subagent_composers.get_mut(subagent_session_id)?;
+        let placeholder = Self::subagent_composer_placeholder(is_running, composer.interrupt);
+        Some(composer.sync_placeholder(placeholder, window, cx))
+    }
+
     fn toggle_subagent_composer(
         &mut self,
         subagent_session_id: acp_v2::SessionId,
+        surface: SubagentComposerSurface,
         is_running: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let was_open = self
+        let is_open_on_surface = self
             .subagent_composers
             .get(&subagent_session_id)
-            .is_some_and(|composer| composer.is_open);
-        if was_open {
-            if let Some(composer) = self.subagent_composers.get_mut(&subagent_session_id) {
-                composer.is_open = false;
-            }
+            .is_some_and(|composer| composer.open_surface.as_ref() == Some(&surface));
+        if is_open_on_surface {
+            self.close_subagent_composer(&subagent_session_id);
         } else {
             let editor =
-                self.ensure_subagent_composer(subagent_session_id, is_running, true, window, cx);
+                self.ensure_subagent_composer(subagent_session_id, is_running, surface, window, cx);
             editor.read(cx).focus_handle(cx).focus(window, cx);
         }
-        self.remeasure_all_list_items();
         cx.notify();
     }
 
@@ -5638,9 +5750,7 @@ impl ThreadView {
         if let Some(composer) = self.subagent_composers.get_mut(subagent_session_id) {
             composer.interrupt = interrupt;
             let placeholder = Self::subagent_composer_placeholder(is_running, interrupt);
-            composer.editor.update(cx, |editor, cx| {
-                editor.set_placeholder_text(placeholder, window, cx);
-            });
+            composer.sync_placeholder(placeholder, window, cx);
             cx.notify();
         }
     }
@@ -5724,15 +5834,10 @@ impl ThreadView {
             });
             composer.interrupt = false;
             let placeholder = Self::subagent_composer_placeholder(true, false);
-            composer.editor.update(cx, |editor, cx| {
-                editor.set_placeholder_text(placeholder, window, cx);
-            });
-            if close_after_send {
-                composer.is_open = false;
-            }
+            composer.sync_placeholder(placeholder, window, cx);
         }
         if close_after_send {
-            self.remeasure_all_list_items();
+            self.close_subagent_composer(&subagent_session_id);
         }
         cx.notify();
     }
@@ -5764,13 +5869,14 @@ impl ThreadView {
     fn render_subagent_composer_row(
         &self,
         subagent_session_id: &acp_v2::SessionId,
+        surface: &SubagentComposerSurface,
         is_running: bool,
         id_prefix: &str,
         close_after_send: bool,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let composer = self.subagent_composers.get(subagent_session_id)?;
-        if close_after_send && !composer.is_open {
+        if composer.open_surface.as_ref() != Some(surface) {
             return None;
         }
 
@@ -5859,12 +5965,7 @@ impl ThreadView {
                 .on_action(cx.listener(
                     move |this, _: &editor::actions::Cancel, window, cx| {
                         if close_after_send {
-                            if let Some(state) =
-                                this.subagent_composers.get_mut(&session_for_cancel)
-                            {
-                                state.is_open = false;
-                            }
-                            this.remeasure_all_list_items();
+                            this.close_subagent_composer(&session_for_cancel);
                             this.activation_focus_handle(cx).focus(window, cx);
                             cx.notify();
                         } else {
@@ -5874,12 +5975,7 @@ impl ThreadView {
                 ))
                 .on_action(cx.listener(move |this, _: &menu::Cancel, window, cx| {
                     if close_after_send {
-                        if let Some(state) =
-                            this.subagent_composers.get_mut(&session_for_menu_cancel)
-                        {
-                            state.is_open = false;
-                        }
-                        this.remeasure_all_list_items();
+                        this.close_subagent_composer(&session_for_menu_cancel);
                         this.activation_focus_handle(cx).focus(window, cx);
                         cx.notify();
                     } else {
@@ -5964,12 +6060,7 @@ impl ThreadView {
                                         .shape(ui::IconButtonShape::Square)
                                         .tooltip(Tooltip::text("Close"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(state) =
-                                                this.subagent_composers.get_mut(&session_for_close)
-                                            {
-                                                state.is_open = false;
-                                            }
-                                            this.remeasure_all_list_items();
+                                            this.close_subagent_composer(&session_for_close);
                                             cx.notify();
                                         })),
                                     ),
@@ -6070,7 +6161,7 @@ impl ThreadView {
                                                         let editor = this.ensure_subagent_composer(
                                                             session_for_steer.clone(),
                                                             true,
-                                                            true,
+                                                            SubagentComposerSurface::Drawer,
                                                             window,
                                                             cx,
                                                         );
@@ -6181,10 +6272,12 @@ impl ThreadView {
                 let is_last = index + 1 == total;
                 let entry_index = item.entry_index;
                 let scroll_icon = self.scroll_icon_for_entry(entry_index);
-                let composer_is_open = self
-                    .subagent_composers
-                    .get(&item.session_id)
-                    .is_some_and(|composer| composer.is_open);
+                let composer_is_open =
+                    self.subagent_composers
+                        .get(&item.session_id)
+                        .is_some_and(|composer| {
+                            composer.open_surface == Some(SubagentComposerSurface::Drawer)
+                        });
                 let row_selector = format!("running-subagent-row-{}", item.session_id);
                 let steer_selector = format!("drawer-steer-subagent-{}", item.session_id);
                 let scroll_selector = format!("drawer-scroll-subagent-{}", item.session_id);
@@ -6202,6 +6295,7 @@ impl ThreadView {
                 let composer_row = if can_message && composer_is_open {
                     self.render_subagent_composer_row(
                         &item.session_id,
+                        &SubagentComposerSurface::Drawer,
                         true,
                         "drawer-subagent-composer",
                         true,
@@ -6292,6 +6386,7 @@ impl ThreadView {
                                                     move |this, _, window, cx| {
                                                         this.toggle_subagent_composer(
                                                             session_for_steer.clone(),
+                                                            SubagentComposerSurface::Drawer,
                                                             true,
                                                             window,
                                                             cx,
@@ -7678,7 +7773,13 @@ impl ThreadView {
                 || reported_status == SubagentStatus::Running
                 || self.parent_subagent_tool_call_status(cx) == Some(SubagentStatus::Running);
             let session_id = self.session_id.clone();
-            self.ensure_subagent_composer(session_id.clone(), is_running, true, window, cx);
+            self.ensure_subagent_composer(
+                session_id.clone(),
+                is_running,
+                SubagentComposerSurface::Fullscreen,
+                window,
+                cx,
+            );
             let max_content_width = AgentSettings::get_global(cx).max_content_width;
 
             return v_flex()
@@ -7692,6 +7793,7 @@ impl ThreadView {
                 .when_some(
                     self.render_subagent_composer_row(
                         &session_id,
+                        &SubagentComposerSurface::Fullscreen,
                         is_running,
                         "fullscreen-subagent-composer",
                         false,
@@ -12939,7 +13041,8 @@ impl ThreadView {
                     if matches!(
                         tool_call.status(),
                         ToolCallStatus::InProgress | ToolCallStatus::Pending
-                    ) =>
+                    ) && !tool_call.is_background_task()
+                        && !tool_call.is_subagent() =>
                 {
                     if matches!(tool_call.kind(), acp_v2::ToolKind::Execute) {
                         has_running_terminal_call = true;
@@ -13168,28 +13271,24 @@ impl ThreadView {
                 wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
                 border: false,
             });
-        let command_content = if !is_expanded {
-            div()
+        let command_content = match collapsible_command_mode(
+            is_expanded,
+            needs_confirmation,
+            layout,
+            command_line_count,
+        ) {
+            CollapsibleCommandMode::CollapsedSingleLine => div()
                 .max_h(rems_from_px(17_f32))
                 .overflow_hidden()
                 .child(markdown_element)
-                .into_any_element()
-        } else if layout == ToolCallLayout::Floating && command_line_count > 6 {
-            div()
-                .id(SharedString::from(format!("{group}-command-scroll")))
-                .max_h(rems(10.))
-                .overflow_y_scroll()
-                .child(markdown_element)
-                .into_any_element()
-        } else if needs_confirmation && command_line_count > 12 {
-            div()
+                .into_any_element(),
+            CollapsibleCommandMode::InlineConfirmationScroll => div()
                 .id(SharedString::from(format!("{group}-command-scroll")))
                 .max_h(rems(16.))
                 .overflow_y_scroll()
                 .child(markdown_element)
-                .into_any_element()
-        } else {
-            markdown_element.into_any_element()
+                .into_any_element(),
+            CollapsibleCommandMode::Full => markdown_element.into_any_element(),
         };
         let copy_button_id = SharedString::from(format!("{group}-copy-command"));
         let copy_button = CopyButton::new(copy_button_id, command_text)
@@ -16373,10 +16472,13 @@ impl ThreadView {
                                 .supports_subagent_messaging(session_id, cx)
                         }),
                         |buttons, session_id| {
+                            let card_surface = SubagentComposerSurface::Card(card_id.clone());
                             let composer_is_open = self
                                 .subagent_composers
                                 .get(&session_id)
-                                .is_some_and(|composer| composer.is_open);
+                                .is_some_and(|composer| {
+                                    composer.open_surface.as_ref() == Some(&card_surface)
+                                });
                             let tooltip = if is_running {
                                 "Steer or Interrupt Subagent"
                             } else {
@@ -16397,6 +16499,7 @@ impl ThreadView {
                                             cx.listener(move |this, _event, window, cx| {
                                                 this.toggle_subagent_composer(
                                                     session_id.clone(),
+                                                    card_surface.clone(),
                                                     is_running,
                                                     window,
                                                     cx,
@@ -16447,6 +16550,7 @@ impl ThreadView {
                     .and_then(|session_id| {
                         self.render_subagent_composer_row(
                             session_id,
+                            &SubagentComposerSurface::Card(card_id.clone()),
                             is_running,
                             &format!("card-subagent-composer-{entry_ix}"),
                             true,
@@ -20305,6 +20409,95 @@ mod tests {
                 Point::new(1, 0)
             );
         });
+    }
+
+    #[test]
+    fn test_subagent_composer_surface_affects_card_layout() {
+        let card_a = SubagentComposerSurface::Card(SubagentCardId::ToolCall(
+            acp_v2::ToolCallId::new("call-a"),
+        ));
+        let card_b = SubagentComposerSurface::Card(SubagentCardId::ToolCall(
+            acp_v2::ToolCallId::new("call-b"),
+        ));
+        let drawer = SubagentComposerSurface::Drawer;
+        let fullscreen = SubagentComposerSurface::Fullscreen;
+
+        assert!(ThreadView::subagent_composer_surface_affects_card_layout(
+            None,
+            Some(&card_a),
+        ));
+        assert!(ThreadView::subagent_composer_surface_affects_card_layout(
+            Some(&card_a),
+            None,
+        ));
+        assert!(ThreadView::subagent_composer_surface_affects_card_layout(
+            Some(&card_a),
+            Some(&card_b),
+        ));
+        assert!(!ThreadView::subagent_composer_surface_affects_card_layout(
+            Some(&card_a),
+            Some(&card_a),
+        ));
+        assert!(ThreadView::subagent_composer_surface_affects_card_layout(
+            Some(&card_a),
+            Some(&drawer),
+        ));
+        assert!(ThreadView::subagent_composer_surface_affects_card_layout(
+            Some(&drawer),
+            Some(&card_a),
+        ));
+        assert!(!ThreadView::subagent_composer_surface_affects_card_layout(
+            None,
+            Some(&drawer),
+        ));
+        assert!(!ThreadView::subagent_composer_surface_affects_card_layout(
+            Some(&drawer),
+            None,
+        ));
+        assert!(!ThreadView::subagent_composer_surface_affects_card_layout(
+            None,
+            Some(&fullscreen),
+        ));
+        assert!(!ThreadView::subagent_composer_surface_affects_card_layout(
+            Some(&fullscreen),
+            Some(&fullscreen),
+        ));
+    }
+
+    #[test]
+    fn test_collapsible_command_mode() {
+        assert_eq!(
+            collapsible_command_mode(false, false, ToolCallLayout::Standalone, 5),
+            CollapsibleCommandMode::CollapsedSingleLine,
+        );
+        assert_eq!(
+            collapsible_command_mode(true, false, ToolCallLayout::Standalone, 20),
+            CollapsibleCommandMode::Full,
+        );
+        assert_eq!(
+            collapsible_command_mode(false, true, ToolCallLayout::Standalone, 20),
+            CollapsibleCommandMode::CollapsedSingleLine,
+        );
+        assert_eq!(
+            collapsible_command_mode(true, true, ToolCallLayout::Standalone, 8),
+            CollapsibleCommandMode::Full,
+        );
+        assert_eq!(
+            collapsible_command_mode(true, true, ToolCallLayout::Standalone, 20),
+            CollapsibleCommandMode::InlineConfirmationScroll,
+        );
+        assert_eq!(
+            collapsible_command_mode(false, true, ToolCallLayout::Floating, 5),
+            CollapsibleCommandMode::Full,
+        );
+        assert_eq!(
+            collapsible_command_mode(false, true, ToolCallLayout::Floating, 20),
+            CollapsibleCommandMode::Full,
+        );
+        assert_eq!(
+            collapsible_command_mode(false, false, ToolCallLayout::Floating, 10),
+            CollapsibleCommandMode::Full,
+        );
     }
 }
 

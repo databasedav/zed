@@ -1682,12 +1682,6 @@ impl ConversationView {
                                                 );
                                             }
                                             if let Some(recovery) = this.recovery.take() {
-                                                thread.update(cx, |thread, cx| {
-                                                    thread.set_draft_prompt(
-                                                        Some(recovery.draft.clone()),
-                                                        cx,
-                                                    );
-                                                });
                                                 current.update(cx, |view, cx| {
                                                     view.restore_draft(
                                                         recovery.draft.clone(),
@@ -1967,10 +1961,11 @@ impl ConversationView {
         ];
 
         // Deferred because this view is only added to `threads` after it is built.
-        if thread.read(cx).subagents().next().is_some()
-            || subagent_sessions_referenced_by_tool_calls(thread.read(cx))
-                .next()
-                .is_some()
+        if !thread.read(cx).is_loading_history()
+            && (thread.read(cx).subagents().next().is_some()
+                || subagent_sessions_referenced_by_tool_calls(thread.read(cx))
+                    .next()
+                    .is_some())
         {
             let parent_session_id = thread.read(cx).session_id().clone();
             cx.spawn_in(window, async move |this, cx| {
@@ -2390,7 +2385,7 @@ impl ConversationView {
                 } else if len > 0 {
                     synced_range = Some((len - 1)..len);
                 }
-                if let Some(range) = synced_range {
+                if !is_loading_history && let Some(range) = synced_range {
                     for index in range {
                         self.load_subagent_session_for_entry(thread, index, cx);
                     }
@@ -2431,7 +2426,9 @@ impl ConversationView {
                         active.sync_generating_indicator(cx);
                     });
                 }
-                self.load_subagent_session_for_entry(thread, index, cx);
+                if !is_loading_history {
+                    self.load_subagent_session_for_entry(thread, index, cx);
+                }
             }
             AcpThreadEvent::EntriesRemoved(range) => {
                 if let Some(active) = self.thread_view(&session_id) {
@@ -2452,7 +2449,22 @@ impl ConversationView {
             // The parent's card and permission rows read the association; the notify below
             // redraws them.
             AcpThreadEvent::SubagentAssociationUpdated => {}
-            AcpThreadEvent::ToolAuthorizationRequested(_) => {
+            AcpThreadEvent::ToolAuthorizationRequested(request_id) => {
+                let tool_call_id = thread.read(cx).entries().iter().find_map(|entry| {
+                    let AgentThreadEntry::ToolCall(call) = entry else {
+                        return None;
+                    };
+                    (call.authorization_id() == Some(*request_id)).then(|| call.id.clone())
+                });
+                if let Some(tool_call_id) = tool_call_id
+                    && let Some(active) = self.thread_view(&session_id)
+                {
+                    active.update(cx, |active, cx| {
+                        active.entry_view_state.update(cx, |state, _| {
+                            state.expand_tool_call(tool_call_id);
+                        });
+                    });
+                }
                 self.notify_for_action("Waiting for tool confirmation", window, cx);
             }
             AcpThreadEvent::ToolAuthorizationReceived(_) => {
@@ -3029,6 +3041,9 @@ impl ConversationView {
         index: usize,
         cx: &mut Context<Self>,
     ) {
+        if parent_thread.read(cx).is_loading_history() {
+            return;
+        }
         let Some(subagent_id) = parent_thread
             .read(cx)
             .entries()
@@ -3178,10 +3193,22 @@ impl ConversationView {
                 this.update(cx, |this, cx| {
                     if let Some(parent_view) = this.thread_view(&parent_session_id) {
                         parent_view.update(cx, |view, cx| {
-                            view.entry_view_state.update(cx, |state, _| {
-                                state.expand_tool_call(tool_call_id);
-                            });
-                            cx.notify();
+                            let still_running =
+                                view.thread.read(cx).tool_call(&tool_call_id).is_some_and(
+                                    |(_, call)| {
+                                        matches!(
+                                            call.status(),
+                                            acp_thread::ToolCallStatus::Pending
+                                                | acp_thread::ToolCallStatus::InProgress
+                                        )
+                                    },
+                                );
+                            if still_running {
+                                view.entry_view_state.update(cx, |state, _| {
+                                    state.expand_tool_call(tool_call_id);
+                                });
+                                cx.notify();
+                            }
                         });
                     }
                 })
@@ -9020,6 +9047,8 @@ pub(crate) mod tests {
         thread_slot: Arc<Mutex<Option<Entity<AcpThread>>>>,
         config_options_ready: Arc<std::sync::atomic::AtomicBool>,
         prompt_count: Arc<std::sync::atomic::AtomicUsize>,
+        loaded_sessions: Arc<Mutex<Vec<acp_v2::SessionId>>>,
+        deferred_load_rx: Arc<Mutex<Option<futures::channel::oneshot::Receiver<Result<()>>>>>,
     }
 
     impl StreamingLoadAgentConnection {
@@ -9029,6 +9058,8 @@ pub(crate) mod tests {
                 thread_slot: Arc::new(Mutex::new(None)),
                 config_options_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 prompt_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                loaded_sessions: Arc::new(Mutex::new(Vec::new())),
+                deferred_load_rx: Arc::new(Mutex::new(None)),
             }
         }
     }
@@ -9059,6 +9090,33 @@ pub(crate) mod tests {
 
         fn supports_load_session(&self) -> bool {
             true
+        }
+
+        fn load_session(
+            self: Rc<Self>,
+            session_id: acp_v2::SessionId,
+            project: Entity<Project>,
+            _work_dirs: PathList,
+            _title: Option<SharedString>,
+            cx: &mut App,
+        ) -> Task<Result<Entity<AcpThread>>> {
+            self.loaded_sessions.lock().push(session_id.clone());
+            let deferred_load_rx = self.deferred_load_rx.lock().take();
+            let thread = build_test_thread(
+                self,
+                project,
+                "StreamingLoadAgentConnection",
+                session_id,
+                cx,
+            );
+            if let Some(rx) = deferred_load_rx {
+                cx.spawn(async move |_cx| {
+                    rx.await.unwrap_or_else(|_| Err(anyhow!("load canceled")))?;
+                    Ok(thread)
+                })
+            } else {
+                Task::ready(Ok(thread))
+            }
         }
 
         fn load_session_streaming(
@@ -25513,5 +25571,468 @@ pub(crate) mod tests {
                 false,
             )],
         );
+    }
+
+    #[gpui::test]
+    async fn test_is_blocked_on_terminal_command_skips_background_tasks_and_subagents(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let complete = connection.defer_next_prompt_response();
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        message_editor(&conversation, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("launch background task and subagent", window, cx);
+        });
+        view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        let background_task_meta = acp_v1::Meta::from_iter([(
+            acp_thread::BACKGROUND_TASK_INFO_META_KEY.into(),
+            serde_json::to_value(acp_thread::BackgroundTaskInfo {
+                kind: acp_thread::BackgroundTaskKind::Command,
+                task_id: Some("bg-cmd-1".into()),
+                label: Some("Dev server".into()),
+                detail: None,
+                started_at_ms: None,
+                next_fire_at_ms: None,
+                cron_expression: None,
+                timer_condition: None,
+                is_daemon: false,
+                iterations_fired: None,
+                max_iterations: None,
+                can_cancel: true,
+            })
+            .expect("background task info should serialize"),
+        )]);
+
+        let subagent_meta = acp_v1::Meta::from_iter([(
+            acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
+            serde_json::to_value(acp_thread::SubagentSessionInfo {
+                session_id: acp_v2::SessionId::new("subagent-bg-check"),
+                message_start_index: 0,
+                message_end_index: None,
+                model_name: None,
+                thinking_effort: None,
+                speed: None,
+                is_steer: false,
+            })
+            .expect("subagent session info should serialize"),
+        )]);
+
+        thread.update(cx, |thread, cx| {
+            let mut background_call = acp_v1::ToolCall::new("bg-task-1", "Background command")
+                .kind(acp_v1::ToolKind::Execute)
+                .status(acp_v1::ToolCallStatus::InProgress);
+            background_call.meta = Some(background_task_meta);
+            thread
+                .handle_session_update(acp_v1::SessionUpdate::ToolCall(background_call), cx)
+                .expect("insert background execute tool call");
+
+            let mut subagent_call = acp_v1::ToolCall::new("subagent-exec-1", "Background subagent")
+                .kind(acp_v1::ToolKind::Execute)
+                .status(acp_v1::ToolCallStatus::InProgress);
+            subagent_call.meta = Some(subagent_meta);
+            thread
+                .handle_session_update(acp_v1::SessionUpdate::ToolCall(subagent_call), cx)
+                .expect("insert subagent tool call");
+        });
+        cx.run_until_parked();
+        assert!(
+            !view.read_with(cx, |view, app_cx| view
+                .is_blocked_on_terminal_command(app_cx)),
+            "background Execute tasks and subagents must not suppress the generating indicator"
+        );
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new("fg-exec-1", "Foreground command")
+                            .kind(acp_v1::ToolKind::Execute)
+                            .status(acp_v1::ToolCallStatus::InProgress),
+                    ),
+                    cx,
+                )
+                .expect("insert foreground execute tool call");
+        });
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |view, app_cx| view
+                .is_blocked_on_terminal_command(app_cx)),
+            "a trailing foreground Execute tool call should still report blocked on terminal"
+        );
+
+        complete
+            .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+            .expect("complete turn");
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_subagent_composer_mounts_on_single_surface_and_caches_placeholder(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection = StubAgentConnection::new()
+            .with_supports_load_session(true)
+            .with_subagent_messaging(true);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+
+        let root_view = active_thread(&conversation_view, cx);
+        let root_session_id =
+            root_view.read_with(cx, |view, cx| view.thread.read(cx).session_id().clone());
+        let child_session_id = acp_v2::SessionId::new("resumed-subagent");
+
+        let make_subagent_meta = |is_steer| {
+            acp_v1::Meta::from_iter([(
+                acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
+                serde_json::to_value(acp_thread::SubagentSessionInfo {
+                    session_id: child_session_id.clone(),
+                    message_start_index: 0,
+                    message_end_index: None,
+                    model_name: None,
+                    thinking_effort: None,
+                    speed: None,
+                    is_steer,
+                })
+                .expect("subagent session info should serialize"),
+            )])
+        };
+
+        cx.update(|_, cx| {
+            let mut first_call = acp_v1::ToolCall::new("spawn-1", "Initial run")
+                .kind(acp_v1::ToolKind::Other)
+                .status(acp_v1::ToolCallStatus::Completed);
+            first_call.meta = Some(make_subagent_meta(false));
+            connection.send_update(
+                root_session_id.clone(),
+                acp_v1::SessionUpdate::ToolCall(first_call),
+                cx,
+            );
+
+            let mut second_call = acp_v1::ToolCall::new("spawn-2", "Resumed run")
+                .kind(acp_v1::ToolKind::Other)
+                .status(acp_v1::ToolCallStatus::InProgress);
+            second_call.meta = Some(make_subagent_meta(true));
+            connection.send_update(
+                root_session_id.clone(),
+                acp_v1::SessionUpdate::ToolCall(second_call),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let first_card_steer = cx
+            .debug_bounds("steer-subagent-0")
+            .expect("first card steer button should render");
+        cx.simulate_click(first_card_steer.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("card-subagent-composer-0-resumed-subagent")
+                .is_some(),
+            "first card composer should be open"
+        );
+        assert!(
+            cx.debug_bounds("card-subagent-composer-1-resumed-subagent")
+                .is_none(),
+            "second card for the same session must not mount the same editor simultaneously"
+        );
+        assert!(
+            cx.debug_bounds("drawer-subagent-composer-resumed-subagent")
+                .is_none(),
+            "drawer must not mount the same editor simultaneously"
+        );
+
+        let summary_steer = cx
+            .debug_bounds("running-subagent-summary-steer")
+            .expect("summary steer button should render");
+        cx.simulate_click(summary_steer.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("drawer-subagent-composer-resumed-subagent")
+                .is_some(),
+            "drawer composer should open when clicking summary Steer"
+        );
+        assert!(
+            cx.debug_bounds("card-subagent-composer-0-resumed-subagent")
+                .is_none(),
+            "inline card composer must close when composer moves to the drawer"
+        );
+
+        root_view.update_in(cx, |view, window, cx| {
+            assert_eq!(
+                view.subagent_composer_sync_placeholder_changed(
+                    &child_session_id,
+                    true,
+                    window,
+                    cx,
+                ),
+                Some(false),
+                "re-syncing an unchanged placeholder must be a no-op"
+            );
+            assert_eq!(
+                view.subagent_composer_sync_placeholder_changed(
+                    &child_session_id,
+                    false,
+                    window,
+                    cx,
+                ),
+                Some(true),
+                "changing running state must update the cached placeholder once"
+            );
+            assert_eq!(
+                view.subagent_composer_sync_placeholder_changed(
+                    &child_session_id,
+                    false,
+                    window,
+                    cx,
+                ),
+                Some(false),
+                "subsequent syncs with the updated state must again be a no-op"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_streaming_load_defers_subagents_and_preserves_user_typed_draft(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
+        let connection_store =
+            cx.update(|_window, cx| cx.new(|cx| AgentConnectionStore::new(project.clone(), cx)));
+
+        let (ready_tx, ready_rx) = futures::channel::oneshot::channel();
+        let connection = StreamingLoadAgentConnection::new(ready_rx);
+        let thread_slot = connection.thread_slot.clone();
+        let loaded_sessions = connection.loaded_sessions.clone();
+
+        let conversation_view = cx.update(|window, cx| {
+            cx.new(|cx| {
+                let mut view = ConversationView::new(
+                    Rc::new(StubAgentServer::new(connection)),
+                    connection_store,
+                    Agent::Custom { id: "Test".into() },
+                    Some(acp_v2::SessionId::new("streaming-subagent-session")),
+                    None,
+                    None,
+                    None,
+                    None,
+                    workspace.downgrade(),
+                    project,
+                    Some(thread_store),
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                );
+                view.recovery = Some(ThreadRecovery::test_with_draft(
+                    acp_v2::SessionId::new("streaming-subagent-session"),
+                    vec![acp_v2::ContentBlock::from("Stale recovered draft")],
+                ));
+                view
+            })
+        });
+        cx.run_until_parked();
+
+        let thread = thread_slot
+            .lock()
+            .clone()
+            .expect("streaming thread should be registered");
+        let subagent_session_id = acp_v2::SessionId::new("historical-subagent");
+        let subagent_meta = acp_v1::Meta::from_iter([(
+            acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
+            serde_json::to_value(acp_thread::SubagentSessionInfo {
+                session_id: subagent_session_id.clone(),
+                message_start_index: 0,
+                message_end_index: None,
+                model_name: None,
+                thinking_effort: None,
+                speed: None,
+                is_steer: false,
+            })
+            .expect("subagent session info should serialize"),
+        )]);
+
+        let tool_call_id = acp_v2::ToolCallId::new("hist-subagent-call");
+        thread.update(cx, |thread, cx| {
+            let mut call = acp_v1::ToolCall::new("hist-subagent-call", "Historical subagent")
+                .kind(acp_v1::ToolKind::Other)
+                .status(acp_v1::ToolCallStatus::InProgress);
+            call.meta = Some(subagent_meta);
+            thread
+                .handle_session_update(acp_v1::SessionUpdate::ToolCall(call), cx)
+                .expect("replay in-progress subagent tool call");
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                        "hist-subagent-call",
+                        acp_v1::ToolCallUpdateFields::new()
+                            .status(acp_v1::ToolCallStatus::Completed),
+                    )),
+                    cx,
+                )
+                .expect("replay completed subagent tool call");
+        });
+        cx.run_until_parked();
+
+        assert!(
+            loaded_sessions.lock().is_empty(),
+            "streaming session/load must not spawn subagent load_session RPCs mid-replay"
+        );
+
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("User typed while streaming", window, cx);
+        });
+        cx.run_until_parked();
+
+        ready_tx.send(Ok(())).expect("complete streaming load");
+        cx.run_until_parked();
+
+        assert_eq!(
+            loaded_sessions.lock().as_slice(),
+            &[subagent_session_id.clone()],
+            "referenced subagents should load cleanly once streaming history completes"
+        );
+
+        let root_view = active_thread(&conversation_view, cx);
+        root_view.read_with(cx, |view, cx| {
+            assert!(
+                !view
+                    .entry_view_state
+                    .read(cx)
+                    .is_tool_call_expanded(&tool_call_id),
+                "completed historical subagent card must not be force-expanded"
+            );
+            assert_eq!(
+                view.message_editor.read(cx).text(cx),
+                "User typed while streaming",
+                "recovery must not overwrite user input typed during streaming load"
+            );
+            assert_eq!(
+                view.thread.read(cx).draft_prompt(),
+                Some(&[acp_v2::ContentBlock::from("User typed while streaming")][..]),
+                "streaming recovery must not clobber thread.draft_prompt with stale draft"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_load_subagent_session_skips_auto_expand_if_completed_in_flight(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
+        let connection_store =
+            cx.update(|_window, cx| cx.new(|cx| AgentConnectionStore::new(project.clone(), cx)));
+
+        let (ready_tx, ready_rx) = futures::channel::oneshot::channel();
+        let (subagent_load_tx, subagent_load_rx) = futures::channel::oneshot::channel();
+        let connection = StreamingLoadAgentConnection::new(ready_rx);
+        *connection.deferred_load_rx.lock() = Some(subagent_load_rx);
+        let thread_slot = connection.thread_slot.clone();
+
+        let conversation_view = cx.update(|window, cx| {
+            cx.new(|cx| {
+                ConversationView::new(
+                    Rc::new(StubAgentServer::new(connection)),
+                    connection_store,
+                    Agent::Custom { id: "Test".into() },
+                    Some(acp_v2::SessionId::new("live-subagent-race-session")),
+                    None,
+                    None,
+                    None,
+                    None,
+                    workspace.downgrade(),
+                    project,
+                    Some(thread_store),
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        ready_tx.send(Ok(())).expect("finish initial load");
+        cx.run_until_parked();
+
+        let thread = thread_slot
+            .lock()
+            .clone()
+            .expect("thread should be registered");
+        let subagent_session_id = acp_v2::SessionId::new("completing-subagent");
+        let subagent_meta = acp_v1::Meta::from_iter([(
+            acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
+            serde_json::to_value(acp_thread::SubagentSessionInfo {
+                session_id: subagent_session_id,
+                message_start_index: 0,
+                message_end_index: None,
+                model_name: None,
+                thinking_effort: None,
+                speed: None,
+                is_steer: false,
+            })
+            .expect("subagent session info should serialize"),
+        )]);
+        let tool_call_id = acp_v2::ToolCallId::new("live-subagent-call");
+
+        thread.update(cx, |thread, cx| {
+            let mut call = acp_v1::ToolCall::new("live-subagent-call", "Live subagent")
+                .kind(acp_v1::ToolKind::Other)
+                .status(acp_v1::ToolCallStatus::InProgress);
+            call.meta = Some(subagent_meta);
+            thread
+                .handle_session_update(acp_v1::SessionUpdate::ToolCall(call), cx)
+                .expect("insert in-progress subagent tool call");
+        });
+        cx.run_until_parked();
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                        "live-subagent-call",
+                        acp_v1::ToolCallUpdateFields::new()
+                            .status(acp_v1::ToolCallStatus::Completed),
+                    )),
+                    cx,
+                )
+                .expect("complete subagent tool call before load resolves");
+        });
+        cx.run_until_parked();
+
+        subagent_load_tx
+            .send(Ok(()))
+            .expect("finish deferred subagent load");
+        cx.run_until_parked();
+
+        let root_view = active_thread(&conversation_view, cx);
+        root_view.read_with(cx, |view, cx| {
+            assert!(
+                !view.entry_view_state.read(cx).is_tool_call_expanded(&tool_call_id),
+                "subagent tool call that finished while load_session was in flight must not be force-expanded"
+            );
+        });
     }
 }
