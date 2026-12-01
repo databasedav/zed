@@ -110,6 +110,13 @@ pub struct StreamingLoadSession {
     pub ready: Task<Result<()>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentDescriptionFormat {
+    #[default]
+    PlainText,
+    Markdown,
+}
+
 pub trait AgentConnection {
     fn agent_id(&self) -> AgentId;
 
@@ -117,6 +124,11 @@ pub trait AgentConnection {
 
     fn agent_version(&self) -> Option<SharedString> {
         None
+    }
+
+    /// Native and v1 descriptions remain literal after conversion to v2 schema types.
+    fn description_format(&self) -> AgentDescriptionFormat {
+        AgentDescriptionFormat::PlainText
     }
 
     /// Initiate shutdown of connection-owned resources when their shared UI owner ends.
@@ -226,6 +238,13 @@ pub trait AgentConnection {
     }
 
     fn auth_methods(&self) -> &[acp_v2::AuthMethod];
+
+    /// A snapshot belongs to the live process, not to a session or a saved agent configuration.
+    fn auth_status(&self) -> Option<watch::Receiver<Option<acp_v2::AuthStatusResponse>>> {
+        None
+    }
+
+    fn refresh_auth_status(&self, _cx: &App) {}
 
     fn terminal_auth_task(
         &self,
@@ -512,6 +531,10 @@ pub trait AgentSessionConfigOptions {
     /// Get all current config options with their state
     fn config_options(&self) -> Vec<acp_v2::SessionConfigOption>;
 
+    fn description_format(&self) -> AgentDescriptionFormat {
+        AgentDescriptionFormat::PlainText
+    }
+
     /// Agent-owned sessions may report configuration without allowing the client to change it.
     fn is_read_only(&self) -> bool {
         false
@@ -788,6 +811,11 @@ pub trait AgentModelSelector: 'static {
     /// A task resolving to `Ok(())` on success or an error.
     fn select_model(&self, model_id: AgentModelId, cx: &mut App) -> Task<Result<()>>;
 
+    /// Makes the session thread-only: from then on, the models selected in it
+    /// are no longer saved as the user's default. Agents that never save one
+    /// have nothing to do.
+    fn mark_thread_only(&self, _cx: &mut App) {}
+
     /// Retrieves the currently selected model for a specific session (thread).
     ///
     /// # Parameters
@@ -851,10 +879,6 @@ impl AgentModelList {
             AgentModelList::Flat(models) => models.is_empty(),
             AgentModelList::Grouped(groups) => groups.is_empty(),
         }
-    }
-
-    pub fn is_flat(&self) -> bool {
-        matches!(self, AgentModelList::Flat(_))
     }
 }
 
@@ -968,16 +992,6 @@ impl PermissionOptions {
                 })
             }
         }
-    }
-
-    pub fn allow_once_option_id(&self) -> Option<acp_v2::PermissionOptionId> {
-        self.first_option_of_kind(acp_v2::PermissionOptionKind::AllowOnce)
-            .map(|option| option.option_id.clone())
-    }
-
-    pub fn deny_once_option_id(&self) -> Option<acp_v2::PermissionOptionId> {
-        self.first_option_of_kind(acp_v2::PermissionOptionKind::RejectOnce)
-            .map(|option| option.option_id.clone())
     }
 
     /// Build a `SelectedPermissionOutcome` for the `DropdownWithPatterns`
@@ -1105,6 +1119,7 @@ mod test_support {
         next_prompt_updates: Arc<Mutex<Vec<StubPromptUpdate>>>,
         next_prompt_response: Arc<Mutex<Option<oneshot::Receiver<Result<acp_v1::PromptResponse>>>>>,
         auth_methods: Vec<acp_v2::AuthMethod>,
+        description_format: AgentDescriptionFormat,
         next_authenticate_response: Arc<Mutex<Option<oneshot::Receiver<Result<()>>>>>,
         next_load_error: Arc<Mutex<Option<anyhow::Error>>>,
         next_receipt_response:
@@ -1124,7 +1139,6 @@ mod test_support {
         supports_close_session: bool,
         announces_subagents: bool,
         close_sessions_on_release: bool,
-        supports_session_additional_directories: bool,
         supports_set_title: bool,
         supports_truncate: bool,
         supports_steer_at_boundary: bool,
@@ -1161,6 +1175,7 @@ mod test_support {
                 next_prompt_updates: Default::default(),
                 next_prompt_response: Default::default(),
                 auth_methods: Vec::new(),
+                description_format: AgentDescriptionFormat::PlainText,
                 next_authenticate_response: Default::default(),
                 next_load_error: Default::default(),
                 next_receipt_response: Default::default(),
@@ -1181,7 +1196,6 @@ mod test_support {
                 supports_close_session: false,
                 announces_subagents: false,
                 close_sessions_on_release: true,
-                supports_session_additional_directories: false,
                 supports_set_title: true,
                 supports_truncate: true,
                 supports_steer_at_boundary: false,
@@ -1234,6 +1248,11 @@ mod test_support {
 
         pub fn with_auth_methods(mut self, methods: Vec<acp_v2::AuthMethod>) -> Self {
             self.auth_methods = methods;
+            self
+        }
+
+        pub fn with_description_format(mut self, format: AgentDescriptionFormat) -> Self {
+            self.description_format = format;
             self
         }
 
@@ -1375,14 +1394,6 @@ mod test_support {
             self
         }
 
-        pub fn with_supports_session_additional_directories(
-            mut self,
-            supports_session_additional_directories: bool,
-        ) -> Self {
-            self.supports_session_additional_directories = supports_session_additional_directories;
-            self
-        }
-
         pub fn with_supports_set_title(mut self, supports_set_title: bool) -> Self {
             self.supports_set_title = supports_set_title;
             self
@@ -1471,6 +1482,10 @@ mod test_support {
     }
 
     impl AgentConnection for StubAgentConnection {
+        fn description_format(&self) -> AgentDescriptionFormat {
+            self.description_format
+        }
+
         fn shutdown(&self) {
             self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
         }
@@ -1534,10 +1549,6 @@ mod test_support {
                 Some(response) => cx.spawn(async move |_| response.await?),
                 None => Task::ready(Ok(())),
             }
-        }
-
-        fn supports_session_additional_directories(&self) -> bool {
-            self.supports_session_additional_directories
         }
 
         fn load_session(
