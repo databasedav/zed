@@ -1203,46 +1203,6 @@ impl AcpV2Connection {
             || Ok(()),
             |_| None,
         );
-        let response = Self::apply_ordered_response(
-            response,
-            applied,
-            &self.dispatch_tx,
-            {
-                let this = Rc::downgrade(&self);
-                let thread = thread.downgrade();
-                move |response, cx| {
-                    let this = this.upgrade().context("Connection was released")?;
-                    let thread = thread.upgrade().context("Session was released")?;
-                    cx.update(|cx| {
-                        if let Some(replay) = replay {
-                            let mut replay = replay.borrow_mut();
-                            // For older agents that omit a marker, the response still
-                            // certifies their replay. Don't clear current child state that
-                            // arrived after a marker but before the response.
-                            replay.finished = true;
-                            replay.completed.clear();
-                        }
-                        if replay_history {
-                            thread.update(cx, |thread, cx| {
-                                thread.set_loading_history(false, cx);
-                            });
-                        }
-                        if !thread.read(cx).has_received_session_state() {
-                            log::warn!(
-                                "Agent resumed the session without reporting its current foreground state; activity remains unconfirmed"
-                            );
-                        }
-                        this.apply_initial_state(
-                            &thread,
-                            response.config_options,
-                            response.available_commands,
-                            cx,
-                        )
-                    })
-                }
-            },
-            cx,
-        );
         // RPC cancellation preserves its response. Keep the weak owner reserved until
         // that response and preceding replay settle, without retaining an abandoned view.
         let task = cx
@@ -1259,16 +1219,52 @@ impl AcpV2Connection {
                         return Ok(());
                     }
                     let response = response.await;
-                    if response.is_err() {
-                        drain_foreground_queue(&dispatch_tx).await.log_err();
-                        if let Some(loaded_thread) = thread.upgrade() {
-                            loaded_thread.update(cx, |thread, cx| {
-                                thread.invalidate_replayed_subagent_state(cx);
-                                if replay_history {
-                                    thread.set_loading_history(false, cx);
+                    let drain_result = drain_foreground_queue(&dispatch_tx).await;
+                    let response = match response {
+                        Ok(response) => drain_result.and_then(|()| {
+                            let this = this.upgrade().context("Connection was released")?;
+                            let thread = thread.upgrade().context("Session was released")?;
+                            cx.update(|cx| {
+                                if let Some(replay) = replay {
+                                    let mut replay = replay.borrow_mut();
+                                    // For older agents that omit a marker, the response still
+                                    // certifies their replay. Don't clear current child state that
+                                    // arrived after a marker but before the response.
+                                    replay.finished = true;
+                                    replay.completed.clear();
                                 }
-                            });
+                                if replay_history {
+                                    thread.update(cx, |thread, cx| {
+                                        thread.set_loading_history(false, cx);
+                                    });
+                                }
+                                if !thread.read(cx).has_received_session_state() {
+                                    log::warn!(
+                                        "Agent resumed the session without reporting its current foreground state; activity remains unconfirmed"
+                                    );
+                                }
+                                this.apply_initial_state(
+                                    &thread,
+                                    response.config_options,
+                                    response.available_commands,
+                                    cx,
+                                )
+                            })
+                        }),
+                        Err(error) => {
+                            drain_result.log_err();
+                            Err(error)
                         }
+                    };
+                    if response.is_err()
+                        && let Some(loaded_thread) = thread.upgrade()
+                    {
+                        loaded_thread.update(cx, |thread, cx| {
+                            thread.invalidate_replayed_subagent_state(cx);
+                            if replay_history {
+                                thread.set_loading_history(false, cx);
+                            }
+                        });
                     }
                     if let Some(this) = this.upgrade() {
                         if response.is_ok() && thread.upgrade().is_some() {
@@ -1284,6 +1280,24 @@ impl AcpV2Connection {
                             this.remove_session(&session_id, thread.entity_id());
                         }
                     }
+                    let response = if applied.send(response.is_ok()).is_err() && response.is_ok() {
+                        if let Some(loaded_thread) = thread.upgrade() {
+                            loaded_thread.update(cx, |thread, cx| {
+                                thread.invalidate_replayed_subagent_state(cx);
+                                if replay_history {
+                                    thread.set_loading_history(false, cx);
+                                }
+                            });
+                        }
+                        if let Some(this) = this.upgrade() {
+                            this.remove_session(&session_id, thread.entity_id());
+                        }
+                        Err(anyhow!(
+                            "ACP response ordering callback ended before application"
+                        ))
+                    } else {
+                        response
+                    };
                     response.map_err(Arc::new)
                 }
             })
@@ -9039,5 +9053,80 @@ done
         };
         assert_eq!(status.code(), Some(7));
         assert_eq!(stderr.as_deref(), Some("initialize exit stderr"));
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn v2_load_session_streaming_drains_replay_before_ready_and_flushes_text(
+        cx: &mut TestAppContext,
+    ) {
+        let harness = SessionHarness::new(session_capabilities(), vec![], vec![], cx).await;
+        let directories = PathList::new(&[session_path("a"), session_path("b")]);
+        let StreamingLoadSession { thread, ready } = bounded(
+            cx.update(|cx| {
+                harness
+                    .client
+                    .clone()
+                    .load_session_streaming(
+                        "saved".into(),
+                        harness.project.clone(),
+                        directories,
+                        Some("Cached title".into()),
+                        cx,
+                    )
+                    .expect("streaming load supported")
+            }),
+            cx,
+        )
+        .await
+        .expect("streaming load started");
+
+        let (_, responder) = bounded(harness.resume_requests.recv(), cx)
+            .await
+            .expect("resume request");
+        assert!(thread.read_with(cx, |thread, _| thread.is_loading_history()));
+
+        harness.send_update(
+            "saved",
+            acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
+                "Question".into(),
+                "user-1",
+            )),
+        );
+        harness.send_update(
+            "saved",
+            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                "Hello".into(),
+                "assistant-1",
+            )),
+        );
+        harness.send_update(
+            "saved",
+            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                ", complete v2 tail!".into(),
+                "assistant-1",
+            )),
+        );
+        harness.resume_state(acp::StateUpdate::Idle(acp::IdleStateUpdate::new()));
+        responder
+            .respond(acp::ResumeSessionResponse::new())
+            .expect("resumed");
+
+        bounded(ready, cx).await.expect("streaming load ready");
+        thread.read_with(cx, |thread, cx| {
+            assert!(!thread.is_loading_history());
+            assert_eq!(
+                thread.entries().len(),
+                2,
+                "all queued replay entries must be applied before ready resolves"
+            );
+            let acp_thread::AgentThreadEntry::AssistantMessage(message) = &thread.entries()[1]
+            else {
+                panic!("expected assistant message");
+            };
+            assert_eq!(
+                message.to_markdown(cx),
+                "## Assistant\n\nHello, complete v2 tail!\n\n"
+            );
+        });
     }
 }

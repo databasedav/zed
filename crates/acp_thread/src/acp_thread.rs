@@ -2122,7 +2122,16 @@ impl ToolCall {
                 }
             })
             .ok()??;
-        let buffer = buffer.await.log_err()?;
+        let buffer = match buffer.await {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                log::debug!(
+                    "Could not open tool call location {} as a text buffer: {error:#}",
+                    location.path.display()
+                );
+                return None;
+            }
+        };
         let position = buffer.update(cx, |buffer, _| {
             let snapshot = buffer.snapshot();
             if let Some(line) = location.line {
@@ -4749,6 +4758,9 @@ impl AcpThread {
     pub fn set_loading_history(&mut self, loading: bool, cx: &mut Context<Self>) {
         if self.loading_history != loading {
             self.loading_history = loading;
+            if !loading {
+                self.flush_streaming_text(cx);
+            }
             cx.notify();
         }
     }
@@ -5369,7 +5381,7 @@ impl AcpThread {
                         })
                 }
                 AgentThreadEntry::ToolCall(call) => {
-                    call.is_subagent()
+                    (call.is_subagent() || call.is_background_task())
                         && matches!(
                             call.status(),
                             ToolCallStatus::Pending
@@ -5544,6 +5556,7 @@ impl AcpThread {
                     Ok(None) => SubmissionState::Cancelled,
                     Err(error) => SubmissionState::Failed(format!("{error:#}").into()),
                 };
+                let is_completed = matches!(state, SubmissionState::Completed);
                 let changed = this.submissions.settle(id, state);
                 if let Some(applied) = applied
                     && applied.send(response.is_ok()).is_err()
@@ -5558,8 +5571,14 @@ impl AcpThread {
                     cx.emit(AcpThreadEvent::SubmissionUpdated(id));
                     cx.notify();
                 }
-                if this.pending_subagent_continuation {
-                    if matches!(this.submissions.get(id).map(|r| &r.state), Some(SubmissionState::Completed)) {
+                if this.pending_subagent_continuation
+                    && this
+                        .submissions
+                        .latest_id()
+                        .is_none_or(|latest_id| latest_id == id)
+                    && !this.has_unsettled_submissions()
+                {
+                    if is_completed {
                         this.request_subagent_continuation(cx);
                     } else {
                         this.pending_subagent_continuation = false;
@@ -7423,6 +7442,8 @@ impl AcpThread {
                     cx,
                 );
                 let settled_at_boundary = was_active
+                    && !call.is_subagent()
+                    && !call.is_background_task()
                     && matches!(
                         call.status(),
                         ToolCallStatus::Completed | ToolCallStatus::Failed
@@ -9194,7 +9215,7 @@ impl AcpThread {
                     && this.foreground_activity() == ForegroundActivity::Running
                     && !this.has_active_tool_calls()
                 {
-                    this.end_turn_at_next_boundary = false;
+                    this.set_end_turn_at_next_boundary(false, cx);
                     this.connection
                         .interrupt_for_follow_up(this.session_id(), cx)
                         .log_err();
@@ -9533,7 +9554,7 @@ impl AcpThread {
         for (ix, entry) in self.entries.iter_mut().enumerate() {
             match entry {
                 AgentThreadEntry::ToolCall(call) => {
-                    if (!cancel_subagents && (call.is_subagent() || call.is_scheduled_task()))
+                    if (!cancel_subagents && (call.is_subagent() || call.is_background_task()))
                         || call.is_daemon_background_task()
                     {
                         continue;
@@ -23800,6 +23821,8 @@ mod tests {
         supports_truncate: bool,
         sessions: Arc<parking_lot::Mutex<HashMap<acp_v2::SessionId, WeakEntity<AcpThread>>>>,
         set_title_calls: Rc<RefCell<Vec<SharedString>>>,
+        boundary_steer_calls: Rc<RefCell<Vec<bool>>>,
+        follow_up_interrupt_calls: Rc<RefCell<usize>>,
         on_user_message: Option<
             Rc<
                 dyn Fn(
@@ -23821,6 +23844,8 @@ mod tests {
                 on_user_message: None,
                 sessions: Arc::default(),
                 set_title_calls: Default::default(),
+                boundary_steer_calls: Default::default(),
+                follow_up_interrupt_calls: Default::default(),
             }
         }
 
@@ -23942,6 +23967,25 @@ mod tests {
         }
 
         fn cancel(&self, _session_id: &acp_v2::SessionId, _cx: &mut App) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn interrupt_for_follow_up(
+            &self,
+            _session_id: &acp_v2::SessionId,
+            _cx: &mut App,
+        ) -> anyhow::Result<()> {
+            *self.follow_up_interrupt_calls.borrow_mut() += 1;
+            Ok(())
+        }
+
+        fn set_end_turn_at_next_boundary(
+            &self,
+            _session_id: &acp_v2::SessionId,
+            end_at_boundary: bool,
+            _cx: &mut App,
+        ) -> anyhow::Result<()> {
+            self.boundary_steer_calls.borrow_mut().push(end_at_boundary);
             Ok(())
         }
 
@@ -29508,6 +29552,439 @@ mod tests {
                 thread.effective_live_telemetry().phase,
                 LiveStreamPhase::ExecutingTools
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_set_loading_history_false_flushes_streaming_text(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [Path::new(path!("/test"))], cx).await;
+        let connection = Rc::new(FakeAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(project, PathList::new(&[Path::new(path!("/test"))]), cx)
+            })
+            .await
+            .expect("session");
+
+        thread.update(cx, |thread, cx| {
+            thread.set_loading_history(true, cx);
+            thread.push_assistant_content_block("Hello".into(), false, cx);
+            let markdown = thread
+                .streaming_content_target(None, false, false)
+                .map(|(_, target)| target.markdown)
+                .expect("streaming target");
+            thread.push_assistant_content_block(", replayed world!".into(), false, cx);
+            assert!(thread.streaming_text_buffer.is_some());
+            assert_eq!(markdown.read(cx).source(), "Hello");
+
+            thread.set_loading_history(false, cx);
+            assert!(!thread.is_loading_history());
+            assert!(thread.streaming_text_buffer.is_none());
+            assert_eq!(markdown.read(cx).source(), "Hello, replayed world!");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_older_submission_settle_preserves_pending_subagent_continuation(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [Path::new(path!("/test"))], cx).await;
+
+        let (hold_first_tx, hold_first_rx) = oneshot::channel::<acp_v1::StopReason>();
+        let (hold_second_tx, hold_second_rx) = oneshot::channel::<acp_v1::StopReason>();
+        let hold_first_rx = Rc::new(RefCell::new(Some(hold_first_rx)));
+        let hold_second_rx = Rc::new(RefCell::new(Some(hold_second_rx)));
+        let prompts_seen = Rc::new(RefCell::new(Vec::<String>::new()));
+
+        let connection = Rc::new(FakeAgentConnection::new().on_user_message({
+            let hold_first_rx = hold_first_rx.clone();
+            let hold_second_rx = hold_second_rx.clone();
+            let prompts_seen = prompts_seen.clone();
+            move |params, _thread, _cx| {
+                let text = params
+                    .prompt
+                    .iter()
+                    .filter_map(|block| match block {
+                        acp_v2::ContentBlock::Text(text) => Some(text.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>();
+                prompts_seen.borrow_mut().push(text.clone());
+                let maybe_rx = if text == "Turn 1" {
+                    hold_first_rx.borrow_mut().take()
+                } else if text == "Turn 2" {
+                    hold_second_rx.borrow_mut().take()
+                } else {
+                    None
+                };
+                async move {
+                    let stop_reason = match maybe_rx {
+                        Some(rx) => rx.await.unwrap_or(acp_v1::StopReason::EndTurn),
+                        None => acp_v1::StopReason::EndTurn,
+                    };
+                    Ok(acp_v1::PromptResponse::new(stop_reason))
+                }
+                .boxed_local()
+            }
+        }));
+
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(project, PathList::new(&[Path::new(path!("/test"))]), cx)
+            })
+            .await
+            .expect("session");
+
+        let _first = thread.update(cx, |thread, cx| thread.send(vec!["Turn 1".into()], cx));
+        cx.run_until_parked();
+
+        // Interrupt Turn 1 and submit Turn 2 before Turn 1 finishes unwinding so Turn 2
+        // becomes `latest_id` while Turn 1 is still unsettled.
+        let _interrupt = thread.update(cx, |thread, cx| {
+            thread
+                .interrupt_for_follow_up_or_ready(cx)
+                .expect("interrupt succeeds")
+                .expect("first turn unwinding")
+        });
+        let _second = thread.update(cx, |thread, cx| thread.send(vec!["Turn 2".into()], cx));
+        cx.run_until_parked();
+
+        // Subagent finishes while Turn 1 is unwinding and Turn 2 is queued.
+        thread.update(cx, |thread, cx| {
+            thread.request_subagent_continuation(cx);
+            assert!(thread.pending_subagent_continuation);
+        });
+
+        // Settling the older submission (Turn 1) prunes its record, but MUST NOT clear
+        // `pending_subagent_continuation` while Turn 2 is the active latest submission.
+        hold_first_tx
+            .send(acp_v1::StopReason::Cancelled)
+            .expect("release turn 1");
+        cx.run_until_parked();
+
+        assert_eq!(
+            *prompts_seen.borrow(),
+            vec!["Turn 1".to_string(), "Turn 2".to_string()]
+        );
+        thread.read_with(cx, |thread, _| {
+            assert!(
+                thread.pending_subagent_continuation,
+                "settling older submission must preserve pending_subagent_continuation for active newer turn"
+            );
+        });
+
+        // Once Turn 2 completes cleanly, the deferred subagent continuation must fire.
+        hold_second_tx
+            .send(acp_v1::StopReason::EndTurn)
+            .expect("release turn 2");
+        cx.run_until_parked();
+
+        assert_eq!(
+            *prompts_seen.borrow(),
+            vec![
+                "Turn 1".to_string(),
+                "Turn 2".to_string(),
+                ZED_SUBAGENT_CONTINUATION_PROMPT.to_string(),
+            ]
+        );
+        thread.read_with(cx, |thread, _| {
+            assert!(!thread.pending_subagent_continuation);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_boundary_steer_fallback_ignores_bg_and_subagent_and_clears_remote_flag(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [Path::new(path!("/test"))], cx).await;
+        let connection = Rc::new(FakeAgentConnection::new().on_user_message(
+            |_params, _thread, _cx| {
+                async move { futures::future::pending::<Result<acp_v1::PromptResponse>>().await }
+                    .boxed_local()
+            },
+        ));
+        let thread = cx
+            .update(|cx| {
+                connection.clone().new_session(
+                    project,
+                    PathList::new(&[Path::new(path!("/test"))]),
+                    cx,
+                )
+            })
+            .await
+            .expect("session");
+
+        let _send_task = thread.update(cx, |thread, cx| {
+            thread.set_end_turn_at_next_boundary(true, cx);
+            thread.send_raw("Work", cx)
+        });
+        cx.run_until_parked();
+
+        // Start and finish a background command and a subagent tool call.
+        let bg_id = acp_v1::ToolCallId::new("tc-bg-boundary");
+        let mut bg_meta = acp_v1::Meta::new();
+        bg_meta.insert(
+            BACKGROUND_TASK_INFO_META_KEY.to_string(),
+            serde_json::json!({
+                "kind": "command",
+                "task_id": "task-bg-1",
+                "label": "Long build",
+                "started_at_ms": 1_700_000_000_000_u64,
+                "can_cancel": true,
+            }),
+        );
+        let sub_id = acp_v1::ToolCallId::new("tc-sub-boundary");
+        let mut sub_meta = acp_v1::Meta::new();
+        sub_meta.insert("tool_name".to_string(), serde_json::json!("spawn_agent"));
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new(bg_id.clone(), "Long build")
+                            .kind(acp_v1::ToolKind::Execute)
+                            .status(acp_v1::ToolCallStatus::InProgress)
+                            .meta(bg_meta),
+                    ),
+                    cx,
+                )
+                .expect("bg tool call");
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new(sub_id.clone(), "Worker")
+                            .kind(acp_v1::ToolKind::Other)
+                            .status(acp_v1::ToolCallStatus::InProgress)
+                            .meta(sub_meta),
+                    ),
+                    cx,
+                )
+                .expect("subagent tool call");
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                        bg_id,
+                        acp_v1::ToolCallUpdateFields::new()
+                            .status(acp_v1::ToolCallStatus::Completed),
+                    )),
+                    cx,
+                )
+                .expect("bg complete");
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                        sub_id,
+                        acp_v1::ToolCallUpdateFields::new()
+                            .status(acp_v1::ToolCallStatus::Completed),
+                    )),
+                    cx,
+                )
+                .expect("subagent complete");
+        });
+
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(*connection.follow_up_interrupt_calls.borrow(), 0);
+        assert!(thread.read_with(cx, |thread, _| thread.end_turn_at_next_boundary()));
+
+        // A genuine foreground tool completion triggers the fallback and must clear the
+        // boundary flag remotely via `set_end_turn_at_next_boundary(false)` as well.
+        let fg_id = acp_v1::ToolCallId::new("tc-fg-boundary");
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new(fg_id.clone(), "Read file")
+                            .kind(acp_v1::ToolKind::Read)
+                            .status(acp_v1::ToolCallStatus::InProgress),
+                    ),
+                    cx,
+                )
+                .expect("fg tool call");
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                        fg_id,
+                        acp_v1::ToolCallUpdateFields::new()
+                            .status(acp_v1::ToolCallStatus::Completed),
+                    )),
+                    cx,
+                )
+                .expect("fg complete");
+        });
+
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(*connection.follow_up_interrupt_calls.borrow(), 1);
+        assert!(!thread.read_with(cx, |thread, _| thread.end_turn_at_next_boundary()));
+        assert_eq!(
+            connection.boundary_steer_calls.borrow().last().copied(),
+            Some(false)
+        );
+    }
+
+    #[gpui::test]
+    async fn test_background_command_survives_non_subagent_cancel_and_blocks_idle_retention(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [Path::new(path!("/test"))], cx).await;
+        let connection = Rc::new(FakeAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(project, PathList::new(&[Path::new(path!("/test"))]), cx)
+            })
+            .await
+            .expect("session");
+
+        let bg_cmd_id = acp_v1::ToolCallId::new("tc-bg-cmd");
+        let mut bg_cmd_meta = acp_v1::Meta::new();
+        bg_cmd_meta.insert(
+            BACKGROUND_TASK_INFO_META_KEY.to_string(),
+            serde_json::json!({
+                "kind": "command",
+                "task_id": "task-cmd-1",
+                "label": "Build server",
+                "started_at_ms": 1_700_000_000_000_u64,
+                "can_cancel": true,
+            }),
+        );
+        let daemon_id = acp_v1::ToolCallId::new("tc-bg-daemon");
+        let mut daemon_meta = acp_v1::Meta::new();
+        daemon_meta.insert(
+            BACKGROUND_TASK_INFO_META_KEY.to_string(),
+            serde_json::json!({
+                "kind": "cron",
+                "task_id": "cron-1",
+                "label": "Watchdog",
+                "started_at_ms": 1_700_000_000_000_u64,
+                "can_cancel": true,
+                "is_daemon": true,
+            }),
+        );
+        let fg_id = acp_v1::ToolCallId::new("tc-fg-cmd");
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new(bg_cmd_id.clone(), "Build server")
+                            .kind(acp_v1::ToolKind::Execute)
+                            .status(acp_v1::ToolCallStatus::InProgress)
+                            .meta(bg_cmd_meta),
+                    ),
+                    cx,
+                )
+                .expect("bg cmd");
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new(daemon_id.clone(), "Watchdog")
+                            .kind(acp_v1::ToolKind::Other)
+                            .status(acp_v1::ToolCallStatus::InProgress)
+                            .meta(daemon_meta),
+                    ),
+                    cx,
+                )
+                .expect("daemon");
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new(fg_id.clone(), "Read file")
+                            .kind(acp_v1::ToolKind::Read)
+                            .status(acp_v1::ToolCallStatus::InProgress),
+                    ),
+                    cx,
+                )
+                .expect("fg");
+        });
+
+        // A live background command must keep the thread from being evicted as idle.
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.status(), ThreadStatus::Idle);
+            assert!(!thread.is_idle_for_retention());
+        });
+
+        // Canceling with `cancel_subagents = false` (Send Now / turn error) must cancel the
+        // foreground tool call while preserving the live background command and daemon.
+        thread.update(cx, |thread, cx| {
+            thread.mark_pending_entries_as_canceled(RequestPermissionOutcome::Cancelled, false, cx);
+        });
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(
+                thread
+                    .tool_call(&acp_v2::ToolCallId::new("tc-fg-cmd"))
+                    .expect("fg")
+                    .1
+                    .status(),
+                ToolCallStatus::Canceled
+            );
+            assert_eq!(
+                thread
+                    .tool_call(&acp_v2::ToolCallId::new("tc-bg-cmd"))
+                    .expect("bg cmd")
+                    .1
+                    .status(),
+                ToolCallStatus::InProgress
+            );
+            assert_eq!(
+                thread
+                    .tool_call(&acp_v2::ToolCallId::new("tc-bg-daemon"))
+                    .expect("daemon")
+                    .1
+                    .status(),
+                ToolCallStatus::InProgress
+            );
+            assert!(!thread.is_idle_for_retention());
+        });
+
+        // Full stop (`cancel_subagents = true`) cancels the non-daemon background command
+        // while still keeping the daemon task exempt.
+        thread.update(cx, |thread, cx| {
+            thread.mark_pending_entries_as_canceled(RequestPermissionOutcome::Cancelled, true, cx);
+        });
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(
+                thread
+                    .tool_call(&acp_v2::ToolCallId::new("tc-bg-cmd"))
+                    .expect("bg cmd")
+                    .1
+                    .status(),
+                ToolCallStatus::Canceled
+            );
+            assert_eq!(
+                thread
+                    .tool_call(&acp_v2::ToolCallId::new("tc-bg-daemon"))
+                    .expect("daemon")
+                    .1
+                    .status(),
+                ToolCallStatus::InProgress
+            );
+            assert!(!thread.is_idle_for_retention());
+        });
+
+        // Once the daemon finishes as well, the thread becomes idle for retention.
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                        daemon_id,
+                        acp_v1::ToolCallUpdateFields::new()
+                            .status(acp_v1::ToolCallStatus::Completed),
+                    )),
+                    cx,
+                )
+                .expect("daemon complete");
+        });
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.is_idle_for_retention());
         });
     }
 }

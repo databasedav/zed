@@ -200,6 +200,8 @@ struct ZedListNativeModelsResponse {
 #[serde(rename_all = "camelCase")]
 struct ZedSpawnNativeSubagentRequest {
     parent_session_id: acp::SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_session_id: Option<acp::SessionId>,
     tool_call_id: String,
     label: String,
     message: String,
@@ -238,6 +240,8 @@ struct ZedSpawnNativeSubagentResponse {
 #[serde(rename_all = "camelCase")]
 struct ZedQueryNativeSubagentRequest {
     parent_session_id: acp::SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_session_id: Option<acp::SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_id: Option<acp::SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,6 +283,8 @@ struct ZedQueryNativeSubagentResponse {
 #[serde(rename_all = "camelCase")]
 struct ZedQueryThreadHistoryRequest {
     session_id: acp::SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_session_id: Option<acp::SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thread_id: Option<acp::SessionId>,
     #[serde(default)]
@@ -322,6 +328,8 @@ struct ZedQueryThreadHistoryResponse {
 #[serde(rename_all = "camelCase")]
 struct ZedCancelNativeSubagentRequest {
     parent_session_id: acp::SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_session_id: Option<acp::SessionId>,
     session_id: acp::SessionId,
     #[serde(default)]
     canceled_by_parent_stop: bool,
@@ -1517,16 +1525,17 @@ impl AcpConnection {
                         applied,
                     )
                     .await;
-                    if response.is_err() {
-                        // Do not let replay from a failed load reach its replacement.
-                        drain_foreground_queue(&dispatch_tx).await.log_err();
-                    }
                     let Some(connection_state) = this.upgrade() else {
-                        if replays_history && let Some(loaded_thread) = thread.upgrade() {
+                        drain_foreground_queue(&dispatch_tx).await.log_err();
+                        if let Some(loaded_thread) = thread.upgrade() {
                             loaded_thread.update(cx, |thread, cx| {
-                                thread.set_loading_history(false, cx);
+                                thread.invalidate_replayed_subagent_state(cx);
+                                if replays_history {
+                                    thread.set_loading_history(false, cx);
+                                }
                             });
                         }
+                        drop(response_applied);
                         return Ok(());
                     };
                     let (modes, config_options) = match response
@@ -1534,14 +1543,19 @@ impl AcpConnection {
                     {
                         Ok(state) => state,
                         Err(error) => {
-                            if replays_history && let Some(loaded_thread) = thread.upgrade() {
+                            drain_foreground_queue(&dispatch_tx).await.log_err();
+                            if let Some(loaded_thread) = thread.upgrade() {
                                 loaded_thread.update(cx, |thread, cx| {
-                                    thread.set_loading_history(false, cx);
+                                    thread.invalidate_replayed_subagent_state(cx);
+                                    if replays_history {
+                                        thread.set_loading_history(false, cx);
+                                    }
                                 });
                             }
                             connection_state.remove_session(&session_id, thread.entity_id(), cx);
                             connection_state
                                 .remove_pending_session(&session_id, thread.entity_id());
+                            drop(response_applied);
                             return Err(Arc::new(error));
                         }
                     };
@@ -1553,13 +1567,17 @@ impl AcpConnection {
                                 .get_mut(&session_id)
                                 .filter(|session| session.thread.entity_id() == thread.entity_id())
                             else {
-                                if replays_history {
-                                    loaded_thread.update(cx, |thread, cx| {
+                                drop(sessions);
+                                drain_foreground_queue(&dispatch_tx).await.log_err();
+                                loaded_thread.update(cx, |thread, cx| {
+                                    thread.invalidate_replayed_subagent_state(cx);
+                                    if replays_history {
                                         thread.set_loading_history(false, cx);
-                                    });
-                                }
+                                    }
+                                });
                                 connection_state
                                     .remove_pending_session(&session_id, thread.entity_id());
+                                drop(response_applied);
                                 return Err(Arc::new(anyhow!(
                                     "session was closed or replaced before load completed"
                                 )));
@@ -1567,6 +1585,9 @@ impl AcpConnection {
                             session.session_modes = modes;
                             session.config_options = config_options;
                         }
+                        // Drain queued replay and config notifications after initial config is
+                        // installed, before finalizing history load and releasing later messages.
+                        drain_foreground_queue(&dispatch_tx).await.log_err();
                         if let Some(replay) = replay {
                             replay.borrow_mut().finished = true;
                         }
@@ -1576,6 +1597,7 @@ impl AcpConnection {
                             });
                         }
                         connection_state.remove_pending_session(&session_id, thread.entity_id());
+                        drop(response_applied);
                         return Ok(());
                     }
 
@@ -2576,8 +2598,8 @@ impl AgentConnection for AcpConnection {
         self.connection
             .send_notification(params)
             .map_err(map_acp_error)?;
-        if end_at_boundary && let Some(session) = self.sessions.borrow_mut().get_mut(session_id) {
-            session.suppress_abort_err = true;
+        if let Some(session) = self.sessions.borrow_mut().get_mut(session_id) {
+            session.suppress_abort_err = end_at_boundary;
         }
         Ok(())
     }
@@ -2603,7 +2625,8 @@ impl AgentConnection for AcpConnection {
         self.connection
             .send_notification(params)
             .map_err(map_acp_error)?;
-        if let Some(session) = self.sessions.borrow_mut().get_mut(subagent_session_id) {
+        if interrupt && let Some(session) = self.sessions.borrow_mut().get_mut(subagent_session_id)
+        {
             session.suppress_abort_err = true;
         }
         Ok(())
@@ -11471,6 +11494,7 @@ exit 7
 
         let history_req = ZedQueryThreadHistoryRequest {
             session_id: acp::SessionId::new("sess-1"),
+            host_session_id: None,
             thread_id: Some(acp::SessionId::new("thread-99")),
             list_threads: false,
             thread_query: None,
@@ -11500,6 +11524,7 @@ exit 7
 
         let spawn_native_req = ZedSpawnNativeSubagentRequest {
             parent_session_id: acp::SessionId::new("parent-1"),
+            host_session_id: None,
             tool_call_id: "tc-1".to_string(),
             label: "Explore".to_string(),
             message: "Read files".to_string(),
@@ -11522,6 +11547,14 @@ exit 7
                 "speed": "fast",
                 "interrupt": false,
             })
+        );
+        let spawn_with_host = ZedSpawnNativeSubagentRequest {
+            host_session_id: Some(acp::SessionId::new("host-1")),
+            ..spawn_native_req
+        };
+        assert_eq!(
+            spawn_with_host.to_untyped_message().unwrap().params["hostSessionId"],
+            serde_json::json!("host-1")
         );
 
         let finished_notif = ZedNativeSubagentFinishedNotification {
@@ -12218,6 +12251,7 @@ exit 7
         let spawn_resp = agent_conn
             .send_request(ZedSpawnNativeSubagentRequest {
                 parent_session_id: acp::SessionId::new("parent-sess-1"),
+                host_session_id: None,
                 tool_call_id: "tc-native-1".to_string(),
                 label: "Astra check".to_string(),
                 message: "Inspect code".to_string(),
@@ -12247,6 +12281,7 @@ exit 7
         let query_resp = agent_conn
             .send_request(ZedQueryNativeSubagentRequest {
                 parent_session_id: acp::SessionId::new("parent-sess-1"),
+                host_session_id: None,
                 session_id: Some(acp::SessionId::new("native-sub-1")),
                 entry_kinds: None,
                 tool_names: None,
@@ -12270,6 +12305,7 @@ exit 7
         let history_resp = agent_conn
             .send_request(ZedQueryThreadHistoryRequest {
                 session_id: acp::SessionId::new("parent-sess-1"),
+                host_session_id: None,
                 thread_id: None,
                 list_threads: true,
                 thread_query: Some("compaction".to_string()),
@@ -12299,6 +12335,7 @@ exit 7
         let cancel_resp = agent_conn
             .send_request(ZedCancelNativeSubagentRequest {
                 parent_session_id: acp::SessionId::new("parent-sess-1"),
+                host_session_id: None,
                 session_id: acp::SessionId::new("native-sub-1"),
                 canceled_by_parent_stop: true,
             })
@@ -12319,6 +12356,285 @@ exit 7
             *seen_cancels.lock().unwrap(),
             vec![("native-sub-1".to_string(), true)]
         );
+
+        // Unattached Antigravity subagents without their own Zed session resolve via
+        // `hostSessionId` while completion notifications route back to the requester.
+        let unattached_session = acp::SessionId::new("subagent-unattached-1");
+        let host_session = acp::SessionId::new("parent-sess-1");
+
+        let unattached_no_host = agent_conn
+            .send_request(ZedQueryNativeSubagentRequest {
+                parent_session_id: unattached_session.clone(),
+                host_session_id: None,
+                session_id: Some(acp::SessionId::new("native-sub-1")),
+                entry_kinds: None,
+                tool_names: None,
+                statuses: None,
+                path_glob: None,
+                search_regex: None,
+                case_sensitive: false,
+                from_entry: None,
+                to_entry: None,
+                limit: None,
+                tail: None,
+                include_file_changes: false,
+                include_diffs: false,
+                max_content_chars: None,
+            })
+            .block_task()
+            .await;
+        assert!(
+            unattached_no_host.is_err(),
+            "unknown session without hostSessionId should fail"
+        );
+
+        let fallback_spawn = agent_conn
+            .send_request(ZedSpawnNativeSubagentRequest {
+                parent_session_id: unattached_session.clone(),
+                host_session_id: Some(host_session.clone()),
+                tool_call_id: "tc-native-fallback".to_string(),
+                label: "Nested check".to_string(),
+                message: "Inspect fallback".to_string(),
+                session_id: None,
+                model: Some("anthropic/claude-sonnet-4".to_string()),
+                effort: None,
+                speed: None,
+                interrupt: false,
+            })
+            .block_task()
+            .await
+            .expect("spawn native subagent via hostSessionId fallback");
+        assert_eq!(fallback_spawn.session_id.0.as_ref(), "native-sub-1");
+
+        cx.run_until_parked();
+        {
+            let notifs = finished_notifications.lock().unwrap();
+            assert_eq!(notifs.len(), 2);
+            assert_eq!(
+                notifs[1].parent_session_id, unattached_session,
+                "finished notification must route back to the requesting subagent session, not hostSessionId"
+            );
+            assert_eq!(notifs[1].tool_call_id, "tc-native-fallback");
+        }
+
+        let fallback_query = agent_conn
+            .send_request(ZedQueryNativeSubagentRequest {
+                parent_session_id: unattached_session.clone(),
+                host_session_id: Some(host_session.clone()),
+                session_id: Some(acp::SessionId::new("native-sub-1")),
+                entry_kinds: None,
+                tool_names: None,
+                statuses: None,
+                path_glob: None,
+                search_regex: None,
+                case_sensitive: false,
+                from_entry: None,
+                to_entry: None,
+                limit: None,
+                tail: None,
+                include_file_changes: false,
+                include_diffs: false,
+                max_content_chars: None,
+            })
+            .block_task()
+            .await
+            .expect("query native subagent via hostSessionId fallback");
+        assert!(fallback_query.content.contains("native-sub-1"));
+
+        let fallback_history = agent_conn
+            .send_request(ZedQueryThreadHistoryRequest {
+                session_id: unattached_session.clone(),
+                host_session_id: Some(host_session.clone()),
+                thread_id: None,
+                list_threads: true,
+                thread_query: Some("nested".to_string()),
+                workspace_only: false,
+                include_subagents: false,
+                before_latest_compaction: false,
+                entry_kinds: None,
+                tool_names: None,
+                search_regex: None,
+                case_sensitive: false,
+                from_index: None,
+                to_index: None,
+                limit: Some(5),
+                tail: None,
+                max_content_chars: None,
+            })
+            .block_task()
+            .await
+            .expect("query thread history via hostSessionId fallback");
+        assert!(
+            fallback_history
+                .content
+                .contains("\"thread_query\":\"nested\"")
+        );
+
+        let fallback_cancel = agent_conn
+            .send_request(ZedCancelNativeSubagentRequest {
+                parent_session_id: unattached_session,
+                host_session_id: Some(host_session),
+                session_id: acp::SessionId::new("native-sub-1"),
+                canceled_by_parent_stop: false,
+            })
+            .block_task()
+            .await
+            .expect("cancel native subagent via hostSessionId fallback");
+        assert!(fallback_cancel.canceled);
+    }
+
+    #[gpui::test]
+    async fn test_suppress_abort_err_gating_for_boundary_steer_and_message_subagent(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (connection, project, _, _, _, _, _keep_agent_alive) =
+            connect_fake_agent_with_new_session_behavior(None, None, None, None, cx).await;
+        let parent_thread = cx
+            .update(|cx| {
+                connection.clone().new_session(
+                    project.clone(),
+                    PathList::new(&[std::path::Path::new("/a")]),
+                    cx,
+                )
+            })
+            .await
+            .expect("parent session");
+        let subagent_thread = cx
+            .update(|cx| {
+                connection.clone().new_session(
+                    project,
+                    PathList::new(&[std::path::Path::new("/a")]),
+                    cx,
+                )
+            })
+            .await
+            .expect("subagent session");
+        let parent_session_id =
+            parent_thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let subagent_session_id =
+            subagent_thread.read_with(cx, |thread, _| thread.session_id().clone());
+
+        cx.update(|cx| {
+            connection
+                .set_end_turn_at_next_boundary(&parent_session_id, true, cx)
+                .expect("arm boundary steer");
+        });
+        assert!(
+            connection
+                .sessions
+                .borrow()
+                .get(&parent_session_id)
+                .expect("parent session")
+                .suppress_abort_err
+        );
+
+        cx.update(|cx| {
+            connection
+                .set_end_turn_at_next_boundary(&parent_session_id, false, cx)
+                .expect("disarm boundary steer");
+        });
+        assert!(
+            !connection
+                .sessions
+                .borrow()
+                .get(&parent_session_id)
+                .expect("parent session")
+                .suppress_abort_err,
+            "disarming end_turn_at_next_boundary must clear suppress_abort_err"
+        );
+
+        cx.update(|cx| {
+            connection
+                .message_subagent(
+                    &parent_session_id,
+                    &subagent_session_id,
+                    "steer cleanly".to_string(),
+                    false,
+                    cx,
+                )
+                .expect("non-interrupting message_subagent");
+        });
+        assert!(
+            !connection
+                .sessions
+                .borrow()
+                .get(&subagent_session_id)
+                .expect("subagent session")
+                .suppress_abort_err,
+            "non-interrupting message_subagent must not set suppress_abort_err"
+        );
+
+        cx.update(|cx| {
+            connection
+                .message_subagent(
+                    &parent_session_id,
+                    &subagent_session_id,
+                    "interrupt now".to_string(),
+                    true,
+                    cx,
+                )
+                .expect("interrupting message_subagent");
+        });
+        assert!(
+            connection
+                .sessions
+                .borrow()
+                .get(&subagent_session_id)
+                .expect("subagent session")
+                .suppress_abort_err,
+            "interrupting message_subagent must set suppress_abort_err"
+        );
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_load_session_streaming_drains_replay_before_ready_and_flushes_text(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (connection, project, _, _, load_session_updates, _, _keep_agent_alive) =
+            connect_fake_agent_with_new_session_behavior(None, None, None, None, cx).await;
+        *load_session_updates
+            .lock()
+            .expect("load_session_updates mutex poisoned") = vec![
+            acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new("Question".into())),
+            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new("Hello".into())),
+            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                ", complete replayed tail!".into(),
+            )),
+        ];
+
+        let StreamingLoadSession { thread, ready } = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .load_session_streaming(
+                        acp_v2::SessionId::new("stream-drain-check"),
+                        project,
+                        PathList::new(&[std::path::Path::new("/a")]),
+                        None,
+                        cx,
+                    )
+                    .expect("streaming load")
+            })
+            .await
+            .expect("streaming load start");
+        ready.await.expect("streaming load ready");
+
+        thread.read_with(cx, |thread, cx| {
+            assert!(!thread.is_loading_history());
+            assert_eq!(
+                thread.entries().len(),
+                2,
+                "all queued replay entries must be applied before ready resolves"
+            );
+            let acp_thread::AgentThreadEntry::AssistantMessage(message) = &thread.entries()[1]
+            else {
+                panic!("expected assistant message");
+            };
+            assert_eq!(
+                message.to_markdown(cx),
+                "## Assistant\n\nHello, complete replayed tail!\n\n"
+            );
+        });
     }
 
     fn release_dropped_entities(cx: &mut gpui::TestAppContext) {
@@ -12796,6 +13112,26 @@ fn upgraded_session_thread(
     })
 }
 
+fn upgraded_session_thread_with_fallback(
+    ctx: &ClientContext,
+    session_id: &acp::SessionId,
+    host_session_id: Option<&acp::SessionId>,
+) -> Result<Entity<AcpThread>, agent_client_protocol::Error> {
+    let primary_session_id = acp_v2::SessionId::new(session_id.0.clone());
+    match upgraded_session_thread(ctx, &primary_session_id) {
+        Ok(thread) => Ok(thread),
+        Err(primary_error) => {
+            if let Some(host_session_id) = host_session_id {
+                let fallback_session_id = acp_v2::SessionId::new(host_session_id.0.clone());
+                if fallback_session_id != primary_session_id {
+                    return upgraded_session_thread(ctx, &fallback_session_id);
+                }
+            }
+            Err(primary_error)
+        }
+    }
+}
+
 fn handle_zed_spawn_native_subagent(
     (args, connection): (ZedSpawnNativeSubagentRequest, ConnectionTo<Agent>),
     responder: Responder<ZedSpawnNativeSubagentResponse>,
@@ -12806,11 +13142,15 @@ fn handle_zed_spawn_native_subagent(
         Ok(bridge) => bridge,
         Err(error) => return respond_err(responder, error),
     };
-    let parent_thread =
-        match upgraded_session_thread(ctx, &acp_v2::SessionId::new(args.parent_session_id.0)) {
-            Ok(thread) => thread,
-            Err(error) => return respond_err(responder, error),
-        };
+    let parent_thread = match upgraded_session_thread_with_fallback(
+        ctx,
+        &args.parent_session_id,
+        args.host_session_id.as_ref(),
+    ) {
+        Ok(thread) => thread,
+        Err(error) => return respond_err(responder, error),
+    };
+    let requested_parent_session_id = args.parent_session_id.clone();
 
     let request = crate::NativeSubagentSpawnRequest {
         parent_acp_thread: parent_thread,
@@ -12824,7 +13164,7 @@ fn handle_zed_spawn_native_subagent(
         interrupt: args.interrupt,
         on_finished: Box::new(move |event: crate::NativeSubagentFinishedEvent| {
             let notification = ZedNativeSubagentFinishedNotification {
-                parent_session_id: acp::SessionId::new(event.parent_session_id.0),
+                parent_session_id: requested_parent_session_id.clone(),
                 session_id: acp::SessionId::new(event.session_id.0),
                 tool_call_id: event.tool_call_id,
                 label: event.label,
@@ -12874,11 +13214,14 @@ fn handle_zed_query_native_subagent(
         Ok(bridge) => bridge,
         Err(error) => return respond_err(responder, error),
     };
-    let parent_thread =
-        match upgraded_session_thread(ctx, &acp_v2::SessionId::new(args.parent_session_id.0)) {
-            Ok(thread) => thread,
-            Err(error) => return respond_err(responder, error),
-        };
+    let parent_thread = match upgraded_session_thread_with_fallback(
+        ctx,
+        &args.parent_session_id,
+        args.host_session_id.as_ref(),
+    ) {
+        Ok(thread) => thread,
+        Err(error) => return respond_err(responder, error),
+    };
     let request = crate::NativeSubagentQueryRequest {
         session_id: args.session_id.map(|id| acp_v2::SessionId::new(id.0)),
         entry_kinds: args.entry_kinds,
@@ -12920,11 +13263,14 @@ fn handle_zed_query_thread_history(
         Ok(bridge) => bridge,
         Err(error) => return respond_err(responder, error),
     };
-    let parent_thread =
-        match upgraded_session_thread(ctx, &acp_v2::SessionId::new(args.session_id.0)) {
-            Ok(thread) => thread,
-            Err(error) => return respond_err(responder, error),
-        };
+    let parent_thread = match upgraded_session_thread_with_fallback(
+        ctx,
+        &args.session_id,
+        args.host_session_id.as_ref(),
+    ) {
+        Ok(thread) => thread,
+        Err(error) => return respond_err(responder, error),
+    };
     let request = crate::NativeThreadHistoryQueryRequest {
         thread_id: args.thread_id.map(|id| acp_v2::SessionId::new(id.0)),
         list_threads: args.list_threads,
@@ -12967,11 +13313,14 @@ fn handle_zed_cancel_native_subagent(
         Ok(bridge) => bridge,
         Err(error) => return respond_err(responder, error),
     };
-    let parent_thread =
-        match upgraded_session_thread(ctx, &acp_v2::SessionId::new(args.parent_session_id.0)) {
-            Ok(thread) => thread,
-            Err(error) => return respond_err(responder, error),
-        };
+    let parent_thread = match upgraded_session_thread_with_fallback(
+        ctx,
+        &args.parent_session_id,
+        args.host_session_id.as_ref(),
+    ) {
+        Ok(thread) => thread,
+        Err(error) => return respond_err(responder, error),
+    };
     let session_id = acp_v2::SessionId::new(args.session_id.0);
 
     cx.spawn(async move |cx| {
