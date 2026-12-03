@@ -13,6 +13,7 @@ pub struct QueueEntry {
     /// instead of waiting for generation to fully complete. Only the front
     /// entry's value matters, since messages are delivered in FIFO order.
     pub steer: bool,
+    pub(crate) cross_thread: Option<crate::thread_control_plane::QueuedCrossThreadDelivery>,
     pub editor: Entity<MessageEditor>,
     pub _subscription: Subscription,
 }

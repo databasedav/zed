@@ -134,6 +134,34 @@ pub struct NativeThreadHistoryQueryRequest {
     pub max_content_chars: Option<usize>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeListOpenThreadsRequest {
+    #[serde(default)]
+    pub include_recent_closed: bool,
+    #[serde(default)]
+    pub workspace_query: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub only_active_or_attention: bool,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeMessageThreadRequest {
+    pub target_thread_id: String,
+    pub message: String,
+    #[serde(default)]
+    pub delivery_mode: Option<String>,
+    #[serde(default)]
+    pub expect_reply: bool,
+    #[serde(default)]
+    pub open_if_closed: bool,
+}
+
 /// Bridge installed by `agent_ui` so external ACP connections can delegate subagents
 /// and thread-history queries to Zed's native `NativeAgent`.
 pub trait NativeSubagentBridge: 'static {
@@ -158,6 +186,28 @@ pub trait NativeSubagentBridge: 'static {
         request: NativeThreadHistoryQueryRequest,
         cx: &mut App,
     ) -> Task<Result<String>>;
+
+    fn list_open_threads(
+        &self,
+        _caller_acp_thread: Option<Entity<AcpThread>>,
+        _request: NativeListOpenThreadsRequest,
+        _cx: &mut App,
+    ) -> Task<Result<String>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "Listing open threads is not supported by this bridge"
+        )))
+    }
+
+    fn message_thread(
+        &self,
+        _caller_acp_thread: Entity<AcpThread>,
+        _request: NativeMessageThreadRequest,
+        _cx: &mut App,
+    ) -> Task<Result<String>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "Cross-thread messaging is not supported by this bridge"
+        )))
+    }
 
     fn cancel(
         &self,

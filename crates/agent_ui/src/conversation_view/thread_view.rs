@@ -1839,6 +1839,86 @@ impl ThreadView {
         !self.message_queue.is_empty() || self.pending_queued_dispatch.is_some()
     }
 
+    pub(crate) fn queued_message_count(&self) -> usize {
+        self.message_queue.len() + usize::from(self.pending_queued_dispatch.is_some())
+    }
+
+    pub(crate) fn deliver_cross_thread_message(
+        &mut self,
+        text: String,
+        mode: agent::CrossThreadDeliveryMode,
+        meta: crate::thread_control_plane::QueuedCrossThreadDelivery,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> &'static str {
+        let content = vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(text))];
+        let is_generating = self.is_effectively_generating(cx);
+        let has_queue = self.has_queued_messages();
+
+        match mode {
+            agent::CrossThreadDeliveryMode::Queue => {
+                if !is_generating && !has_queue {
+                    self.send_resolved_content_with_cross_thread(
+                        content,
+                        Vec::new(),
+                        false,
+                        Some(meta),
+                        window,
+                        cx,
+                    );
+                    "sent_immediately"
+                } else {
+                    self.add_to_queue_inner(content, Vec::new(), false, Some(meta), window, cx);
+                    "queued"
+                }
+            }
+            agent::CrossThreadDeliveryMode::Steer => {
+                if !is_generating && !has_queue {
+                    self.send_resolved_content_with_cross_thread(
+                        content,
+                        Vec::new(),
+                        false,
+                        Some(meta),
+                        window,
+                        cx,
+                    );
+                    "sent_immediately"
+                } else {
+                    self.add_to_queue_inner(content, Vec::new(), true, Some(meta), window, cx);
+                    "steered"
+                }
+            }
+            agent::CrossThreadDeliveryMode::Interrupt => {
+                if !is_generating && !has_queue {
+                    self.send_resolved_content_with_cross_thread(
+                        content,
+                        Vec::new(),
+                        false,
+                        Some(meta),
+                        window,
+                        cx,
+                    );
+                    "sent_immediately"
+                } else {
+                    let id =
+                        self.add_to_queue_inner(content, Vec::new(), false, Some(meta), window, cx);
+                    if let Some((_, prev_entry, _task)) = self.pending_queued_dispatch.take() {
+                        self.message_queue.restore_after_failed_send(prev_entry);
+                    }
+                    if let Some(entry) = self.message_queue.send_now(id, is_generating) {
+                        self.dispatch_queued_entry(
+                            entry,
+                            QueuedMessageDispatchSource::Automatic,
+                            window,
+                            cx,
+                        );
+                    }
+                    "interrupted"
+                }
+            }
+        }
+    }
+
     pub(crate) fn is_effectively_generating(&self, cx: &App) -> bool {
         let thread = self.thread.read(cx);
         thread.status() == ThreadStatus::Generating
@@ -2845,13 +2925,33 @@ impl ThreadView {
         contents: Vec<acp_v2::ContentBlock>,
         tracked_buffers: Vec<Entity<Buffer>>,
         is_native_command: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.send_resolved_content_with_cross_thread(
+            contents,
+            tracked_buffers,
+            is_native_command,
+            None,
+            window,
+            cx,
+        );
+    }
+
+    fn send_resolved_content_with_cross_thread(
+        &mut self,
+        contents: Vec<acp_v2::ContentBlock>,
+        tracked_buffers: Vec<Entity<Buffer>>,
+        is_native_command: bool,
+        cross_thread: Option<crate::thread_control_plane::QueuedCrossThreadDelivery>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let session_id = self.thread.read(cx).session_id().clone();
         let parent_session_id = self.thread.read(cx).parent_session_id().cloned();
         let agent_telemetry_id = self.thread.read(cx).connection().telemetry_id();
-        let is_first_message = self.thread.read(cx).entries().is_empty();
+        let start_entry_index = self.thread.read(cx).entries().len();
+        let is_first_message = start_entry_index == 0;
         let uses_reported_activity = self.thread.read(cx).uses_reported_activity();
         let model_id = self.current_model_id(cx);
         let mode_id = self.current_mode_id(cx);
@@ -2901,6 +3001,7 @@ impl ThreadView {
         let send_mode_id = mode_id.clone();
         let send_session_id = session_id.clone();
         let send_parent_session_id = parent_session_id.clone();
+        let cross_thread_hop = cross_thread.as_ref().map(|meta| meta.hop);
         let send = self.thread.update(cx, |thread, cx| {
             thread.action_log().update(cx, |action_log, cx| {
                 for buffer in tracked_buffers {
@@ -2920,9 +3021,22 @@ impl ThreadView {
 
             if is_native_command {
                 thread.send_command(contents, cx)
+            } else if let Some(hop) = cross_thread_hop {
+                thread.send_cross_thread(contents, hop, cx)
             } else {
                 thread.send(contents, cx)
             }
+        });
+        let reply_watcher = cross_thread.and_then(|meta| {
+            meta.reply_to.map(|reply_to| {
+                crate::thread_control_plane::watch_for_cross_thread_reply(
+                    &self.thread,
+                    start_entry_index,
+                    meta.hop,
+                    reply_to,
+                    cx,
+                )
+            })
         });
         let submission_id = send.id;
         self.current_submission = Some(submission_id);
@@ -2945,6 +3059,11 @@ impl ThreadView {
             });
 
             let res = send.await;
+            if let Err(error) = &res
+                && let Some(watcher) = &reply_watcher
+            {
+                watcher.notify_send_error(error);
+            }
             let turn_time_ms = turn_start_time.elapsed().as_millis();
             drop(_stop_turn);
             if !uses_reported_activity {
@@ -3395,6 +3514,18 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.add_to_queue_inner(content, tracked_buffers, false, None, window, cx);
+    }
+
+    fn add_to_queue_inner(
+        &mut self,
+        content: Vec<acp_v2::ContentBlock>,
+        tracked_buffers: Vec<Entity<Buffer>>,
+        steer: bool,
+        cross_thread: Option<crate::thread_control_plane::QueuedCrossThreadDelivery>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> QueueEntryId {
         // The ID must be allocated up front so the editor event subscription
         // can capture it before the entry (which owns the subscription) exists.
         let id = self.message_queue.next_id();
@@ -3428,12 +3559,14 @@ impl ThreadView {
             id,
             content,
             tracked_buffers,
-            steer: false,
+            steer,
+            cross_thread,
             editor,
             _subscription: subscription,
         });
         self.sync_queue_flag_to_native_thread(cx);
         cx.notify();
+        id
     }
 
     fn handle_queue_editor_event(
@@ -3664,10 +3797,11 @@ impl ThreadView {
                         .ok();
                 }
                 self.message_queue.finish_cancel_absorption();
-                self.send_resolved_content(
+                self.send_resolved_content_with_cross_thread(
                     entry.content,
                     entry.tracked_buffers,
                     is_native_command,
+                    entry.cross_thread,
                     window,
                     cx,
                 );
@@ -3738,10 +3872,11 @@ impl ThreadView {
                         .ok();
                 }
                 this.message_queue.finish_cancel_absorption();
-                this.send_resolved_content(
+                this.send_resolved_content_with_cross_thread(
                     entry.content,
                     entry.tracked_buffers,
                     is_native_command,
+                    entry.cross_thread,
                     window,
                     cx,
                 );
@@ -18604,6 +18739,19 @@ pub(crate) fn open_link(
                 .detach_and_log_err(cx);
             return;
         }
+    }
+
+    if let Some((thread_identifier, thread_name)) =
+        crate::thread_control_plane::parse_thread_link_url(&url)
+    {
+        crate::thread_control_plane::open_thread_by_identifier(
+            &thread_identifier,
+            thread_name.map(Into::into),
+            Some(workspace.clone()),
+            window,
+            cx,
+        );
+        return;
     }
 
     if let Some(mention) = MentionUri::parse_hyperlink(&url, path_style).log_err() {

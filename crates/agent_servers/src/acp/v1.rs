@@ -76,6 +76,7 @@ fn shared_session_error(error: Arc<anyhow::Error>) -> anyhow::Error {
 const ZED_VALIDATE_TYPST_META_KEY: &str = "zed_validate_typst";
 const ZED_NATIVE_SUBAGENTS_META_KEY: &str = "zed_native_subagents";
 const ZED_THREAD_HISTORY_META_KEY: &str = "zed_thread_history";
+const ZED_CROSS_THREAD_CONTROL_PLANE_META_KEY: &str = "zed_cross_thread_control_plane";
 
 fn is_zero_usize(value: &usize) -> bool {
     *value == 0
@@ -322,6 +323,55 @@ struct ZedQueryThreadHistoryRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
 #[serde(rename_all = "camelCase")]
 struct ZedQueryThreadHistoryResponse {
+    content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_zed/list_open_threads", response = ZedListOpenThreadsResponse)]
+#[serde(rename_all = "camelCase")]
+struct ZedListOpenThreadsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<acp::SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_session_id: Option<acp::SessionId>,
+    #[serde(default)]
+    include_recent_closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_id: Option<String>,
+    #[serde(default)]
+    only_active_or_attention: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+struct ZedListOpenThreadsResponse {
+    content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_zed/message_thread", response = ZedMessageThreadResponse)]
+#[serde(rename_all = "camelCase")]
+struct ZedMessageThreadRequest {
+    session_id: acp::SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_session_id: Option<acp::SessionId>,
+    target_thread_id: String,
+    message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_mode: Option<String>,
+    #[serde(default)]
+    expect_reply: bool,
+    #[serde(default)]
+    open_if_closed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+struct ZedMessageThreadResponse {
     content: String,
 }
 
@@ -820,6 +870,14 @@ fn client_builder(
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
+            on_request!(handle_zed_list_open_threads),
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            on_request!(handle_zed_message_thread),
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
             on_request!(handle_zed_cancel_native_subagent),
             agent_client_protocol::on_receive_request!(),
         )
@@ -880,6 +938,7 @@ fn client_capabilities_for_agent(agent_id: &AgentId) -> acp::ClientCapabilities 
         (ZED_SUBAGENT_MESSAGING_META_KEY.into(), true.into()),
         (ZED_NATIVE_SUBAGENTS_META_KEY.into(), true.into()),
         (ZED_THREAD_HISTORY_META_KEY.into(), true.into()),
+        (ZED_CROSS_THREAD_CONTROL_PLANE_META_KEY.into(), true.into()),
         (ZED_TRUNCATE_SESSION_META_KEY.into(), true.into()),
         (ZED_VALIDATE_TYPST_META_KEY.into(), true.into()),
     ]);
@@ -1563,29 +1622,33 @@ impl AcpConnection {
                     };
 
                     if let Some(loaded_thread) = thread.upgrade() {
-                        {
+                        let session_updated = {
                             let mut sessions = connection_state.sessions.borrow_mut();
-                            let Some(session) = sessions
+                            if let Some(session) = sessions
                                 .get_mut(&session_id)
                                 .filter(|session| session.thread.entity_id() == thread.entity_id())
-                            else {
-                                drop(sessions);
-                                drain_foreground_queue(&dispatch_tx).await.log_err();
-                                loaded_thread.update(cx, |thread, cx| {
-                                    thread.invalidate_replayed_subagent_state(cx);
-                                    if replays_history {
-                                        thread.set_loading_history(false, cx);
-                                    }
-                                });
-                                connection_state
-                                    .remove_pending_session(&session_id, thread.entity_id());
-                                drop(response_applied);
-                                return Err(Arc::new(anyhow!(
-                                    "session was closed or replaced before load completed"
-                                )));
-                            };
-                            session.session_modes = modes;
-                            session.config_options = config_options;
+                            {
+                                session.session_modes = modes;
+                                session.config_options = config_options;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if !session_updated {
+                            drain_foreground_queue(&dispatch_tx).await.log_err();
+                            loaded_thread.update(cx, |thread, cx| {
+                                thread.invalidate_replayed_subagent_state(cx);
+                                if replays_history {
+                                    thread.set_loading_history(false, cx);
+                                }
+                            });
+                            connection_state
+                                .remove_pending_session(&session_id, thread.entity_id());
+                            drop(response_applied);
+                            return Err(Arc::new(anyhow!(
+                                "session was closed or replaced before load completed"
+                            )));
                         }
                         // Drain queued replay and config notifications after initial config is
                         // installed, before finalizing history load and releasing later messages.
@@ -11499,6 +11562,56 @@ exit 7
             meta.get("zed_thread_history"),
             Some(&serde_json::Value::Bool(true))
         );
+        assert_eq!(
+            meta.get("zed_cross_thread_control_plane"),
+            Some(&serde_json::Value::Bool(true))
+        );
+
+        let list_open_req = ZedListOpenThreadsRequest {
+            session_id: Some(acp::SessionId::new("sess-1")),
+            host_session_id: Some(acp::SessionId::new("host-1")),
+            include_recent_closed: true,
+            workspace_query: Some("zed".to_string()),
+            agent_id: Some("zed".to_string()),
+            only_active_or_attention: true,
+            limit: Some(25),
+        };
+        assert_eq!(list_open_req.method(), "_zed/list_open_threads");
+        assert_eq!(
+            list_open_req.to_untyped_message().unwrap().params,
+            serde_json::json!({
+                "sessionId": "sess-1",
+                "hostSessionId": "host-1",
+                "includeRecentClosed": true,
+                "workspaceQuery": "zed",
+                "agentId": "zed",
+                "onlyActiveOrAttention": true,
+                "limit": 25,
+            })
+        );
+
+        let message_req = ZedMessageThreadRequest {
+            session_id: acp::SessionId::new("sess-1"),
+            host_session_id: Some(acp::SessionId::new("host-1")),
+            target_thread_id: "thread-2".to_string(),
+            message: "Sync up".to_string(),
+            delivery_mode: Some("steer".to_string()),
+            expect_reply: true,
+            open_if_closed: true,
+        };
+        assert_eq!(message_req.method(), "_zed/message_thread");
+        assert_eq!(
+            message_req.to_untyped_message().unwrap().params,
+            serde_json::json!({
+                "sessionId": "sess-1",
+                "hostSessionId": "host-1",
+                "targetThreadId": "thread-2",
+                "message": "Sync up",
+                "deliveryMode": "steer",
+                "expectReply": true,
+                "openIfClosed": true,
+            })
+        );
 
         let history_req = ZedQueryThreadHistoryRequest {
             session_id: acp::SessionId::new("sess-1"),
@@ -13456,6 +13569,81 @@ fn handle_zed_query_thread_history(
         respond_result(
             responder,
             result.map(|content| ZedQueryThreadHistoryResponse { content }),
+        );
+    })
+    .detach();
+}
+
+fn handle_zed_list_open_threads(
+    args: ZedListOpenThreadsRequest,
+    responder: Responder<ZedListOpenThreadsResponse>,
+    cx: &mut AsyncApp,
+    ctx: &ClientContext,
+) {
+    let bridge = match native_subagent_bridge(cx) {
+        Ok(bridge) => bridge,
+        Err(error) => return respond_err(responder, error),
+    };
+    let caller_thread = args.session_id.as_ref().and_then(|session_id| {
+        upgraded_session_thread_with_fallback(ctx, session_id, args.host_session_id.as_ref()).ok()
+    });
+    let request = crate::NativeListOpenThreadsRequest {
+        include_recent_closed: args.include_recent_closed,
+        workspace_query: args.workspace_query,
+        agent_id: args.agent_id,
+        only_active_or_attention: args.only_active_or_attention,
+        limit: args.limit,
+    };
+
+    cx.spawn(async move |cx| {
+        let task = cx.update(|cx| bridge.list_open_threads(caller_thread, request, cx));
+        let cancellation = responder.cancellation();
+        let result = cancellation
+            .run_until_cancelled(async { task.await.map_err(agent_client_protocol::Error::from) })
+            .await;
+        respond_result(
+            responder,
+            result.map(|content| ZedListOpenThreadsResponse { content }),
+        );
+    })
+    .detach();
+}
+
+fn handle_zed_message_thread(
+    args: ZedMessageThreadRequest,
+    responder: Responder<ZedMessageThreadResponse>,
+    cx: &mut AsyncApp,
+    ctx: &ClientContext,
+) {
+    let bridge = match native_subagent_bridge(cx) {
+        Ok(bridge) => bridge,
+        Err(error) => return respond_err(responder, error),
+    };
+    let caller_thread = match upgraded_session_thread_with_fallback(
+        ctx,
+        &args.session_id,
+        args.host_session_id.as_ref(),
+    ) {
+        Ok(thread) => thread,
+        Err(error) => return respond_err(responder, error),
+    };
+    let request = crate::NativeMessageThreadRequest {
+        target_thread_id: args.target_thread_id,
+        message: args.message,
+        delivery_mode: args.delivery_mode,
+        expect_reply: args.expect_reply,
+        open_if_closed: args.open_if_closed,
+    };
+
+    cx.spawn(async move |cx| {
+        let task = cx.update(|cx| bridge.message_thread(caller_thread, request, cx));
+        let cancellation = responder.cancellation();
+        let result = cancellation
+            .run_until_cancelled(async { task.await.map_err(agent_client_protocol::Error::from) })
+            .await;
+        respond_result(
+            responder,
+            result.map(|content| ZedMessageThreadResponse { content }),
         );
     })
     .detach();

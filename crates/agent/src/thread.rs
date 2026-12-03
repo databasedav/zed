@@ -2,10 +2,11 @@ use crate::{
     ApplyCodeActionTool, AskUserTool, CodeActionStore, ContextServerRegistry, CopyPathTool,
     CreateDirectoryTool, CreateThreadTool, DbLanguageModel, DbThread, DeletePathTool,
     DiagnosticsTool, EditFileTool, FetchTool, FindPathTool, FindReferencesTool, GetCodeActionsTool,
-    GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool, ListDirectoryTool, MovePathTool,
-    ProjectSnapshot, QuerySubagentTool, QueryThreadHistoryTool, ReadFileTool, RenameTool,
-    SandboxedTerminalTool, SpawnAgentTool, SystemPromptTemplate, Template, Templates, TerminalTool,
-    ToolPermissionDecision, WebSearchTool, WriteFileTool, decide_permission_from_settings,
+    GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool, ListDirectoryTool, ListOpenThreadsTool,
+    MessageThreadTool, MovePathTool, ProjectSnapshot, QuerySubagentTool, QueryThreadHistoryTool,
+    ReadFileTool, RenameTool, SandboxedTerminalTool, SpawnAgentTool, SystemPromptTemplate,
+    Template, Templates, TerminalTool, ToolPermissionDecision, WebSearchTool, WriteFileTool,
+    decide_permission_from_settings,
 };
 use acp_thread::{AgentModelId, ClientUserMessageId, MentionUri, ProcessOutput};
 use action_log::ActionLog;
@@ -994,6 +995,26 @@ pub trait ThreadEnvironment {
     ) -> Task<Result<crate::QueryThreadHistoryToolOutput>> {
         Task::ready(Err(anyhow::anyhow!(
             "Querying thread history is not supported in this environment"
+        )))
+    }
+
+    fn list_open_threads(
+        &self,
+        _input: crate::ListOpenThreadsToolInput,
+        _cx: &mut App,
+    ) -> Task<Result<crate::ListOpenThreadsToolOutput>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "Listing open threads is not supported in this environment"
+        )))
+    }
+
+    fn message_thread(
+        &self,
+        _input: crate::MessageThreadToolInput,
+        _cx: &mut App,
+    ) -> Task<Result<crate::MessageThreadToolOutput>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "Messaging other threads is not supported in this environment"
         )))
     }
 
@@ -2711,6 +2732,8 @@ impl Thread {
         // to the model is gated by `CreateThreadToolFeatureFlag` in
         // `Thread::enabled_tools`.
         self.add_tool(QueryThreadHistoryTool::new(environment.clone()));
+        self.add_tool(ListOpenThreadsTool::new(environment.clone()));
+        self.add_tool(MessageThreadTool::new(environment.clone()));
         self.add_tool(CreateThreadTool::new(environment.clone()));
         self.add_tool(ListAgentsAndModelsTool::new(environment));
     }

@@ -1835,21 +1835,25 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Share links / clipboard imports enter with only a session id. If
-        // this machine already has a metadata row for the session, route
-        // through the normal thread-id path.
-        let existing_thread_id = ThreadMetadataStore::try_global(cx).and_then(|store| {
-            store
-                .read(cx)
-                .entry_by_session(&session_id)
-                .map(|m| m.thread_id)
+        // Share links / clipboard imports / cross-thread links enter with a
+        // ThreadId or ACP session id. If this machine already has a metadata
+        // row for it, route through the normal thread-id path with its recorded
+        // agent backend.
+        let existing_metadata = ThreadMetadataStore::try_global(cx).and_then(|store| {
+            let store = store.read(cx);
+            ThreadId::parse_key_string(session_id.0.as_ref())
+                .and_then(|tid| store.entry(tid))
+                .or_else(|| store.entry_by_session(&session_id))
+                .cloned()
         });
-        if let Some(thread_id) = existing_thread_id {
+        if let Some(metadata) = existing_metadata {
+            let agent = Agent::from(metadata.agent_id.clone());
+            let resolved_work_dirs = work_dirs.or_else(|| Some(metadata.folder_paths().clone()));
             self.load_agent_thread(
-                crate::Agent::NativeAgent,
-                thread_id,
-                work_dirs,
-                title,
+                agent,
+                metadata.thread_id,
+                resolved_work_dirs,
+                title.or_else(|| metadata.title()),
                 true,
                 AgentThreadSource::AgentPanel,
                 window,
@@ -4446,7 +4450,7 @@ impl AgentPanel {
             .iter()
             .filter(|(_id, view)| {
                 let view = view.read(cx);
-                if view.has_pending_selections() || view.has_saved_input() {
+                if view.has_pending_selections() || view.has_saved_input() || view.is_loading() {
                     return false;
                 }
                 let Some(thread_view) = view.root_thread_view() else {
@@ -4726,6 +4730,82 @@ impl AgentPanel {
         );
     }
 
+    /// Loads a thread into `retained_threads` without switching `base_view`,
+    /// changing `selected_agent`, or stealing focus. Used by the cross-thread
+    /// control plane when `message_thread` is called with `open_if_closed=true`.
+    pub(crate) fn load_agent_thread_in_background(
+        &mut self,
+        agent: Agent,
+        thread_id: ThreadId,
+        work_dirs: Option<PathList>,
+        title: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ConversationView> {
+        if let Some(store) = ThreadMetadataStore::try_global(cx) {
+            store.update(cx, |store, cx| {
+                store.unarchive(thread_id, cx);
+            });
+        }
+
+        if let BaseView::AgentThread { conversation_view } = &self.base_view {
+            if conversation_view.read(cx).thread_id == thread_id {
+                return conversation_view.clone();
+            }
+        }
+
+        if let Some(draft) = self.draft_thread.clone()
+            && draft.read(cx).thread_id == thread_id
+        {
+            return draft;
+        }
+
+        if let Some(conversation_view) = self.retained_threads.get(&thread_id) {
+            return conversation_view.clone();
+        }
+
+        let (is_draft, saved_title, resume_session_id) = ThreadMetadataStore::try_global(cx)
+            .and_then(|store| {
+                store.read(cx).entry(thread_id).map(|metadata| {
+                    (
+                        metadata.is_draft(),
+                        metadata.title(),
+                        metadata.session_id.clone(),
+                    )
+                })
+            })
+            .unwrap_or((false, None, None));
+
+        let title = saved_title.or(title);
+        let initial_content = is_draft
+            .then(|| crate::draft_prompt_store::read(thread_id, cx))
+            .flatten()
+            .map(|blocks| AgentInitialContent::ContentBlock {
+                blocks,
+                auto_submit: false,
+            });
+
+        let thread = self.create_agent_thread_inner(
+            agent,
+            None,
+            Some(thread_id),
+            resume_session_id,
+            work_dirs,
+            title,
+            initial_content,
+            None,
+            false,
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
+        );
+        let conversation_view = thread.conversation_view;
+        self.insert_retained_thread(thread_id, conversation_view.clone(), cx);
+        cx.emit(AgentPanelEvent::EntryChanged);
+        cx.notify();
+        conversation_view
+    }
+
     pub(crate) fn create_agent_thread_with_server(
         &mut self,
         agent: Agent,
@@ -4752,6 +4832,7 @@ impl AgentPanel {
             title,
             initial_content,
             model_override,
+            true,
             source,
             window,
             cx,
@@ -4787,6 +4868,7 @@ impl AgentPanel {
             title,
             initial_content,
             None,
+            true,
             source,
             window,
             cx,
@@ -4803,6 +4885,7 @@ impl AgentPanel {
         title: Option<SharedString>,
         initial_content: Option<AgentInitialContent>,
         model_override: Option<String>,
+        persist_selected_agent: bool,
         source: AgentThreadSource,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4811,7 +4894,9 @@ impl AgentPanel {
         let workspace = self.workspace.clone();
         let project = self.project.clone();
 
-        self.set_selected_agent_and_persist(agent.clone(), cx);
+        if persist_selected_agent {
+            self.set_selected_agent_and_persist(agent.clone(), cx);
+        }
 
         let server = server_override
             .unwrap_or_else(|| agent.server(self.fs.clone(), self.thread_store.clone()));

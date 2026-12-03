@@ -11,9 +11,10 @@ pub use custom::*;
 use fs::Fs;
 use http_client::read_no_proxy_from_env;
 pub use native_subagent_bridge::{
-    GlobalNativeSubagentBridge, NativeSubagentBridge, NativeSubagentFinishedEvent,
-    NativeSubagentModelInfo, NativeSubagentQueryRequest, NativeSubagentSpawnRequest,
-    NativeSubagentSpawnResponse, NativeThreadHistoryQueryRequest,
+    GlobalNativeSubagentBridge, NativeListOpenThreadsRequest, NativeMessageThreadRequest,
+    NativeSubagentBridge, NativeSubagentFinishedEvent, NativeSubagentModelInfo,
+    NativeSubagentQueryRequest, NativeSubagentSpawnRequest, NativeSubagentSpawnResponse,
+    NativeThreadHistoryQueryRequest,
 };
 use project::{AgentId, Project, agent_server_store::AgentServerStore};
 

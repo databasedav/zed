@@ -18,6 +18,8 @@ mod go_to_definition_tool;
 mod grep_tool;
 mod list_agents_and_models_tool;
 mod list_directory_tool;
+mod list_open_threads_tool;
+mod message_thread_tool;
 mod move_path_tool;
 mod query_subagent_tool;
 mod query_thread_history_tool;
@@ -89,6 +91,8 @@ pub use go_to_definition_tool::*;
 pub use grep_tool::*;
 pub use list_agents_and_models_tool::*;
 pub use list_directory_tool::*;
+pub use list_open_threads_tool::*;
+pub use message_thread_tool::*;
 pub use move_path_tool::*;
 pub use query_subagent_tool::*;
 pub use query_thread_history_tool::*;
@@ -217,6 +221,8 @@ tools! {
     GrepTool,
     ListAgentsAndModelsTool,
     ListDirectoryTool,
+    ListOpenThreadsTool,
+    MessageThreadTool,
     MovePathTool,
     QuerySubagentTool,
     QueryThreadHistoryTool,

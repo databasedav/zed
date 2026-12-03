@@ -558,6 +558,28 @@ pub trait SiblingThreadHost {
     fn list_available_agents(&self, cx: &mut App) -> Result<AvailableAgents>;
 }
 
+/// UI-side bridge implementing Zed's live cross-thread control plane (`list_open_threads`
+/// and `message_thread`) across all open windows, workspaces, and agent backends.
+pub trait ThreadControlPlaneHost {
+    fn list_open_threads(
+        &self,
+        caller_session_id: Option<acp_v2::SessionId>,
+        input: crate::ListOpenThreadsToolInput,
+        cx: &mut App,
+    ) -> Task<Result<crate::ListOpenThreadsToolOutput>>;
+
+    fn message_thread(
+        &self,
+        caller_session_id: Option<acp_v2::SessionId>,
+        input: crate::MessageThreadToolInput,
+        cx: &mut App,
+    ) -> Task<Result<crate::MessageThreadToolOutput>>;
+}
+
+pub struct GlobalThreadControlPlaneHost(pub Rc<dyn ThreadControlPlaneHost>);
+
+impl gpui::Global for GlobalThreadControlPlaneHost {}
+
 pub struct NativeAgent {
     /// Session ID -> Session mapping
     sessions: HashMap<acp_v2::SessionId, Session>,
@@ -571,6 +593,8 @@ pub struct NativeAgent {
     models: LanguageModels,
     /// Handler installed by the UI for `create_thread` / `list_agents_and_models` tools.
     sibling_thread_host: Option<Rc<dyn SiblingThreadHost>>,
+    /// Optional per-agent override for the cross-thread control plane (defaults to GlobalThreadControlPlaneHost).
+    thread_control_plane_host: Option<Rc<dyn ThreadControlPlaneHost>>,
     /// Tracks external-parent subagent runs explicitly canceled by a parent Stop click.
     external_subagent_parent_stops: HashMap<acp_v2::SessionId, bool>,
     fs: Arc<dyn Fs>,
@@ -754,6 +778,7 @@ impl NativeAgent {
                 templates,
                 models: LanguageModels::new(cx),
                 sibling_thread_host: None,
+                thread_control_plane_host: None,
                 external_subagent_parent_stops: HashMap::default(),
                 fs,
                 _subscriptions: subscriptions,
@@ -851,6 +876,14 @@ impl NativeAgent {
 
     pub fn sibling_thread_host(&self) -> Option<Rc<dyn SiblingThreadHost>> {
         self.sibling_thread_host.clone()
+    }
+
+    pub fn set_thread_control_plane_host(&mut self, host: Rc<dyn ThreadControlPlaneHost>) {
+        self.thread_control_plane_host = Some(host);
+    }
+
+    pub fn thread_control_plane_host(&self) -> Option<Rc<dyn ThreadControlPlaneHost>> {
+        self.thread_control_plane_host.clone()
     }
 
     fn new_session(
@@ -5326,6 +5359,58 @@ impl ThreadEnvironment for NativeThreadEnvironment {
         }) {
             Ok(task) => task,
             Err(error) => Task::ready(Err(error)),
+        }
+    }
+
+    fn list_open_threads(
+        &self,
+        input: crate::ListOpenThreadsToolInput,
+        cx: &mut App,
+    ) -> Task<Result<crate::ListOpenThreadsToolOutput>> {
+        let caller_session_id = self
+            .thread
+            .upgrade()
+            .map(|thread| thread.read(cx).id().clone());
+        let host = self
+            .agent
+            .read_with(cx, |agent, _| agent.thread_control_plane_host())
+            .ok()
+            .flatten()
+            .or_else(|| {
+                cx.try_global::<GlobalThreadControlPlaneHost>()
+                    .map(|global| global.0.clone())
+            });
+        match host {
+            Some(host) => host.list_open_threads(caller_session_id, input, cx),
+            None => Task::ready(Err(anyhow!(
+                "Cross-thread control plane is not registered in this environment."
+            ))),
+        }
+    }
+
+    fn message_thread(
+        &self,
+        input: crate::MessageThreadToolInput,
+        cx: &mut App,
+    ) -> Task<Result<crate::MessageThreadToolOutput>> {
+        let caller_session_id = self
+            .thread
+            .upgrade()
+            .map(|thread| thread.read(cx).id().clone());
+        let host = self
+            .agent
+            .read_with(cx, |agent, _| agent.thread_control_plane_host())
+            .ok()
+            .flatten()
+            .or_else(|| {
+                cx.try_global::<GlobalThreadControlPlaneHost>()
+                    .map(|global| global.0.clone())
+            });
+        match host {
+            Some(host) => host.message_thread(caller_session_id, input, cx),
+            None => Task::ready(Err(anyhow!(
+                "Cross-thread control plane is not registered in this environment."
+            ))),
         }
     }
 

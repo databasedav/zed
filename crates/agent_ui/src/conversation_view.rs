@@ -25905,7 +25905,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             loaded_sessions.lock().as_slice(),
-            &[subagent_session_id.clone()],
+            std::slice::from_ref(&subagent_session_id),
             "referenced subagents should load cleanly once streaming history completes"
         );
 

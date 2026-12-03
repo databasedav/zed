@@ -28,6 +28,7 @@ mod terminal_inline_assistant;
 pub mod terminal_thread_metadata_store;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+mod thread_control_plane;
 mod thread_import;
 pub mod thread_metadata_store;
 pub mod thread_worktree_archive;
@@ -955,6 +956,59 @@ impl agent_servers::NativeSubagentBridge for AgentUiNativeSubagentBridge {
             Ok(canceled)
         })
     }
+
+    fn list_open_threads(
+        &self,
+        caller_acp_thread: Option<Entity<acp_thread::AcpThread>>,
+        request: agent_servers::NativeListOpenThreadsRequest,
+        cx: &mut App,
+    ) -> gpui::Task<anyhow::Result<String>> {
+        let caller_session_id =
+            caller_acp_thread.map(|thread| thread.read(cx).session_id().clone());
+        let input = agent::ListOpenThreadsToolInput {
+            include_recent_closed: request.include_recent_closed,
+            workspace_query: request.workspace_query,
+            agent_id: request.agent_id,
+            only_active_or_attention: request.only_active_or_attention,
+            limit: request.limit,
+        };
+        let task = thread_control_plane::list_open_threads(caller_session_id, input, cx);
+        cx.spawn(async move |_cx| {
+            let output = task.await?;
+            Ok(serde_json::to_string_pretty(&output)?)
+        })
+    }
+
+    fn message_thread(
+        &self,
+        caller_acp_thread: Entity<acp_thread::AcpThread>,
+        request: agent_servers::NativeMessageThreadRequest,
+        cx: &mut App,
+    ) -> gpui::Task<anyhow::Result<String>> {
+        let delivery_mode = match request.delivery_mode.as_deref().map(str::trim) {
+            None | Some("") | Some("queue") => agent::CrossThreadDeliveryMode::Queue,
+            Some("steer") => agent::CrossThreadDeliveryMode::Steer,
+            Some("interrupt") => agent::CrossThreadDeliveryMode::Interrupt,
+            Some(other) => {
+                return gpui::Task::ready(Err(anyhow::anyhow!(
+                    "Invalid delivery_mode '{other}': expected 'queue', 'steer', or 'interrupt'"
+                )));
+            }
+        };
+        let caller_session_id = Some(caller_acp_thread.read(cx).session_id().clone());
+        let input = agent::MessageThreadToolInput {
+            target_thread_id: request.target_thread_id,
+            message: request.message,
+            delivery_mode,
+            expect_reply: request.expect_reply,
+            open_if_closed: request.open_if_closed,
+        };
+        let task = thread_control_plane::message_thread(caller_session_id, input, cx);
+        cx.spawn(async move |_cx| {
+            let output = task.await?;
+            Ok(serde_json::to_string_pretty(&output)?)
+        })
+    }
 }
 
 /// Initializes the `agent` crate.
@@ -992,6 +1046,9 @@ pub fn init(
             fs: fs.clone(),
             fallback_native_agent: std::cell::RefCell::new(None),
         },
+    )));
+    cx.set_global(agent::GlobalThreadControlPlaneHost(Rc::new(
+        thread_control_plane::AgentUiThreadControlPlaneHost,
     )));
 
     if !is_eval {

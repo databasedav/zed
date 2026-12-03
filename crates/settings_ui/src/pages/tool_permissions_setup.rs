@@ -1425,6 +1425,8 @@ mod tests {
             // Sibling/subagent thread creation delegates permission checks to
             // tool calls inside the spawned thread, not the spawning itself.
             "create_thread",
+            "list_open_threads",
+            "message_thread",
             "query_subagent",
             "query_thread_history",
             "spawn_agent",

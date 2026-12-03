@@ -4343,6 +4343,9 @@ pub struct AcpThread {
     separate_next_assistant_chunk: bool,
     loading_history: bool,
     idle_sleep_prevention: IdleSleepPrevention,
+    /// Cross-thread automation hop depth for loop prevention. Human prompts reset
+    /// this to 0; incoming cross-thread messages set it to sender_hop + 1.
+    cross_thread_hop: u8,
 }
 
 enum IdleSleepPrevention {
@@ -4698,6 +4701,7 @@ impl AcpThread {
             idle_sleep_prevention: IdleSleepPrevention::Inactive,
             cancelling_follow_up_task: None,
             follow_up_interrupts_in_flight: 0,
+            cross_thread_hop: 0,
         }
     }
 
@@ -7386,6 +7390,175 @@ impl AcpThread {
         })
     }
 
+    pub fn active_background_task_labels(&self, cx: &App) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                AgentThreadEntry::ToolCall(call)
+                    if !call.is_subagent()
+                        && call.is_background_task()
+                        && matches!(
+                            call.status(),
+                            ToolCallStatus::Pending
+                                | ToolCallStatus::WaitingForConfirmation
+                                | ToolCallStatus::InProgress
+                                | ToolCallStatus::Paused
+                        ) =>
+                {
+                    let label = call
+                        .background_task_info
+                        .as_ref()
+                        .and_then(|info| info.label.clone())
+                        .filter(|label| !label.trim().is_empty())
+                        .or_else(|| call.title.as_ref().map(|t| t.to_string()))
+                        .unwrap_or_else(|| call.label.read(cx).source().to_string());
+                    let trimmed = label.trim();
+                    if trimmed.is_empty() {
+                        Some("Background task".to_string())
+                    } else {
+                        Some(util::truncate_and_trailoff(trimmed, 120))
+                    }
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn pending_confirmation_titles(&self, cx: &App) -> Vec<String> {
+        let mut titles = Vec::new();
+        let mut seen_tool_ids = HashSet::default();
+
+        for request in self.permission_requests.values() {
+            if let Some(tool_call_id) = request.legacy_tool_call_id() {
+                seen_tool_ids.insert(tool_call_id.clone());
+                let title = self
+                    .entries
+                    .iter()
+                    .find_map(|entry| match entry {
+                        AgentThreadEntry::ToolCall(call) if &call.id == tool_call_id => {
+                            let label = call
+                                .title
+                                .as_ref()
+                                .map(|t| t.to_string())
+                                .unwrap_or_else(|| call.label.read(cx).source().to_string());
+                            let trimmed = label.trim();
+                            (!trimmed.is_empty()).then(|| util::truncate_and_trailoff(trimmed, 120))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| format!("Tool call {}", tool_call_id.0));
+                titles.push(title);
+            } else if let Some(generic) = request.generic_request() {
+                let raw = generic.title.trim();
+                let title = if raw.is_empty() {
+                    "Permission requested".to_string()
+                } else {
+                    util::truncate_and_trailoff(raw, 120)
+                };
+                titles.push(title);
+            }
+        }
+
+        for entry in &self.entries {
+            if let AgentThreadEntry::ToolCall(call) = entry
+                && matches!(call.status(), ToolCallStatus::WaitingForConfirmation)
+                && !seen_tool_ids.contains(&call.id)
+            {
+                let label = call
+                    .title
+                    .as_ref()
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| call.label.read(cx).source().to_string());
+                let trimmed = label.trim();
+                titles.push(if trimmed.is_empty() {
+                    format!("Tool call {}", call.id.0)
+                } else {
+                    util::truncate_and_trailoff(trimmed, 120)
+                });
+            }
+        }
+
+        titles
+    }
+
+    pub fn pending_elicitation_count(&self) -> usize {
+        self.elicitations
+            .elicitations()
+            .iter()
+            .filter(|elicitation| matches!(elicitation.status, ElicitationStatus::Pending { .. }))
+            .count()
+    }
+
+    pub fn assistant_text_since(&self, start_entry_index: usize, cx: &App) -> String {
+        let Some(slice) = self.entries.get(start_entry_index..) else {
+            return String::new();
+        };
+        let mut parts = Vec::new();
+        for entry in slice {
+            if let AgentThreadEntry::AssistantMessage(message) = entry {
+                for chunk in &message.chunks {
+                    if let AssistantMessageChunk::Message { block, .. } = chunk {
+                        let text = block.to_markdown(cx);
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            parts.push(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        parts.join("\n\n")
+    }
+
+    pub fn last_message_preview(&self, max_chars: usize, cx: &App) -> Option<String> {
+        if max_chars == 0 {
+            return None;
+        }
+        for entry in self.entries.iter().rev() {
+            let raw = match entry {
+                AgentThreadEntry::AssistantMessage(message) => {
+                    let text = message
+                        .chunks
+                        .iter()
+                        .filter_map(|chunk| match chunk {
+                            AssistantMessageChunk::Message { block, .. } => {
+                                let md = block.to_markdown(cx);
+                                let trimmed = md.trim();
+                                (!trimmed.is_empty()).then(|| trimmed.to_string())
+                            }
+                            AssistantMessageChunk::Thought { .. } => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if text.is_empty() {
+                        None
+                    } else {
+                        Some(format!("Assistant: {text}"))
+                    }
+                }
+                AgentThreadEntry::UserMessage(message) => {
+                    let md = message.content.to_markdown(cx);
+                    let trimmed = md.trim();
+                    (!trimmed.is_empty()).then(|| format!("User: {trimmed}"))
+                }
+                _ => None,
+            };
+            if let Some(text) = raw {
+                let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                return Some(util::truncate_and_trailoff(&single_line, max_chars));
+            }
+        }
+        None
+    }
+
+    pub fn cross_thread_hop(&self) -> u8 {
+        self.cross_thread_hop
+    }
+
+    pub fn set_cross_thread_hop(&mut self, hop: u8) {
+        self.cross_thread_hop = hop;
+    }
+
     pub fn supports_subagent_messaging(
         &self,
         subagent_session_id: &acp_v2::SessionId,
@@ -8622,6 +8795,19 @@ impl AcpThread {
         message: Vec<acp_v2::ContentBlock>,
         cx: &mut Context<Self>,
     ) -> Submission {
+        self.cross_thread_hop = 0;
+        self.submit(message, true, cx)
+    }
+
+    /// Sends a cross-thread message while recording its automation hop depth for
+    /// loop-prevention checks on outgoing `message_thread` calls.
+    pub fn send_cross_thread(
+        &mut self,
+        message: Vec<acp_v2::ContentBlock>,
+        hop: u8,
+        cx: &mut Context<Self>,
+    ) -> Submission {
+        self.cross_thread_hop = hop;
         self.submit(message, true, cx)
     }
 
@@ -29986,5 +30172,120 @@ mod tests {
         thread.read_with(cx, |thread, _| {
             assert!(thread.is_idle_for_retention());
         });
+    }
+
+    #[gpui::test]
+    async fn test_cross_thread_control_plane_helpers(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = Rc::new(StubAgentConnection::new());
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let thread = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .new_session(project, PathList::default(), cx)
+            })
+            .await
+            .unwrap();
+        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+
+        // Cross-thread send sets hop depth; normal user send resets it back to 0.
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.cross_thread_hop()),
+            0
+        );
+        let sub1 = thread.update(cx, |thread, cx| {
+            thread.send_cross_thread(
+                vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                    "peer ping",
+                ))],
+                2,
+                cx,
+            )
+        });
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.cross_thread_hop()),
+            2
+        );
+        cx.run_until_parked();
+
+        let start_ix = thread.read_with(cx, |thread, _| thread.entries().len());
+        cx.update(|cx| {
+            connection.send_update(
+                session_id.clone(),
+                acp_v1::SessionUpdate::AgentThoughtChunk(acp_v1::ContentChunk::new(
+                    "internal reasoning".into(),
+                )),
+                cx,
+            );
+            connection.send_update(
+                session_id.clone(),
+                acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                    "Final visible reply from peer".into(),
+                )),
+                cx,
+            );
+        });
+        connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn);
+        sub1.await.unwrap();
+        cx.run_until_parked();
+
+        thread.read_with(cx, |thread, cx| {
+            assert_eq!(
+                thread.assistant_text_since(start_ix, cx),
+                "Final visible reply from peer"
+            );
+            assert_eq!(
+                thread.last_message_preview(20, cx).as_deref(),
+                Some("Assistant: Final vis…")
+            );
+        });
+
+        let bg_id = acp_v1::ToolCallId::new("tc-bg-helper");
+        let bg_meta = acp_v1::Meta::from_iter([(
+            BACKGROUND_TASK_INFO_META_KEY.into(),
+            serde_json::json!({
+                "task_id": "timer-1",
+                "kind": "timer",
+                "label": "Check nightly build",
+                "state": "running",
+                "is_daemon": false
+            }),
+        )]);
+        cx.update(|cx| {
+            connection.send_update(
+                session_id.clone(),
+                acp_v1::SessionUpdate::ToolCall(
+                    acp_v1::ToolCall::new(bg_id, "Check nightly build")
+                        .status(acp_v1::ToolCallStatus::InProgress)
+                        .meta(bg_meta),
+                ),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        thread.read_with(cx, |thread, cx| {
+            assert_eq!(
+                thread.active_background_task_labels(cx),
+                vec!["Check nightly build".to_string()]
+            );
+        });
+
+        let sub2 = thread.update(cx, |thread, cx| {
+            thread.send(
+                vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                    "human follow-up",
+                ))],
+                cx,
+            )
+        });
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.cross_thread_hop()),
+            0
+        );
+        cx.run_until_parked();
+        connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn);
+        sub2.await.unwrap();
     }
 }

@@ -42,6 +42,10 @@ impl ThreadId {
     pub fn to_key_string(&self) -> String {
         self.0.hyphenated().to_string()
     }
+
+    pub fn parse_key_string(s: &str) -> Option<Self> {
+        uuid::Uuid::parse_str(s.trim()).ok().map(Self)
+    }
 }
 
 impl Bind for ThreadId {

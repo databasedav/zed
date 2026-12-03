@@ -1,0 +1,1762 @@
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use acp_thread::{AcpThread, AcpThreadEvent, ThreadStatus};
+use agent::{
+    CrossThreadDeliveryMode, DEFAULT_MAX_CROSS_THREAD_HOPS, ListOpenThreadsToolInput,
+    ListOpenThreadsToolOutput, MessageThreadToolInput, MessageThreadToolOutput, OpenThreadSummary,
+    OpenWindowSummary, OpenWorkspaceSummary, ThreadControlPlaneHost,
+};
+use agent_client_protocol::v2::schema as acp_v2;
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use gpui::{AnyWindowHandle, App, Entity, SharedString, Task, Window, WindowHandle};
+use url::Url;
+use util::ResultExt as _;
+use workspace::{MultiWorkspace, PathList, Workspace};
+
+use crate::agent_panel::AgentPanel;
+use crate::conversation_view::{ConversationView, ThreadView};
+use crate::thread_metadata_store::{ThreadId, ThreadMetadata, ThreadMetadataStore};
+use crate::{Agent, AgentThreadSource, DEFAULT_THREAD_TITLE};
+
+const DEFAULT_LIST_LIMIT: usize = 50;
+const MAX_LIST_LIMIT: usize = 200;
+const LAST_MESSAGE_PREVIEW_CHARS: usize = 240;
+const MAX_CROSS_THREAD_REPLY_CHARS: usize = 16_000;
+const OPEN_IF_CLOSED_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const OPEN_IF_CLOSED_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Debug)]
+pub(crate) struct CrossThreadReplyTarget {
+    pub sender_thread_id: ThreadId,
+    pub sender_session_id: Option<acp_v2::SessionId>,
+    pub target_thread_id: ThreadId,
+    pub target_title: String,
+    pub target_agent_id: String,
+    pub target_workspace: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct QueuedCrossThreadDelivery {
+    pub hop: u8,
+    pub reply_to: Option<CrossThreadReplyTarget>,
+}
+
+enum CrossThreadTurnOutcome {
+    Stopped {
+        stop_reason: Option<acp_v2::StopReason>,
+    },
+    ConnectionLost,
+    Error(String),
+}
+
+pub(crate) struct CrossThreadReplyWatcher {
+    tx: Rc<RefCell<Option<futures::channel::oneshot::Sender<CrossThreadTurnOutcome>>>>,
+}
+
+impl CrossThreadReplyWatcher {
+    pub(crate) fn notify_send_error(&self, error: &anyhow::Error) {
+        if let Some(tx) = self.tx.borrow_mut().take() {
+            if tx
+                .send(CrossThreadTurnOutcome::Error(error.to_string()))
+                .is_err()
+            {
+                log::debug!("cross-thread reply receiver dropped before send error notification");
+            }
+        }
+    }
+}
+
+pub(crate) struct AgentUiThreadControlPlaneHost;
+
+impl ThreadControlPlaneHost for AgentUiThreadControlPlaneHost {
+    fn list_open_threads(
+        &self,
+        caller_session_id: Option<acp_v2::SessionId>,
+        input: ListOpenThreadsToolInput,
+        cx: &mut App,
+    ) -> Task<Result<ListOpenThreadsToolOutput>> {
+        list_open_threads(caller_session_id, input, cx)
+    }
+
+    fn message_thread(
+        &self,
+        caller_session_id: Option<acp_v2::SessionId>,
+        input: MessageThreadToolInput,
+        cx: &mut App,
+    ) -> Task<Result<MessageThreadToolOutput>> {
+        message_thread(caller_session_id, input, cx)
+    }
+}
+
+struct OpenWorkspaceTarget {
+    window_index: usize,
+    is_active_window: bool,
+    is_active_workspace: bool,
+    window_handle: WindowHandle<MultiWorkspace>,
+    workspace: Entity<Workspace>,
+    panel: Entity<AgentPanel>,
+    workspace_paths: Vec<String>,
+    workspace_path_bufs: Vec<PathBuf>,
+}
+
+struct OpenThreadRecord {
+    window_index: usize,
+    is_active_window: bool,
+    is_active_in_panel: bool,
+    window_handle: WindowHandle<MultiWorkspace>,
+    workspace: Entity<Workspace>,
+    panel: Entity<AgentPanel>,
+    conversation_view: Entity<ConversationView>,
+    root_thread_view: Option<Entity<ThreadView>>,
+    thread_id: ThreadId,
+    session_id: Option<acp_v2::SessionId>,
+    child_session_ids: Vec<acp_v2::SessionId>,
+    title: String,
+    agent_id: String,
+    agent_label: String,
+    workspace_paths: Vec<String>,
+    git_branches: Vec<String>,
+    status: String,
+    needs_attention: bool,
+    pending_confirmations: usize,
+    pending_confirmation_titles: Vec<String>,
+    pending_elicitations: usize,
+    active_background_tasks: usize,
+    background_task_labels: Vec<String>,
+    running_subagents: usize,
+    running_subagent_titles: Vec<String>,
+    queued_messages: usize,
+    unreviewed_edited_files: usize,
+    message_count: usize,
+    last_message_preview: Option<String>,
+    updated_at_utc: Option<DateTime<Utc>>,
+    updated_at_instant: Option<Instant>,
+    cross_thread_hop: u8,
+}
+
+impl OpenThreadRecord {
+    fn matches_identifier(&self, identifier: &str) -> bool {
+        let trimmed = identifier.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.thread_id.to_key_string().eq_ignore_ascii_case(trimmed) {
+            return true;
+        }
+        if self
+            .session_id
+            .as_ref()
+            .is_some_and(|session_id| session_id.0.as_ref() == trimmed)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn matches_caller_session(&self, caller_session_id: &acp_v2::SessionId) -> bool {
+        if self.matches_identifier(caller_session_id.0.as_ref()) {
+            return true;
+        }
+        self.child_session_ids
+            .iter()
+            .any(|child| child == caller_session_id)
+    }
+
+    fn workspace_display(&self) -> String {
+        if self.workspace_paths.is_empty() {
+            "none".to_string()
+        } else {
+            self.workspace_paths.join(", ")
+        }
+    }
+
+    fn to_summary(&self, is_self: bool) -> OpenThreadSummary {
+        let thread_id_str = self.thread_id.to_key_string();
+        OpenThreadSummary {
+            thread_id: thread_id_str.clone(),
+            session_id: self.session_id.as_ref().map(|id| id.0.to_string()),
+            title: self.title.clone(),
+            agent_id: self.agent_id.clone(),
+            agent_label: self.agent_label.clone(),
+            is_self,
+            is_open: true,
+            is_active_in_panel: self.is_active_in_panel,
+            is_active_window: self.is_active_window,
+            window_index: Some(self.window_index),
+            workspace_paths: self.workspace_paths.clone(),
+            git_branches: self.git_branches.clone(),
+            status: self.status.clone(),
+            needs_attention: self.needs_attention,
+            pending_confirmations: self.pending_confirmations,
+            pending_confirmation_titles: self.pending_confirmation_titles.clone(),
+            pending_elicitations: self.pending_elicitations,
+            active_background_tasks: self.active_background_tasks,
+            background_task_labels: self.background_task_labels.clone(),
+            running_subagents: self.running_subagents,
+            running_subagent_titles: self.running_subagent_titles.clone(),
+            queued_messages: self.queued_messages,
+            unreviewed_edited_files: self.unreviewed_edited_files,
+            message_count: self.message_count,
+            last_message_preview: self.last_message_preview.clone(),
+            updated_at: self.updated_at_utc.map(|dt| dt.to_rfc3339()),
+            link: format_thread_link(&thread_id_str, &self.title),
+        }
+    }
+}
+
+pub(crate) fn format_thread_link(thread_id: &str, title: &str) -> String {
+    let Ok(mut url) = Url::parse("zed:///") else {
+        return format!("zed:///agent/thread/{thread_id}");
+    };
+    url.set_path(&format!("/agent/thread/{thread_id}"));
+    let label = if title.trim().is_empty() {
+        DEFAULT_THREAD_TITLE
+    } else {
+        title.trim()
+    };
+    url.query_pairs_mut().append_pair("name", label);
+    url.to_string()
+}
+
+/// Parses clickable thread URLs across Zed and ACP conversation conventions:
+/// - `zed:///agent/thread/<id>?name=<title>`
+/// - `zed:///agent/thread/<id>`
+/// - `conversation://<id>` (or `conversation:///<id>`)
+pub(crate) fn parse_thread_link_url(raw_url: &str) -> Option<(String, Option<String>)> {
+    let url = Url::parse(raw_url.trim()).ok()?;
+    match url.scheme() {
+        "zed" => {
+            let id = url.path().strip_prefix("/agent/thread/")?.trim_matches('/');
+            if id.is_empty() {
+                return None;
+            }
+            let name = url
+                .query_pairs()
+                .find(|(key, _)| key == "name")
+                .map(|(_, value)| value.into_owned())
+                .filter(|name| !name.is_empty());
+            Some((id.to_string(), name))
+        }
+        "conversation" => {
+            let id = url
+                .host_str()
+                .filter(|host| !host.is_empty())
+                .unwrap_or_else(|| url.path().trim_matches('/'));
+            if id.is_empty() {
+                return None;
+            }
+            let name = url
+                .query_pairs()
+                .find(|(key, _)| key == "name")
+                .map(|(_, value)| value.into_owned())
+                .filter(|name| !name.is_empty());
+            Some((id.to_string(), name))
+        }
+        _ => None,
+    }
+}
+
+fn snapshot_open_state(
+    cx: &App,
+) -> (
+    Vec<OpenWindowSummary>,
+    Vec<OpenWorkspaceTarget>,
+    Vec<OpenThreadRecord>,
+) {
+    let active_window: Option<AnyWindowHandle> = cx.active_window();
+    let metadata_store = ThreadMetadataStore::try_global(cx);
+    let mut windows = Vec::new();
+    let mut workspace_targets = Vec::new();
+    let mut thread_records = Vec::new();
+    let mut seen_conversation_entities = HashSet::new();
+
+    for any_window in cx.windows() {
+        let Some(window_handle) = any_window.downcast::<MultiWorkspace>() else {
+            continue;
+        };
+        let Ok(multi_workspace) = window_handle.read(cx) else {
+            continue;
+        };
+
+        let window_index = windows.len();
+        let is_active_window = active_window == Some(any_window);
+        let active_workspace_id = multi_workspace.workspace().entity_id();
+        let workspaces: Vec<Entity<Workspace>> = multi_workspace.workspaces().cloned().collect();
+        let mut window_workspaces = Vec::with_capacity(workspaces.len());
+
+        for workspace in workspaces {
+            let is_active_workspace = workspace.entity_id() == active_workspace_id;
+            let project = workspace.read(cx).project().clone();
+            let workspace_path_bufs: Vec<PathBuf> = project
+                .read(cx)
+                .visible_worktrees(cx)
+                .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+                .collect();
+            let workspace_paths: Vec<String> = workspace_path_bufs
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+
+            let mut git_branches = Vec::new();
+            let mut seen_branches = HashSet::new();
+            for repo in project.read(cx).repositories(cx).values() {
+                if let Some(branch) = repo.read(cx).snapshot().branch.as_ref() {
+                    let name = branch.name().to_string();
+                    if seen_branches.insert(name.clone()) {
+                        git_branches.push(name);
+                    }
+                }
+            }
+            git_branches.sort();
+
+            window_workspaces.push(OpenWorkspaceSummary {
+                workspace_paths: workspace_paths.clone(),
+                git_branches: git_branches.clone(),
+                is_active_workspace,
+            });
+
+            let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) else {
+                continue;
+            };
+
+            workspace_targets.push(OpenWorkspaceTarget {
+                window_index,
+                is_active_window,
+                is_active_workspace,
+                window_handle,
+                workspace: workspace.clone(),
+                panel: panel.clone(),
+                workspace_paths: workspace_paths.clone(),
+                workspace_path_bufs,
+            });
+
+            let panel_ref = panel.read(cx);
+            let active_conversation_id = panel_ref
+                .active_conversation_view()
+                .map(|view| view.entity_id());
+            let conversation_views = panel_ref.conversation_views();
+
+            for conversation_view in conversation_views {
+                if !seen_conversation_entities.insert(conversation_view.entity_id()) {
+                    continue;
+                }
+
+                let is_active_in_panel = is_active_workspace
+                    && active_conversation_id == Some(conversation_view.entity_id());
+                let cv = conversation_view.read(cx);
+                let thread_id = cv.thread_id;
+                let agent = cv.agent_key().clone();
+                let agent_id = agent.id().0.to_string();
+                let agent_label = agent.label().to_string();
+                let root_thread_view = cv.root_thread_view();
+                let root_thread = cv.root_thread(cx);
+                let session_id = root_thread
+                    .as_ref()
+                    .map(|thread| thread.read(cx).session_id().clone())
+                    .or_else(|| cv.root_session_id.clone());
+
+                let mut child_session_ids = Vec::new();
+                if let Some(connected) = cv.as_connected() {
+                    for sid in connected.threads.keys() {
+                        if session_id.as_ref() != Some(sid) {
+                            child_session_ids.push(sid.clone());
+                        }
+                    }
+                }
+
+                let metadata_entry = metadata_store
+                    .as_ref()
+                    .and_then(|store| store.read(cx).entry(thread_id).cloned());
+
+                let title = metadata_entry
+                    .as_ref()
+                    .and_then(|meta| meta.title())
+                    .map(|title| title.to_string())
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or_else(|| cv.title(cx).to_string());
+
+                let updated_at_utc = metadata_entry.as_ref().map(|meta| meta.updated_at);
+                let updated_at_instant = cv.updated_at(cx);
+
+                let (
+                    status,
+                    needs_attention,
+                    pending_confirmations,
+                    pending_confirmation_titles,
+                    pending_elicitations,
+                    active_background_tasks,
+                    background_task_labels,
+                    running_subagents,
+                    running_subagent_titles,
+                    queued_messages,
+                    unreviewed_edited_files,
+                    message_count,
+                    last_message_preview,
+                    cross_thread_hop,
+                ) = if let (Some(thread_view), Some(acp_thread)) = (&root_thread_view, &root_thread)
+                {
+                    let tv = thread_view.read(cx);
+                    let thread = acp_thread.read(cx);
+
+                    let status = if tv.is_effectively_generating(cx) {
+                        "generating".to_string()
+                    } else {
+                        match thread.status() {
+                            ThreadStatus::Generating => "generating".to_string(),
+                            ThreadStatus::Idle => "idle".to_string(),
+                            ThreadStatus::Unconfirmed => "unconfirmed".to_string(),
+                        }
+                    };
+
+                    let mut confirmation_titles = thread.pending_confirmation_titles(cx);
+                    let mut elicitations = thread.pending_elicitation_count();
+                    let mut waiting_on_subagent = false;
+
+                    let mut seen_subagent_ids: HashSet<String> = HashSet::new();
+                    let mut running_subagent_titles = Vec::new();
+
+                    for subagent in thread.subagents() {
+                        let sub = subagent.read(cx);
+                        let sub_sid = sub.session_id().0.to_string();
+                        seen_subagent_ids.insert(sub_sid.clone());
+                        if sub.status() == ThreadStatus::Generating {
+                            let label = sub
+                                .title()
+                                .map(|title| title.to_string())
+                                .filter(|title| !title.trim().is_empty())
+                                .unwrap_or(sub_sid);
+                            running_subagent_titles.push(label);
+                        }
+                        let sub_confirmations = sub.pending_confirmation_titles(cx);
+                        if !sub_confirmations.is_empty() || sub.is_waiting_for_confirmation() {
+                            waiting_on_subagent = true;
+                        }
+                        confirmation_titles.extend(sub_confirmations);
+                        elicitations += sub.pending_elicitation_count();
+                    }
+
+                    for entry in thread.entries() {
+                        if let acp_thread::AgentThreadEntry::ToolCall(tool_call) = entry
+                            && tool_call.is_subagent()
+                            && tool_call.status().is_active()
+                        {
+                            if let Some(info) = &tool_call.subagent_session_info {
+                                if info.is_steer {
+                                    continue;
+                                }
+                                let sid = info.session_id.0.to_string();
+                                if !seen_subagent_ids.insert(sid) {
+                                    continue;
+                                }
+                            }
+                            let label = tool_call.label.read(cx).source().trim().to_string();
+                            running_subagent_titles.push(if label.is_empty() {
+                                "Subagent".to_string()
+                            } else {
+                                label
+                            });
+                        }
+                    }
+
+                    let background_task_labels = thread.active_background_task_labels(cx);
+                    let pending_confirmations = confirmation_titles.len();
+                    let needs_attention = pending_confirmations > 0
+                        || elicitations > 0
+                        || thread.is_waiting_for_confirmation()
+                        || waiting_on_subagent;
+                    let queued_messages = tv.queued_message_count();
+                    let unreviewed_edited_files =
+                        thread.action_log().read(cx).changed_buffers(cx).count();
+                    let message_count = thread.entries().len();
+                    let last_message_preview =
+                        thread.last_message_preview(LAST_MESSAGE_PREVIEW_CHARS, cx);
+                    let cross_thread_hop = thread.cross_thread_hop();
+
+                    (
+                        status,
+                        needs_attention,
+                        pending_confirmations,
+                        confirmation_titles,
+                        elicitations,
+                        background_task_labels.len(),
+                        background_task_labels,
+                        running_subagent_titles.len(),
+                        running_subagent_titles,
+                        queued_messages,
+                        unreviewed_edited_files,
+                        message_count,
+                        last_message_preview,
+                        cross_thread_hop,
+                    )
+                } else {
+                    let status = if cv.is_loading() {
+                        "connecting".to_string()
+                    } else {
+                        "idle".to_string()
+                    };
+                    (
+                        status,
+                        false,
+                        0,
+                        Vec::new(),
+                        0,
+                        0,
+                        Vec::new(),
+                        0,
+                        Vec::new(),
+                        0,
+                        0,
+                        0,
+                        None,
+                        0,
+                    )
+                };
+
+                thread_records.push(OpenThreadRecord {
+                    window_index,
+                    is_active_window,
+                    is_active_in_panel,
+                    window_handle,
+                    workspace: workspace.clone(),
+                    panel: panel.clone(),
+                    conversation_view,
+                    root_thread_view,
+                    thread_id,
+                    session_id,
+                    child_session_ids,
+                    title,
+                    agent_id,
+                    agent_label,
+                    workspace_paths: workspace_paths.clone(),
+                    git_branches: git_branches.clone(),
+                    status,
+                    needs_attention,
+                    pending_confirmations,
+                    pending_confirmation_titles,
+                    pending_elicitations,
+                    active_background_tasks,
+                    background_task_labels,
+                    running_subagents,
+                    running_subagent_titles,
+                    queued_messages,
+                    unreviewed_edited_files,
+                    message_count,
+                    last_message_preview,
+                    updated_at_utc,
+                    updated_at_instant,
+                    cross_thread_hop,
+                });
+            }
+        }
+
+        windows.push(OpenWindowSummary {
+            window_index,
+            is_active_window,
+            workspaces: window_workspaces,
+        });
+    }
+
+    (windows, workspace_targets, thread_records)
+}
+
+fn is_summary_active_or_attention(summary: &OpenThreadSummary) -> bool {
+    summary.status == "generating"
+        || summary.status == "connecting"
+        || summary.needs_attention
+        || summary.active_background_tasks > 0
+        || summary.running_subagents > 0
+        || summary.queued_messages > 0
+        || summary.unreviewed_edited_files > 0
+}
+
+fn matches_filters(summary: &OpenThreadSummary, input: &ListOpenThreadsToolInput) -> bool {
+    if let Some(workspace_query) = input.workspace_query.as_deref().map(str::trim)
+        && !workspace_query.is_empty()
+    {
+        let needle = workspace_query.to_lowercase();
+        let path_match = summary
+            .workspace_paths
+            .iter()
+            .any(|path| path.to_lowercase().contains(&needle));
+        let branch_match = summary
+            .git_branches
+            .iter()
+            .any(|branch| branch.to_lowercase().contains(&needle));
+        if !path_match && !branch_match {
+            return false;
+        }
+    }
+
+    if let Some(agent_filter) = input.agent_id.as_deref().map(str::trim)
+        && !agent_filter.is_empty()
+    {
+        let needle = agent_filter.to_lowercase();
+        let id_match = summary.agent_id.to_lowercase().contains(&needle);
+        let label_match = summary.agent_label.to_lowercase().contains(&needle);
+        if !id_match && !label_match {
+            return false;
+        }
+    }
+
+    !input.only_active_or_attention || is_summary_active_or_attention(summary)
+}
+
+pub(crate) fn list_open_threads(
+    caller_session_id: Option<acp_v2::SessionId>,
+    input: ListOpenThreadsToolInput,
+    cx: &mut App,
+) -> Task<Result<ListOpenThreadsToolOutput>> {
+    let (windows, _workspace_targets, open_records) = snapshot_open_state(cx);
+
+    let caller_thread_id = caller_session_id.as_ref().and_then(|caller_sid| {
+        open_records
+            .iter()
+            .find(|record| record.matches_caller_session(caller_sid))
+            .map(|record| record.thread_id)
+    });
+
+    let open_thread_count = open_records.len();
+    let attention_count = open_records
+        .iter()
+        .filter(|record| record.needs_attention)
+        .count();
+
+    let mut seen_thread_ids: HashSet<ThreadId> = HashSet::new();
+    let mut entries: Vec<(OpenThreadSummary, i64, Option<Instant>)> = Vec::new();
+
+    for record in &open_records {
+        seen_thread_ids.insert(record.thread_id);
+        let is_self = caller_thread_id == Some(record.thread_id);
+        let summary = record.to_summary(is_self);
+        if matches_filters(&summary, &input) {
+            let sort_ts = record
+                .updated_at_utc
+                .map(|dt| dt.timestamp_millis())
+                .unwrap_or(0);
+            entries.push((summary, sort_ts, record.updated_at_instant));
+        }
+    }
+
+    if input.include_recent_closed
+        && let Some(store) = ThreadMetadataStore::try_global(cx)
+    {
+        let mut closed_entries: Vec<ThreadMetadata> = store
+            .read(cx)
+            .entries()
+            .filter(|meta| {
+                !meta.archived && !meta.is_draft() && !seen_thread_ids.contains(&meta.thread_id)
+            })
+            .cloned()
+            .collect();
+        closed_entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
+
+        for meta in closed_entries {
+            let thread_id_str = meta.thread_id.to_key_string();
+            let title = meta.display_title().to_string();
+            let agent = Agent::from(meta.agent_id.clone());
+            let workspace_paths: Vec<String> = meta
+                .folder_paths()
+                .paths()
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            let summary = OpenThreadSummary {
+                thread_id: thread_id_str.clone(),
+                session_id: meta.session_id.as_ref().map(|sid| sid.0.to_string()),
+                title: title.clone(),
+                agent_id: meta.agent_id.0.to_string(),
+                agent_label: agent.label().to_string(),
+                is_self: false,
+                is_open: false,
+                is_active_in_panel: false,
+                is_active_window: false,
+                window_index: None,
+                workspace_paths,
+                git_branches: Vec::new(),
+                status: "closed".to_string(),
+                needs_attention: false,
+                pending_confirmations: 0,
+                pending_confirmation_titles: Vec::new(),
+                pending_elicitations: 0,
+                active_background_tasks: 0,
+                background_task_labels: Vec::new(),
+                running_subagents: 0,
+                running_subagent_titles: Vec::new(),
+                queued_messages: 0,
+                unreviewed_edited_files: 0,
+                message_count: 0,
+                last_message_preview: None,
+                updated_at: Some(meta.updated_at.to_rfc3339()),
+                link: format_thread_link(&thread_id_str, &title),
+            };
+            if matches_filters(&summary, &input) {
+                entries.push((summary, meta.updated_at.timestamp_millis(), None));
+            }
+        }
+    }
+
+    entries.sort_by(|(a, a_ts, a_inst), (b, b_ts, b_inst)| {
+        b.needs_attention
+            .cmp(&a.needs_attention)
+            .then_with(|| is_summary_active_or_attention(b).cmp(&is_summary_active_or_attention(a)))
+            .then_with(|| b.is_open.cmp(&a.is_open))
+            .then_with(|| b.is_active_in_panel.cmp(&a.is_active_in_panel))
+            .then_with(|| b.is_active_window.cmp(&a.is_active_window))
+            .then_with(|| b_ts.cmp(a_ts))
+            .then_with(|| b_inst.cmp(a_inst))
+            .then_with(|| a.thread_id.cmp(&b.thread_id))
+    });
+
+    let total_matched = entries.len();
+    let limit = input
+        .limit
+        .unwrap_or(DEFAULT_LIST_LIMIT)
+        .clamp(1, MAX_LIST_LIMIT);
+    let threads: Vec<OpenThreadSummary> = entries
+        .into_iter()
+        .take(limit)
+        .map(|(summary, _, _)| summary)
+        .collect();
+
+    Task::ready(Ok(ListOpenThreadsToolOutput::Ok {
+        current_thread_id: caller_thread_id.map(|id| id.to_key_string()),
+        current_session_id: caller_session_id.map(|sid| sid.0.to_string()),
+        open_thread_count,
+        attention_count,
+        total_matched,
+        windows,
+        threads,
+    }))
+}
+
+fn find_metadata_by_identifier(identifier: &str, cx: &App) -> Option<ThreadMetadata> {
+    let trimmed = identifier.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let store = ThreadMetadataStore::try_global(cx)?;
+    let store = store.read(cx);
+    if let Some(thread_id) = ThreadId::parse_key_string(trimmed)
+        && let Some(meta) = store.entry(thread_id)
+    {
+        return Some(meta.clone());
+    }
+    let session_id = acp_v2::SessionId::new(trimmed);
+    store.entry_by_session(&session_id).cloned()
+}
+
+fn pick_best_workspace_target<'a>(
+    targets: &'a [OpenWorkspaceTarget],
+    preferred_paths: Option<&PathList>,
+    fallback_workspace: Option<&Entity<Workspace>>,
+) -> Option<&'a OpenWorkspaceTarget> {
+    if targets.is_empty() {
+        return None;
+    }
+
+    let preferred_set: Vec<&std::path::Path> = preferred_paths
+        .map(|list| list.paths().iter().map(|path| path.as_path()).collect())
+        .unwrap_or_default();
+
+    targets.iter().max_by_key(|target| {
+        let overlap = if preferred_set.is_empty() {
+            0usize
+        } else {
+            target
+                .workspace_path_bufs
+                .iter()
+                .filter(|path| preferred_set.contains(&path.as_path()))
+                .count()
+        };
+        let is_fallback = fallback_workspace
+            .is_some_and(|fallback| fallback.entity_id() == target.workspace.entity_id());
+        (
+            overlap,
+            usize::from(is_fallback),
+            usize::from(target.is_active_window),
+            usize::from(target.is_active_workspace),
+            std::cmp::Reverse(target.window_index),
+        )
+    })
+}
+
+fn escape_xml_attr(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '"' => escaped.push_str("&quot;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '\n' | '\r' => escaped.push(' '),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut iter = text.chars();
+    let prefix: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{prefix}\n\n[... truncated to {max_chars} chars ...]")
+    } else {
+        prefix
+    }
+}
+
+fn format_cross_thread_message_envelope(
+    sender_thread_id: &str,
+    sender_title: &str,
+    sender_agent_id: &str,
+    sender_workspace: &str,
+    hop: u8,
+    max_hops: u8,
+    expect_reply: bool,
+    message: &str,
+) -> String {
+    format!(
+        "<thread_message from_thread_id=\"{}\" from_title=\"{}\" from_agent=\"{}\" from_workspace=\"{}\" hop=\"{hop}\" max_hops=\"{max_hops}\" expect_reply=\"{expect_reply}\">\n{}\n</thread_message>",
+        escape_xml_attr(sender_thread_id),
+        escape_xml_attr(sender_title),
+        escape_xml_attr(sender_agent_id),
+        escape_xml_attr(sender_workspace),
+        message.trim(),
+    )
+}
+
+fn format_cross_thread_reply_envelope(
+    reply_to: &CrossThreadReplyTarget,
+    reply_body: &str,
+    reply_hop: u8,
+) -> String {
+    format!(
+        "<thread_reply from_thread_id=\"{}\" from_title=\"{}\" from_agent=\"{}\" from_workspace=\"{}\" hop=\"{reply_hop}\" max_hops=\"{DEFAULT_MAX_CROSS_THREAD_HOPS}\">\n{}\n</thread_reply>",
+        escape_xml_attr(&reply_to.target_thread_id.to_key_string()),
+        escape_xml_attr(&reply_to.target_title),
+        escape_xml_attr(&reply_to.target_agent_id),
+        escape_xml_attr(&reply_to.target_workspace),
+        reply_body.trim(),
+    )
+}
+
+pub(crate) fn message_thread(
+    caller_session_id: Option<acp_v2::SessionId>,
+    input: MessageThreadToolInput,
+    cx: &mut App,
+) -> Task<Result<MessageThreadToolOutput>> {
+    cx.spawn(async move |cx| {
+        let target_identifier = input.target_thread_id.trim().to_string();
+        if target_identifier.is_empty() {
+            return Ok(MessageThreadToolOutput::Error {
+                error: "target_thread_id must not be empty".to_string(),
+            });
+        }
+        if input.message.trim().is_empty() {
+            return Ok(MessageThreadToolOutput::Error {
+                error: "message must not be empty".to_string(),
+            });
+        }
+
+        let (
+            sender_thread_id,
+            sender_session_id,
+            sender_title,
+            sender_agent_id,
+            sender_workspace,
+            sender_hop,
+            existing_target,
+            closed_target_load,
+        ) = cx.update(|cx| {
+            let (_windows, workspace_targets, open_records) = snapshot_open_state(cx);
+
+            let sender = caller_session_id.as_ref().and_then(|caller_sid| {
+                open_records
+                    .iter()
+                    .find(|record| record.matches_caller_session(caller_sid))
+            });
+
+            let (
+                sender_thread_id,
+                sender_session_id,
+                sender_title,
+                sender_agent_id,
+                sender_workspace,
+                sender_hop,
+            ) = if let Some(sender) = sender {
+                (
+                    Some(sender.thread_id),
+                    sender.session_id.clone().or_else(|| caller_session_id.clone()),
+                    sender.title.clone(),
+                    sender.agent_id.clone(),
+                    sender.workspace_display(),
+                    sender.cross_thread_hop,
+                )
+            } else {
+                (
+                    None,
+                    caller_session_id.clone(),
+                    "External thread".to_string(),
+                    "unknown".to_string(),
+                    "none".to_string(),
+                    0,
+                )
+            };
+
+            let existing_target = open_records
+                .into_iter()
+                .find(|record| record.matches_identifier(&target_identifier));
+
+            let closed_target_load = if existing_target.is_none() && input.open_if_closed {
+                find_metadata_by_identifier(&target_identifier, cx).and_then(|metadata| {
+                    let target_ws = pick_best_workspace_target(
+                        &workspace_targets,
+                        Some(metadata.folder_paths()),
+                        None,
+                    )?;
+                    Some((
+                        metadata,
+                        target_ws.window_handle,
+                        target_ws.panel.clone(),
+                        target_ws.workspace_paths.clone(),
+                    ))
+                })
+            } else {
+                None
+            };
+
+            (
+                sender_thread_id,
+                sender_session_id,
+                sender_title,
+                sender_agent_id,
+                sender_workspace,
+                sender_hop,
+                existing_target,
+                closed_target_load,
+            )
+        });
+
+        let next_hop = sender_hop.saturating_add(1);
+        if next_hop > DEFAULT_MAX_CROSS_THREAD_HOPS {
+            return Ok(MessageThreadToolOutput::Error {
+                error: format!(
+                    "Cross-thread hop limit ({DEFAULT_MAX_CROSS_THREAD_HOPS}) exceeded (current hop: {sender_hop}). Wait for a user message to reset the hop counter."
+                ),
+            });
+        }
+
+        if input.expect_reply && sender_thread_id.is_none() {
+            return Ok(MessageThreadToolOutput::Error {
+                error: "Cannot set expect_reply=true because the sender thread is not open in a Zed window."
+                    .to_string(),
+            });
+        }
+
+        let (
+            target_window_handle,
+            target_conversation_view,
+            target_thread_id,
+            target_title,
+            target_agent_id,
+            target_workspace,
+            opened_from_closed,
+        ) = if let Some(target) = existing_target {
+            if sender_thread_id == Some(target.thread_id)
+                || (caller_session_id.is_some() && target.session_id == caller_session_id)
+            {
+                return Ok(MessageThreadToolOutput::Error {
+                    error: "Cannot send a cross-thread message to the same thread.".to_string(),
+                });
+            }
+            let workspace_display = target.workspace_display();
+            (
+                target.window_handle,
+                target.conversation_view,
+                target.thread_id,
+                target.title,
+                target.agent_id,
+                workspace_display,
+                false,
+            )
+        } else if let Some((metadata, window_handle, panel, workspace_paths)) = closed_target_load {
+            if sender_thread_id == Some(metadata.thread_id)
+                || (caller_session_id.is_some() && metadata.session_id == caller_session_id)
+            {
+                return Ok(MessageThreadToolOutput::Error {
+                    error: "Cannot send a cross-thread message to the same thread.".to_string(),
+                });
+            }
+
+            let agent = Agent::from(metadata.agent_id.clone());
+            let title = metadata.title();
+            let folder_paths = metadata.folder_paths().clone();
+            let thread_id = metadata.thread_id;
+            let display_title = metadata.display_title().to_string();
+            let agent_id_str = metadata.agent_id.0.to_string();
+            let workspace_display = if workspace_paths.is_empty() {
+                "none".to_string()
+            } else {
+                workspace_paths.join(", ")
+            };
+
+            let loaded_view = window_handle.update(cx, |_, window, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.load_agent_thread_in_background(
+                        agent,
+                        thread_id,
+                        Some(folder_paths),
+                        title,
+                        window,
+                        cx,
+                    )
+                })
+            })?;
+
+            (
+                window_handle,
+                loaded_view,
+                thread_id,
+                display_title,
+                agent_id_str,
+                workspace_display,
+                true,
+            )
+        } else if input.open_if_closed {
+            return Ok(MessageThreadToolOutput::Error {
+                error: format!(
+                    "Target thread '{target_identifier}' was not found in open windows or Zed thread history (or no open Zed window is available to load it)."
+                ),
+            });
+        } else {
+            return Ok(MessageThreadToolOutput::Error {
+                error: format!(
+                    "Target thread '{target_identifier}' is not currently open in any Zed window. Call list_open_threads first or pass open_if_closed=true to load it from history."
+                ),
+            });
+        };
+
+        // Wait for the target ConversationView to finish connecting if it is still loading.
+        let wait_started = Instant::now();
+        let target_thread_view = loop {
+            let state = cx.update(|cx| {
+                let cv = target_conversation_view.read(cx);
+                (cv.root_thread_view(), cv.is_loading())
+            });
+            match state {
+                (Some(thread_view), _) => break thread_view,
+                (None, false) => {
+                    return Ok(MessageThreadToolOutput::Error {
+                        error: format!(
+                            "Target thread '{}' failed to connect and cannot accept messages.",
+                            target_thread_id.to_key_string()
+                        ),
+                    });
+                }
+                (None, true) => {
+                    if wait_started.elapsed() >= OPEN_IF_CLOSED_CONNECT_TIMEOUT {
+                        return Ok(MessageThreadToolOutput::Error {
+                            error: format!(
+                                "Timed out waiting for target thread '{}' to finish connecting.",
+                                target_thread_id.to_key_string()
+                            ),
+                        });
+                    }
+                    cx.background_executor()
+                        .timer(OPEN_IF_CLOSED_POLL_INTERVAL)
+                        .await;
+                }
+            }
+        };
+
+        let target_session_id = cx.update(|cx| {
+            Some(
+                target_thread_view
+                    .read(cx)
+                    .thread
+                    .read(cx)
+                    .session_id()
+                    .clone(),
+            )
+        });
+
+        let sender_id_display = sender_thread_id
+            .map(|id| id.to_key_string())
+            .or_else(|| sender_session_id.as_ref().map(|sid| sid.0.to_string()))
+            .unwrap_or_else(|| "external".to_string());
+
+        let envelope = format_cross_thread_message_envelope(
+            &sender_id_display,
+            &sender_title,
+            &sender_agent_id,
+            &sender_workspace,
+            next_hop,
+            DEFAULT_MAX_CROSS_THREAD_HOPS,
+            input.expect_reply,
+            &input.message,
+        );
+
+        let reply_to = if input.expect_reply {
+            sender_thread_id.map(|sender_tid| CrossThreadReplyTarget {
+                sender_thread_id: sender_tid,
+                sender_session_id: sender_session_id.clone(),
+                target_thread_id,
+                target_title: target_title.clone(),
+                target_agent_id: target_agent_id.clone(),
+                target_workspace: target_workspace.clone(),
+            })
+        } else {
+            None
+        };
+
+        let delivery_meta = QueuedCrossThreadDelivery {
+            hop: next_hop,
+            reply_to,
+        };
+
+        let delivery_status = target_window_handle.update(cx, |_, window, cx| {
+            target_thread_view.update(cx, |thread_view, cx| {
+                thread_view.deliver_cross_thread_message(
+                    envelope,
+                    input.delivery_mode,
+                    delivery_meta,
+                    window,
+                    cx,
+                )
+            })
+        })?;
+
+        let target_thread_id_str = target_thread_id.to_key_string();
+        Ok(MessageThreadToolOutput::Delivered {
+            target_thread_id: target_thread_id_str.clone(),
+            target_session_id: target_session_id.map(|sid| sid.0.to_string()),
+            target_title: target_title.clone(),
+            target_agent_id,
+            delivery_status: delivery_status.to_string(),
+            hop: next_hop,
+            max_hops: DEFAULT_MAX_CROSS_THREAD_HOPS,
+            expect_reply: input.expect_reply,
+            opened_from_closed,
+            link: format_thread_link(&target_thread_id_str, &target_title),
+        })
+    })
+}
+
+pub(crate) fn watch_for_cross_thread_reply(
+    target_thread: &Entity<AcpThread>,
+    start_entry_index: usize,
+    target_hop: u8,
+    reply_to: CrossThreadReplyTarget,
+    cx: &mut App,
+) -> CrossThreadReplyWatcher {
+    let (tx, rx) = futures::channel::oneshot::channel::<CrossThreadTurnOutcome>();
+    let tx_slot = Rc::new(RefCell::new(Some(tx)));
+    let tx_for_sub = tx_slot.clone();
+
+    let subscription = cx.subscribe(target_thread, move |_thread, event, _cx| {
+        let outcome = match event {
+            AcpThreadEvent::Stopped { stop_reason, .. } => Some(CrossThreadTurnOutcome::Stopped {
+                stop_reason: stop_reason.clone(),
+            }),
+            AcpThreadEvent::ConnectionLost => Some(CrossThreadTurnOutcome::ConnectionLost),
+            AcpThreadEvent::Error => Some(CrossThreadTurnOutcome::Error(
+                "Target thread reported an error during its turn.".to_string(),
+            )),
+            _ => None,
+        };
+        if let Some(outcome) = outcome
+            && let Some(tx) = tx_for_sub.borrow_mut().take()
+        {
+            if tx.send(outcome).is_err() {
+                log::debug!("cross-thread reply receiver dropped before event delivery");
+            }
+        }
+    });
+
+    let target_thread_weak = target_thread.downgrade();
+    cx.spawn(async move |cx| {
+        let _subscription = subscription;
+        let Ok(outcome) = rx.await else {
+            return;
+        };
+        drop(_subscription);
+
+        let reply_body = target_thread_weak
+            .read_with(cx, |thread, cx| {
+                let text = thread.assistant_text_since(start_entry_index, cx);
+                if !text.trim().is_empty() {
+                    truncate_chars(&text, MAX_CROSS_THREAD_REPLY_CHARS)
+                } else {
+                    match outcome {
+                        CrossThreadTurnOutcome::ConnectionLost => {
+                            "(Target thread lost its agent connection before producing a reply.)"
+                                .to_string()
+                        }
+                        CrossThreadTurnOutcome::Error(error) => {
+                            format!("(Target thread failed before producing a reply: {error})")
+                        }
+                        CrossThreadTurnOutcome::Stopped {
+                            stop_reason: Some(reason),
+                        } => format!(
+                            "(Target thread finished with stop_reason={reason:?} and no assistant text.)"
+                        ),
+                        CrossThreadTurnOutcome::Stopped { stop_reason: None } => {
+                            "(Target thread finished its turn with no assistant text.)".to_string()
+                        }
+                    }
+                }
+            })
+            .unwrap_or_else(|_| {
+                "(Target thread closed before its reply could be read.)".to_string()
+            });
+
+        let reply_hop = target_hop.saturating_add(1);
+        let envelope = format_cross_thread_reply_envelope(&reply_to, &reply_body, reply_hop);
+        cx.update(|cx| {
+            deliver_reply_to_sender(&reply_to, envelope, reply_hop, cx).log_err();
+        });
+    })
+    .detach();
+
+    CrossThreadReplyWatcher { tx: tx_slot }
+}
+
+fn deliver_reply_to_sender(
+    reply_to: &CrossThreadReplyTarget,
+    envelope: String,
+    reply_hop: u8,
+    cx: &mut App,
+) -> Result<()> {
+    let (_windows, _targets, open_records) = snapshot_open_state(cx);
+    let sender = open_records.into_iter().find(|record| {
+        record.thread_id == reply_to.sender_thread_id
+            || reply_to
+                .sender_session_id
+                .as_ref()
+                .is_some_and(|sid| record.matches_caller_session(sid))
+    });
+
+    let Some(sender) = sender else {
+        log::info!(
+            "Skipping cross-thread reply delivery: sender thread {} is no longer open",
+            reply_to.sender_thread_id.to_key_string()
+        );
+        return Ok(());
+    };
+
+    let Some(sender_thread_view) = sender.root_thread_view else {
+        log::info!(
+            "Skipping cross-thread reply delivery: sender thread {} is not connected",
+            reply_to.sender_thread_id.to_key_string()
+        );
+        return Ok(());
+    };
+
+    sender.window_handle.update(cx, |_, window, cx| {
+        sender_thread_view.update(cx, |thread_view, cx| {
+            thread_view.deliver_cross_thread_message(
+                envelope,
+                CrossThreadDeliveryMode::Queue,
+                QueuedCrossThreadDelivery {
+                    hop: reply_hop,
+                    reply_to: None,
+                },
+                window,
+                cx,
+            );
+        });
+    })?;
+    Ok(())
+}
+
+fn activate_and_load_in_window(
+    target_window_handle: WindowHandle<MultiWorkspace>,
+    target_workspace: Entity<Workspace>,
+    target_panel: Entity<AgentPanel>,
+    load_action: impl FnOnce(&mut AgentPanel, &mut Window, &mut gpui::Context<AgentPanel>) + 'static,
+    fallback_window: &mut Window,
+    cx: &mut App,
+) {
+    if target_window_handle.window_id() == fallback_window.window_handle().window_id() {
+        if let Some(multi_workspace) = fallback_window.root::<MultiWorkspace>().flatten() {
+            let needs_activate =
+                multi_workspace.read(cx).workspace().entity_id() != target_workspace.entity_id();
+            if needs_activate {
+                multi_workspace.update(cx, |mw, cx| {
+                    mw.activate(target_workspace.clone(), None, fallback_window, cx);
+                });
+            }
+        }
+        target_workspace.update(cx, |workspace, cx| {
+            workspace.focus_panel::<AgentPanel>(fallback_window, cx);
+        });
+        target_panel.update(cx, |panel, cx| {
+            load_action(panel, fallback_window, cx);
+        });
+    } else {
+        target_window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                if multi_workspace.workspace().entity_id() != target_workspace.entity_id() {
+                    multi_workspace.activate(target_workspace.clone(), None, window, cx);
+                }
+                window.activate_window();
+                target_workspace.update(cx, |workspace, cx| {
+                    workspace.focus_panel::<AgentPanel>(window, cx);
+                });
+                target_panel.update(cx, |panel, cx| {
+                    load_action(panel, window, cx);
+                });
+            })
+            .log_err();
+    }
+}
+
+/// Opens or jumps to any thread across all open Zed windows, workspaces, and agent
+/// backends (Zed Native Agent and external ACP agents).
+///
+/// Resolution order:
+/// 1. Already-open / retained live `ConversationView` in any window (activates that
+///    window + workspace + focuses `AgentPanel` + switches to the thread).
+/// 2. Persisted `ThreadMetadataStore` row by `ThreadId` or `SessionId` (picks the
+///    best-matching open workspace and loads with `Agent::from(metadata.agent_id)`).
+/// 3. Fallback to `AgentPanel::open_thread` in `fallback_workspace` (or active window).
+pub(crate) fn open_thread_by_identifier(
+    identifier: &str,
+    title: Option<SharedString>,
+    fallback_workspace: Option<Entity<Workspace>>,
+    fallback_window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let trimmed = identifier.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let (_windows, workspace_targets, open_records) = snapshot_open_state(cx);
+
+    if let Some(open_record) = open_records
+        .into_iter()
+        .find(|record| record.matches_identifier(trimmed))
+    {
+        let agent = open_record.conversation_view.read(cx).agent_key().clone();
+        let thread_id = open_record.thread_id;
+        activate_and_load_in_window(
+            open_record.window_handle,
+            open_record.workspace,
+            open_record.panel,
+            move |panel, window, cx| {
+                panel.load_agent_thread(
+                    agent,
+                    thread_id,
+                    None,
+                    title,
+                    true,
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                );
+            },
+            fallback_window,
+            cx,
+        );
+        return true;
+    }
+
+    if let Some(metadata) = find_metadata_by_identifier(trimmed, cx) {
+        let target = pick_best_workspace_target(
+            &workspace_targets,
+            Some(metadata.folder_paths()),
+            fallback_workspace.as_ref(),
+        );
+        if let Some(target) = target {
+            let agent = Agent::from(metadata.agent_id.clone());
+            let thread_id = metadata.thread_id;
+            let work_dirs = Some(metadata.folder_paths().clone());
+            let resolved_title = metadata.title().or(title);
+            activate_and_load_in_window(
+                target.window_handle,
+                target.workspace.clone(),
+                target.panel.clone(),
+                move |panel, window, cx| {
+                    panel.load_agent_thread(
+                        agent,
+                        thread_id,
+                        work_dirs,
+                        resolved_title,
+                        true,
+                        AgentThreadSource::AgentPanel,
+                        window,
+                        cx,
+                    );
+                },
+                fallback_window,
+                cx,
+            );
+            return true;
+        }
+    }
+
+    if let Some(workspace) = fallback_workspace
+        && let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx)
+    {
+        workspace.update(cx, |workspace, cx| {
+            workspace.focus_panel::<AgentPanel>(fallback_window, cx);
+        });
+        panel.update(cx, |panel, cx| {
+            panel.open_thread(
+                acp_v2::SessionId::new(trimmed),
+                None,
+                title,
+                fallback_window,
+                cx,
+            );
+        });
+        return true;
+    }
+
+    if let Some(target) = pick_best_workspace_target(&workspace_targets, None, None) {
+        let session_id = acp_v2::SessionId::new(trimmed);
+        activate_and_load_in_window(
+            target.window_handle,
+            target.workspace.clone(),
+            target.panel.clone(),
+            move |panel, window, cx| {
+                panel.open_thread(session_id, None, title, window, cx);
+            },
+            fallback_window,
+            cx,
+        );
+        return true;
+    }
+
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acp_thread::StubAgentConnection;
+    use agent_client_protocol::v1::schema as acp_v1;
+    use fs::FakeFs;
+    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use project::Project;
+    use util::path;
+
+    use crate::test_support::{init_test, open_thread_with_connection};
+
+    #[test]
+    fn test_parse_and_format_thread_links() {
+        let formatted = format_thread_link("1234-abcd", "Deploy Fix");
+        assert!(formatted.starts_with("zed:///agent/thread/1234-abcd?name="));
+
+        assert_eq!(
+            parse_thread_link_url(&formatted),
+            Some(("1234-abcd".to_string(), Some("Deploy Fix".to_string())))
+        );
+        assert_eq!(
+            parse_thread_link_url("zed:///agent/thread/1234-abcd"),
+            Some(("1234-abcd".to_string(), None))
+        );
+        assert_eq!(
+            parse_thread_link_url("conversation://6a85cf5a-98a8-4527-b22a-6f33e2b26394"),
+            Some(("6a85cf5a-98a8-4527-b22a-6f33e2b26394".to_string(), None))
+        );
+        assert_eq!(
+            parse_thread_link_url("conversation:///6a85cf5a-98a8-4527-b22a-6f33e2b26394"),
+            Some(("6a85cf5a-98a8-4527-b22a-6f33e2b26394".to_string(), None))
+        );
+        assert_eq!(
+            parse_thread_link_url("https://example.com/agent/thread/1"),
+            None
+        );
+        assert_eq!(parse_thread_link_url("file:///tmp/foo.rs"), None);
+    }
+
+    #[gpui::test]
+    async fn test_list_open_threads_and_cross_thread_messaging_with_reply_and_hop_limit(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            ThreadMetadataStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs_a = FakeFs::new(cx.executor());
+        fs_a.insert_tree(path!("/alpha"), serde_json::json!({ "a.rs": "" }))
+            .await;
+        let project_a = Project::test(fs_a, [path!("/alpha").as_ref()], cx).await;
+
+        let fs_b = FakeFs::new(cx.executor());
+        fs_b.insert_tree(path!("/beta"), serde_json::json!({ "b.rs": "" }))
+            .await;
+        let project_b = Project::test(fs_b, [path!("/beta").as_ref()], cx).await;
+
+        let window_a =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+        let workspace_a = window_a
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let mut cx_a = VisualTestContext::from_window(window_a.into(), cx);
+        let conn_a = StubAgentConnection::new();
+        let panel_a = workspace_a.update_in(&mut cx_a, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<AgentPanel>(window, cx);
+            panel
+        });
+        open_thread_with_connection(&panel_a, conn_a.clone(), &mut cx_a);
+
+        let window_b =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project_b.clone(), window, cx));
+        let workspace_b = window_b
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let mut cx_b = VisualTestContext::from_window(window_b.into(), cx);
+        let conn_b = StubAgentConnection::new();
+        let panel_b = workspace_b.update_in(&mut cx_b, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<AgentPanel>(window, cx);
+            panel
+        });
+        open_thread_with_connection(&panel_b, conn_b.clone(), &mut cx_b);
+
+        let (thread_a_id, session_a, acp_thread_a) = panel_a.read_with(cx, |panel, cx| {
+            let cv = panel.active_conversation_view().unwrap().read(cx);
+            let acp = cv.root_thread(cx).unwrap();
+            let sid = acp.read(cx).session_id().clone();
+            (cv.thread_id.to_key_string(), sid, acp)
+        });
+        let (thread_b_id, session_b, acp_thread_b) = panel_b.read_with(cx, |panel, cx| {
+            let cv = panel.active_conversation_view().unwrap().read(cx);
+            let acp = cv.root_thread(cx).unwrap();
+            let sid = acp.read(cx).session_id().clone();
+            (cv.thread_id.to_key_string(), sid, acp)
+        });
+
+        // 1. Live radar lists both open threads across both windows.
+        let list_out = cx
+            .update(|cx| {
+                list_open_threads(
+                    Some(session_a.clone()),
+                    ListOpenThreadsToolInput::default(),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        match list_out {
+            ListOpenThreadsToolOutput::Ok {
+                current_thread_id,
+                open_thread_count,
+                windows,
+                threads,
+                ..
+            } => {
+                assert_eq!(current_thread_id.as_deref(), Some(thread_a_id.as_str()));
+                assert_eq!(open_thread_count, 2);
+                assert_eq!(windows.len(), 2);
+                assert_eq!(threads.len(), 2);
+                let summary_a = threads.iter().find(|t| t.thread_id == thread_a_id).unwrap();
+                let summary_b = threads.iter().find(|t| t.thread_id == thread_b_id).unwrap();
+                assert!(summary_a.is_self);
+                assert!(!summary_b.is_self);
+                assert!(summary_b.link.starts_with("zed:///agent/thread/"));
+            }
+            ListOpenThreadsToolOutput::Error { error } => panic!("unexpected error: {error}"),
+        }
+
+        // 2. Self-send is rejected.
+        let self_send = cx
+            .update(|cx| {
+                message_thread(
+                    Some(session_a.clone()),
+                    MessageThreadToolInput {
+                        target_thread_id: thread_a_id.clone(),
+                        message: "ping myself".to_string(),
+                        delivery_mode: CrossThreadDeliveryMode::Queue,
+                        expect_reply: false,
+                        open_if_closed: false,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        assert!(matches!(self_send, MessageThreadToolOutput::Error { .. }));
+
+        // 3. Hop limit rejects automated loops beyond DEFAULT_MAX_CROSS_THREAD_HOPS.
+        acp_thread_a.update(cx, |thread, _| {
+            thread.set_cross_thread_hop(DEFAULT_MAX_CROSS_THREAD_HOPS);
+        });
+        let hop_blocked = cx
+            .update(|cx| {
+                message_thread(
+                    Some(session_a.clone()),
+                    MessageThreadToolInput {
+                        target_thread_id: thread_b_id.clone(),
+                        message: "one hop too many".to_string(),
+                        delivery_mode: CrossThreadDeliveryMode::Queue,
+                        expect_reply: false,
+                        open_if_closed: false,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        assert!(matches!(hop_blocked, MessageThreadToolOutput::Error { .. }));
+        acp_thread_a.update(cx, |thread, _| thread.set_cross_thread_hop(0));
+
+        // 4. Direct delivery with `expect_reply: true` triggers automatic `<thread_reply>` back to A.
+        conn_b.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("Build is green on beta".into()),
+        )]);
+        let delivered = cx
+            .update(|cx| {
+                message_thread(
+                    Some(session_a.clone()),
+                    MessageThreadToolInput {
+                        target_thread_id: thread_b_id.clone(),
+                        message: "What is beta build status?".to_string(),
+                        delivery_mode: CrossThreadDeliveryMode::Queue,
+                        expect_reply: true,
+                        open_if_closed: false,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        match delivered {
+            MessageThreadToolOutput::Delivered {
+                delivery_status,
+                hop,
+                expect_reply,
+                opened_from_closed,
+                ..
+            } => {
+                assert_eq!(delivery_status, "sent_immediately");
+                assert_eq!(hop, 1);
+                assert!(expect_reply);
+                assert!(!opened_from_closed);
+            }
+            MessageThreadToolOutput::Error { error } => panic!("unexpected error: {error}"),
+        }
+        cx.run_until_parked();
+
+        acp_thread_b.read_with(cx, |thread, cx| {
+            assert_eq!(thread.cross_thread_hop(), 1);
+            let md = thread.to_markdown(cx);
+            assert!(md.contains("<thread_message "));
+            assert!(md.contains("What is beta build status?"));
+        });
+        acp_thread_a.read_with(cx, |thread, cx| {
+            assert_eq!(thread.cross_thread_hop(), 2);
+            let md = thread.to_markdown(cx);
+            assert!(md.contains("<thread_reply "));
+            assert!(md.contains("Build is green on beta"));
+        });
+        conn_a.end_turn(session_a.clone(), acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+
+        // 5. While B is actively generating, Queue mode appends to B's message queue and shows in radar.
+        acp_thread_a.update(cx, |thread, _| thread.set_cross_thread_hop(0));
+        let finish_first_turn = conn_b.defer_next_prompt_response();
+        let first_delivery = cx
+            .update(|cx| {
+                message_thread(
+                    Some(session_a.clone()),
+                    MessageThreadToolInput {
+                        target_thread_id: thread_b_id.clone(),
+                        message: "Start long task".to_string(),
+                        delivery_mode: CrossThreadDeliveryMode::Queue,
+                        expect_reply: false,
+                        open_if_closed: false,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            first_delivery,
+            MessageThreadToolOutput::Delivered {
+                ref delivery_status,
+                ..
+            } if delivery_status == "sent_immediately"
+        ));
+        cx.run_until_parked();
+
+        let queued_delivery = cx
+            .update(|cx| {
+                message_thread(
+                    Some(session_a.clone()),
+                    MessageThreadToolInput {
+                        target_thread_id: thread_b_id.clone(),
+                        message: "Queued follow-up".to_string(),
+                        delivery_mode: CrossThreadDeliveryMode::Queue,
+                        expect_reply: false,
+                        open_if_closed: false,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            queued_delivery,
+            MessageThreadToolOutput::Delivered {
+                ref delivery_status,
+                ..
+            } if delivery_status == "queued"
+        ));
+
+        let active_only = cx
+            .update(|cx| {
+                list_open_threads(
+                    Some(session_a.clone()),
+                    ListOpenThreadsToolInput {
+                        only_active_or_attention: true,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        match active_only {
+            ListOpenThreadsToolOutput::Ok { threads, .. } => {
+                let summary_b = threads.iter().find(|t| t.thread_id == thread_b_id).unwrap();
+                assert_eq!(summary_b.status, "generating");
+                assert_eq!(summary_b.queued_messages, 1);
+            }
+            ListOpenThreadsToolOutput::Error { error } => panic!("unexpected error: {error}"),
+        }
+
+        finish_first_turn
+            .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+            .unwrap();
+        cx.run_until_parked();
+        acp_thread_b.read_with(cx, |thread, cx| {
+            assert!(thread.to_markdown(cx).contains("Queued follow-up"));
+        });
+        conn_b.end_turn(session_b.clone(), acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+
+        // 6. Cross-window smart link jump from window A resolves thread B cleanly.
+        let jumped = window_a
+            .update(cx, |_, window, cx| {
+                open_thread_by_identifier(&thread_b_id, None, Some(workspace_a.clone()), window, cx)
+            })
+            .unwrap();
+        assert!(jumped);
+    }
+}

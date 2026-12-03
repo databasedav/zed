@@ -363,35 +363,22 @@ fn reveal_in_project_panel(
 }
 
 fn open_thread(
-    workspace: &mut Workspace,
+    _workspace: &mut Workspace,
     id: acp::SessionId,
     name: String,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    use crate::{Agent, AgentPanel, AgentThreadSource, thread_metadata_store::ThreadMetadataStore};
-
-    let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
-        return;
-    };
-
-    // Right now we only support loading threads in the native agent.
-    panel.update(cx, |panel, cx| {
-        let thread_id = ThreadMetadataStore::try_global(cx)
-            .and_then(|store| store.read(cx).entry_by_session(&id).map(|m| m.thread_id));
-        if let Some(thread_id) = thread_id {
-            panel.load_agent_thread(
-                Agent::NativeAgent,
-                thread_id,
-                None,
-                Some(name.into()),
-                true,
-                AgentThreadSource::AgentPanel,
-                window,
-                cx,
-            );
-        } else {
-            panel.open_thread(id, None, Some(name.into()), window, cx);
-        }
+    let workspace = cx.entity();
+    let identifier = id.0.to_string();
+    let title = (!name.is_empty()).then(|| name.into());
+    window.defer(cx, move |window, cx| {
+        crate::thread_control_plane::open_thread_by_identifier(
+            &identifier,
+            title,
+            Some(workspace),
+            window,
+            cx,
+        );
     });
 }

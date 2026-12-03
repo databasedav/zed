@@ -146,6 +146,17 @@ When a conversation has been compacted (or when you need exact details from earl
 - Only query history when you actually need verbatim details missing from your current context or compaction summary.
 
 {{/if}}
+{{#if (contains available_tools 'list_open_threads') }}
+## Cross-Thread Control Plane
+
+You can inspect and coordinate with other live agent threads across all open Zed windows, workspaces, and agent backends:
+- Call `list_open_threads` to see live threads, workspaces, git branches, status (`idle`/`generating`), pending confirmations/questions (`needs_attention`), running background tasks/subagents, unreviewed file edits, last message previews, and clickable `zed:///agent/thread/...` links.
+- When referencing another thread to the user, link directly to its `link` URI (`zed:///agent/thread/...`) so the user can jump straight to that window, workspace, and thread with one click.
+{{#if (contains available_tools 'message_thread') }}
+- Call `message_thread` to send a visible `<thread_message>` to another live thread (using `delivery_mode: "queue"` by default, `"steer"` to yield at the next step boundary, or `"interrupt"` only when urgent). Set `expect_reply: true` to asynchronously receive its final reply via `<thread_reply>` once that turn completes; never poll or loop waiting for a reply.
+{{/if}}
+
+{{/if}}
 ## Final Message
 
 - When you finish a coding task, briefly summarize what changed, reference the relevant files, and state what validation you ran (or why you did not run any).
