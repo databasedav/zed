@@ -5886,6 +5886,15 @@ impl BackgroundScanner {
 
         let mut state = self.state.lock().await;
         let doing_recursive_update = scan_queue_tx.is_some();
+        let previous_root_inode = self
+            .is_single_file
+            .then(|| {
+                state
+                    .snapshot
+                    .entry_for_path(RelPath::empty())
+                    .map(|entry| entry.inode)
+            })
+            .flatten();
 
         // Remove any entries for paths that no longer exist or are being recursively
         // refreshed. Do this before adding any new entries, so that renames can be
@@ -5924,12 +5933,43 @@ impl BackgroundScanner {
                     );
 
                     let is_dir = fs_entry.is_dir();
+                    let settings_path = if self.is_single_file && path.is_empty() {
+                        root_abs_path
+                            .as_path()
+                            .file_name()
+                            .and_then(|file_name| file_name.to_str())
+                            .and_then(|file_name| RelPath::from_unix_str(file_name).ok())
+                            .unwrap_or(path.as_ref())
+                    } else {
+                        path.as_ref()
+                    };
                     fs_entry.is_ignored = ignore_stack.is_abs_path_ignored(&abs_path, is_dir);
                     fs_entry.is_external = is_external;
-                    fs_entry.is_private = self.is_path_private(path);
+                    fs_entry.is_private = self.is_path_private(settings_path);
                     fs_entry.is_always_included =
-                        self.settings.is_path_always_included(path, is_dir);
-                    fs_entry.is_hidden = self.settings.is_path_hidden(path);
+                        self.settings.is_path_always_included(settings_path, is_dir);
+                    fs_entry.is_hidden = self.settings.is_path_hidden(settings_path);
+
+                    // If a single-file worktree root was atomically replaced (new inode),
+                    // reopen `root_file_handle` so we drop the unlinked inode descriptor
+                    // and continue tracking future renames of the live file.
+                    if self.is_single_file
+                        && path.is_empty()
+                        && (previous_root_inode != Some(metadata.inode)
+                            || state.snapshot.root_file_handle.is_none())
+                    {
+                        state.snapshot.root_file_handle = self
+                            .fs
+                            .open_handle(root_abs_path.as_path())
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "failed to reopen local worktree root at {}",
+                                    root_abs_path.as_path().display()
+                                )
+                            })
+                            .log_err();
+                    }
 
                     if let (Some(scan_queue_tx), true) = (&scan_queue_tx, is_dir) {
                         if self.should_scan_directory(

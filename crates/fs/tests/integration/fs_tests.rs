@@ -1702,3 +1702,88 @@ async fn restore_can_be_retried_after_collision(cx: &mut TestAppContext) {
         TrashRestoreError::AlreadyRestored
     ));
 }
+
+#[gpui::test]
+async fn test_realfs_watch_single_file_survives_atomic_replace(
+    executor: BackgroundExecutor,
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let fs = RealFs::new(None, executor.clone());
+    let directory = TempDir::new().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    let root = util::paths::SanitizedPath::new(&root)
+        .as_path()
+        .to_path_buf();
+    let target = root.join("staging.env");
+    let sibling = root.join("sibling.env");
+    std::fs::write(&target, b"initial=1\n").unwrap();
+    std::fs::write(&sibling, b"sibling=1\n").unwrap();
+
+    // Hold an open handle on the original inode (as single-file worktrees do
+    // via `root_file_handle`) so unlinking the old inode does not emit
+    // IN_DELETE_SELF on Linux.
+    let _pinned_handle = fs.open_handle(&target).await.unwrap();
+
+    let (mut events, watcher) = fs.watch(&target, Duration::from_millis(10)).await;
+    executor.timer(Duration::from_millis(100)).await;
+
+    // Sibling writes in the same directory must not leak through the parent-dir watch.
+    std::fs::write(&sibling, b"sibling=2\n").unwrap();
+    assert!(
+        !watcher_delivered_event(&mut events, &executor, Duration::from_millis(200), &|_| {
+            true
+        })
+        .await,
+        "sibling file write should not trigger single-file watcher"
+    );
+
+    // Atomic replacement (like `sed -i` or `mv tmp target`) replaces the inode.
+    let replacement = root.join("staging.env.tmp");
+    std::fs::write(&replacement, b"atomic=2\n").unwrap();
+    #[cfg(unix)]
+    std::fs::rename(&replacement, &target).unwrap();
+    #[cfg(not(unix))]
+    fs.atomic_write(target.clone(), "atomic=2\n".into())
+        .await
+        .unwrap();
+
+    assert!(
+        watcher_delivered_event(&mut events, &executor, Duration::from_secs(5), &|path| {
+            path == target
+        })
+        .await,
+        "watcher missed atomic replacement of {target:?}"
+    );
+
+    // Subsequent in-place write to the new inode must still deliver events.
+    std::fs::write(&target, b"inplace=3\n").unwrap();
+    assert!(
+        watcher_delivered_event(&mut events, &executor, Duration::from_secs(5), &|path| {
+            path == target
+        })
+        .await,
+        "watcher missed in-place write after atomic replacement of {target:?}"
+    );
+
+    // A second atomic replacement must also continue delivering events.
+    let replacement_two = root.join("staging.env.tmp2");
+    std::fs::write(&replacement_two, b"atomic=4\n").unwrap();
+    #[cfg(unix)]
+    std::fs::rename(&replacement_two, &target).unwrap();
+    #[cfg(not(unix))]
+    fs.atomic_write(target.clone(), "atomic=4\n".into())
+        .await
+        .unwrap();
+
+    assert!(
+        watcher_delivered_event(&mut events, &executor, Duration::from_secs(5), &|path| {
+            path == target
+        })
+        .await,
+        "watcher missed second atomic replacement of {target:?}"
+    );
+
+    drop(events);
+    drop(watcher);
+}

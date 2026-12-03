@@ -185,6 +185,9 @@ pub trait Fs: Send + Sync {
     /// Whether `path` exists, without following a final symlink. Synchronous
     /// because watches are registered synchronously by the worktree scanner.
     fn path_exists(&self, path: &Path) -> bool;
+    /// Whether `path` resolves to a directory (following symlinks). Synchronous
+    /// because watches are registered synchronously by the worktree scanner.
+    fn is_path_dir(&self, path: &Path) -> bool;
     /// Whether the volume holding `path` compares file names case-sensitively.
     fn is_path_case_sensitive(&self, path: &Path) -> bool;
     /// Whether `path` sits on a filesystem where native file watching does not
@@ -1326,6 +1329,10 @@ impl Fs for RealFs {
 
     fn path_exists(&self, path: &Path) -> bool {
         std::fs::symlink_metadata(path).is_ok()
+    }
+
+    fn is_path_dir(&self, path: &Path) -> bool {
+        std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
     }
 
     fn is_path_case_sensitive(&self, path: &Path) -> bool {
@@ -3812,6 +3819,13 @@ impl Fs for FakeFs {
             .lock()
             .try_entry(&normalize_path(path), false)
             .is_some()
+    }
+
+    fn is_path_dir(&self, path: &Path) -> bool {
+        matches!(
+            self.state.lock().try_entry(&normalize_path(path), true),
+            Some((FakeFsEntry::Dir { .. }, _))
+        )
     }
 
     fn is_path_case_sensitive(&self, _path: &Path) -> bool {

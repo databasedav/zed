@@ -121,6 +121,8 @@ pub struct FsWatcher {
 struct FsWatcherRegistration {
     id: WatcherRegistrationId,
     os_watcher: Arc<OsWatcher>,
+    watched_path: Arc<Path>,
+    watched_key: WatchKey,
 }
 
 impl FsWatcher {
@@ -149,12 +151,19 @@ impl FsWatcher {
         let key = WatchKey::for_registration(SanitizedPath::new(&path), case_insensitive);
         let existing = self.registrations.lock().get(&key).cloned();
         if let Some(existing) = existing {
-            log::trace!("path to watch is already registered: {path:?}");
-            return existing.os_watcher.rewatch_if_stale(
-                &mut existing.os_watcher.state.lock(),
-                SanitizedPath::new(&path),
-                &key,
-            );
+            let expected_watch_path =
+                watch_target_for_path(&existing.os_watcher, self.fs.as_ref(), &path);
+            if existing.watched_path == expected_watch_path {
+                log::trace!("path to watch is already registered: {path:?}");
+                return existing.os_watcher.rewatch_if_stale(
+                    &mut existing.os_watcher.state.lock(),
+                    SanitizedPath::new(&existing.watched_path),
+                    &existing.watched_key,
+                );
+            }
+            if let Some(removed) = self.registrations.lock().remove(&key) {
+                removed.os_watcher.remove(removed.id);
+            }
         }
         match register_existing_path(
             &self.native_watcher,
@@ -314,6 +323,24 @@ pub fn requires_poll_watcher(path: &Path) -> bool {
     }
 }
 
+/// On non-recursive backends (such as Linux inotify), watching a file directly binds the
+/// watch descriptor to its inode, so atomic replacement (`rename`) leaves the watch attached
+/// to the unlinked inode and silently drops all subsequent edits. Watching the parent
+/// directory instead keeps the watch attached to the directory entry while the callback
+/// filters delivered events down to the requested file path.
+fn watch_target_for_path(os_watcher: &OsWatcher, fs: &dyn Fs, path: &Arc<Path>) -> Arc<Path> {
+    if !os_watcher.is_recursive()
+        && !fs.is_path_dir(path.as_ref())
+        && let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !fs.requires_poll_watcher(parent)
+    {
+        Arc::from(parent)
+    } else {
+        path.clone()
+    }
+}
+
 fn register_existing_path(
     native_watcher: &Arc<OsWatcher>,
     poll_watcher: &Arc<OsWatcher>,
@@ -334,10 +361,13 @@ fn register_existing_path(
     } else {
         native_watcher
     };
-    let root_path = SanitizedPath::new_arc(path.as_ref());
-    let path_for_callback = path.clone();
-    let Some(registration_id) =
-        os_watcher.add(path, case_insensitive, move |event: &notify::Event| {
+    let preferred_watch_path = watch_target_for_path(os_watcher, fs, &path);
+    let make_callback = || {
+        let tx = tx.clone();
+        let pending_path_events = pending_path_events.clone();
+        let root_path = SanitizedPath::new_arc(path.as_ref());
+        let path_for_callback = path.clone();
+        move |event: &notify::Event| {
             log::trace!("watcher received event: {event:?}");
             push_notify_event(
                 &tx,
@@ -347,13 +377,40 @@ fn register_existing_path(
                 path_for_callback.as_ref(),
                 event,
             );
-        })?
-    else {
-        return Ok(None);
+        }
     };
+
+    let (watched_path, watch_case_insensitive, registration_id) = {
+        let watch_case_insensitive = !fs.is_path_case_sensitive(preferred_watch_path.as_ref());
+        match os_watcher.add(
+            preferred_watch_path.clone(),
+            watch_case_insensitive,
+            make_callback(),
+        ) {
+            Ok(Some(id)) => (preferred_watch_path, watch_case_insensitive, id),
+            Ok(None) => return Ok(None),
+            Err(error) if preferred_watch_path != path => {
+                log::debug!(
+                    "failed to watch parent directory {:?} for {:?}: {error:#}; falling back to direct watch",
+                    preferred_watch_path,
+                    path
+                );
+                let Some(id) = os_watcher.add(path.clone(), case_insensitive, make_callback())?
+                else {
+                    return Ok(None);
+                };
+                (path, case_insensitive, id)
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let watched_key =
+        WatchKey::for_registration(SanitizedPath::new(&watched_path), watch_case_insensitive);
     Ok(Some(FsWatcherRegistration {
         id: registration_id,
         os_watcher: os_watcher.clone(),
+        watched_path,
+        watched_key,
     }))
 }
 

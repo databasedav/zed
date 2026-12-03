@@ -6804,6 +6804,105 @@ async fn test_single_file_worktree_deleted(cx: &mut TestAppContext) {
     );
 }
 
+#[cfg(unix)]
+#[gpui::test]
+async fn test_single_file_worktree_reloads_after_atomic_replace_and_refreshes_handle(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    let dir = TempTree::new(json!({
+        ".env": "v1=1\n",
+    }));
+    let root_dir = std::fs::canonicalize(dir.path()).unwrap();
+    let root_dir = util::paths::SanitizedPath::new(&root_dir)
+        .as_path()
+        .to_path_buf();
+    let env_path = root_dir.join(".env");
+
+    let tree = Worktree::local(
+        env_path.as_path(),
+        true,
+        RealFs::new(None, cx.executor()),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    cx.background_executor
+        .timer(Duration::from_millis(100))
+        .await;
+
+    let initial_entry = tree.read_with(cx, |tree, _| {
+        assert!(tree.is_single_file());
+        tree.entry_for_path(rel_path("")).unwrap().clone()
+    });
+    assert!(initial_entry.is_private);
+    assert_eq!(initial_entry.size, 5);
+
+    async fn wait_for_condition(
+        cx: &mut TestAppContext,
+        description: &str,
+        mut condition: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
+        let mut elapsed = Duration::ZERO;
+        let timeout = Duration::from_secs(10);
+        let poll_interval = Duration::from_millis(50);
+        while !condition(cx) {
+            assert!(elapsed < timeout, "timed out waiting for {description}");
+            cx.background_executor.timer(poll_interval).await;
+            elapsed += poll_interval;
+        }
+    }
+
+    // 1. Atomic replace (like `sed -i` or `mv tmp .env`) replaces the inode.
+    let tmp_path = root_dir.join(".env.tmp");
+    std::fs::write(&tmp_path, "v2_atomic=2\n").unwrap();
+    std::fs::rename(&tmp_path, &env_path).unwrap();
+
+    wait_for_condition(cx, "atomic replace reload", |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path(""))
+                .is_some_and(|entry| entry.size == 12 && entry.inode != initial_entry.inode)
+        })
+    })
+    .await;
+
+    tree.read_with(cx, |tree, _| {
+        let entry = tree.entry_for_path(rel_path("")).unwrap();
+        assert!(
+            entry.is_private,
+            "single-file .env must remain private after reload"
+        );
+    });
+
+    // 2. Subsequent in-place write to the new inode must also trigger reload.
+    std::fs::write(&env_path, "v3_inplace_longer=3\n").unwrap();
+    wait_for_condition(cx, "in-place write reload after atomic replace", |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path(""))
+                .is_some_and(|entry| entry.size == 20)
+        })
+    })
+    .await;
+
+    // 3. Renaming the replaced file must update the worktree root path rather
+    //    than falsely emitting Deleted from a stale `root_file_handle`.
+    let renamed_path = root_dir.join("renamed.env");
+    std::fs::rename(&env_path, &renamed_path).unwrap();
+    wait_for_condition(
+        cx,
+        "single-file rename tracking after atomic replace",
+        |cx| tree.read_with(cx, |tree, _| tree.abs_path().as_ref() == renamed_path),
+    )
+    .await;
+}
+
 #[gpui::test]
 async fn test_root_ancestor_rename_is_detected_without_fs_events(cx: &mut TestAppContext) {
     init_test(cx);
