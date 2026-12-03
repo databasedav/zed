@@ -858,22 +858,20 @@ impl DiffHunkRenderer for AgentDiffHunkRenderer {
         status: &DiffHunkStatus,
         hunk_range: Range<editor::Anchor>,
         is_created_file: bool,
-        line_height: Pixels,
         editor: &Entity<Editor>,
         _window: &mut Window,
         cx: &mut App,
-    ) -> AnyElement {
-        render_diff_hunk_controls(
+    ) -> Option<AnyElement> {
+        Some(render_diff_hunk_controls(
             row,
             status,
             hunk_range,
             is_created_file,
-            line_height,
             &self.thread,
             editor,
             self.workspace.clone(),
             cx,
-        )
+        ))
     }
 
     fn render_hunk_as_staged(&self, _status: &DiffHunkStatus, _cx: &App) -> bool {
@@ -886,33 +884,18 @@ fn render_diff_hunk_controls(
     _status: &DiffHunkStatus,
     hunk_range: Range<editor::Anchor>,
     is_created_file: bool,
-    line_height: Pixels,
     thread: &Entity<AcpThread>,
     editor: &Entity<Editor>,
     workspace: WeakEntity<Workspace>,
     cx: &mut App,
 ) -> AnyElement {
     let editor = editor.clone();
-    // Drop shadows render as a dark halo on transparent windows.
-    let opaque_window =
-        cx.theme().window_background_appearance() == gpui::WindowBackgroundAppearance::Opaque;
 
     h_flex()
-        .h(line_height)
-        .mr_0p5()
-        .gap_1()
-        .px_0p5()
-        .pb_1()
-        .border_x_1()
-        .border_b_1()
-        .border_color(cx.theme().colors().border)
-        .rounded_b_md()
-        .bg(cx.theme().colors().editor_background)
-        .gap_1()
-        .block_mouse_except_scroll()
-        .when(opaque_window, |this| this.shadow_md())
+        .gap_0p5()
         .children(vec![
             Button::new(("reject", row as u64), "Reject")
+                .size(ButtonSize::Compact)
                 .disabled(is_created_file)
                 .key_binding(
                     KeyBinding::for_action_in(&Reject, &editor.read(cx).focus_handle(cx), cx)
@@ -937,6 +920,7 @@ fn render_diff_hunk_controls(
                     }
                 }),
             Button::new(("keep", row as u64), "Keep")
+                .size(ButtonSize::Compact)
                 .key_binding(
                     KeyBinding::for_action_in(&Keep, &editor.read(cx).focus_handle(cx), cx)
                         .map(|kb| kb.size(rems_from_px(12_f32))),
@@ -964,6 +948,7 @@ fn render_diff_hunk_controls(
             |el| {
                 el.child(
                     IconButton::new(("next-hunk", row as u64), IconName::ArrowDown)
+                        .size(ButtonSize::Compact)
                         .shape(IconButtonShape::Square)
                         .icon_size(IconSize::Small)
                         // .disabled(!has_multiple_hunks)
@@ -995,6 +980,7 @@ fn render_diff_hunk_controls(
                 )
                 .child(
                     IconButton::new(("prev-hunk", row as u64), IconName::ArrowUp)
+                        .size(ButtonSize::Compact)
                         .shape(IconButtonShape::Square)
                         .icon_size(IconSize::Small)
                         // .disabled(!has_multiple_hunks)
