@@ -2191,3 +2191,144 @@ async fn test_oauth_token_for_server_reads_live_refreshes_and_loads_keychain(
         ContextServerOAuthToken::NotConfigured
     );
 }
+
+#[gpui::test]
+async fn test_logout_and_authenticating_shared_oauth_provider_transitions(cx: &mut TestAppContext) {
+    let credentials_provider = Arc::new(InMemoryCredentialsProvider::default());
+    let (_fs, project) = setup_context_server_test(cx, json!({"code.rs": ""}), vec![]).await;
+    cx.update(|cx| {
+        cx.set_global(zed_credentials_provider::ZedCredentialsProvider(
+            credentials_provider.clone(),
+        ));
+    });
+
+    let registry = cx.new(|_| ContextServerDescriptorRegistry::new());
+    let store = cx.new(|cx| {
+        ContextServerStore::test(
+            registry,
+            project.read(cx).worktree_store(),
+            Some(project.downgrade()),
+            cx,
+        )
+    });
+
+    let server_id = ContextServerId("cloudflare".into());
+    let server_url = url::Url::parse("https://mcp.cloudflare.com/mcp").expect("valid URL");
+    store.update(cx, |store, cx| {
+        store.test_insert_http_server(
+            "cloudflare",
+            server_url.as_str(),
+            collections::HashMap::default(),
+            TestHttpServerOAuth::Valid("initial-token".to_string()),
+            ContextServerStatus::Running,
+            cx,
+        );
+    });
+
+    let (shared_providers, url_providers) = store.read_with(cx, |store, _| {
+        assert_eq!(
+            store
+                .oauth_token_provider_for_server(&server_id)
+                .and_then(|provider| provider.access_token()),
+            Some("initial-token".to_string())
+        );
+        (
+            store.shared_oauth_providers(),
+            store.shared_oauth_providers_by_url(),
+        )
+    });
+    assert!(shared_providers.get(&server_id).is_some());
+    assert!(url_providers.get(&server_url).is_some());
+
+    // Logging out must immediately clear both per-store and URL-scoped shared
+    // providers even though stop_server transitions the server into Stopped.
+    store.update(cx, |store, cx| {
+        store
+            .logout_server(&server_id, cx)
+            .expect("logout_server succeeds");
+        assert!(store.oauth_token_provider_for_server(&server_id).is_none());
+    });
+    assert!(shared_providers.get(&server_id).is_none());
+    assert!(url_providers.get(&server_url).is_none());
+
+    // Entering Authenticating publishes waiters on both maps, and completing
+    // authentication wakes both immediately onto the new provider.
+    store.update(cx, |store, cx| {
+        store.test_insert_http_server(
+            "cloudflare",
+            server_url.as_str(),
+            collections::HashMap::default(),
+            TestHttpServerOAuth::None,
+            ContextServerStatus::Authenticating,
+            cx,
+        );
+    });
+    let local_rx = match shared_providers.lookup_or_subscribe(&server_id) {
+        project::context_server_store::SharedOAuthProviderLookup::Authenticating(rx) => rx,
+        _ => panic!("expected local Authenticating lookup"),
+    };
+    let url_rx = match url_providers.lookup_or_subscribe(&server_url) {
+        project::context_server_store::SharedOAuthProviderLookup::Authenticating(rx) => rx,
+        _ => panic!("expected URL Authenticating lookup"),
+    };
+
+    store.update(cx, |store, cx| {
+        store.test_insert_http_server(
+            "cloudflare",
+            server_url.as_str(),
+            collections::HashMap::default(),
+            TestHttpServerOAuth::Valid("fresh-token".to_string()),
+            ContextServerStatus::Running,
+            cx,
+        );
+    });
+    assert!(local_rx.is_closed());
+    assert!(url_rx.is_closed());
+    assert_eq!(
+        shared_providers
+            .get(&server_id)
+            .and_then(|provider| provider.access_token()),
+        Some("fresh-token".to_string())
+    );
+    assert_eq!(
+        url_providers
+            .get(&server_url)
+            .and_then(|provider| provider.access_token()),
+        Some("fresh-token".to_string())
+    );
+
+    // Cancelling or failing auth wakes parked waiters onto Unavailable immediately.
+    store.update(cx, |store, cx| {
+        store.test_insert_http_server(
+            "cloudflare",
+            server_url.as_str(),
+            collections::HashMap::default(),
+            TestHttpServerOAuth::None,
+            ContextServerStatus::Authenticating,
+            cx,
+        );
+    });
+    let cancel_rx = match shared_providers.lookup_or_subscribe(&server_id) {
+        project::context_server_store::SharedOAuthProviderLookup::Authenticating(rx) => rx,
+        _ => panic!("expected Authenticating lookup before cancel"),
+    };
+    store.update(cx, |store, cx| {
+        store.test_insert_http_server(
+            "cloudflare",
+            server_url.as_str(),
+            collections::HashMap::default(),
+            TestHttpServerOAuth::None,
+            ContextServerStatus::AuthRequired,
+            cx,
+        );
+    });
+    assert!(cancel_rx.is_closed());
+    assert!(matches!(
+        shared_providers.lookup_or_subscribe(&server_id),
+        project::context_server_store::SharedOAuthProviderLookup::Unavailable
+    ));
+    assert!(matches!(
+        url_providers.lookup_or_subscribe(&server_url),
+        project::context_server_store::SharedOAuthProviderLookup::Unavailable
+    ));
+}

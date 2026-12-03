@@ -5,20 +5,23 @@ use gpui::{App, Entity, EntityId, Global};
 use http_client::{AsyncBody, HttpClient, Request, Url, http};
 use parking_lot::{Mutex, RwLock};
 use project::context_server_store::{
-    ContextServerId, ContextServerStore, OAuthTokenProvider, SharedOAuthTokenProviders,
+    ContextServerId, ContextServerStore, OAuthTokenProvider, SharedOAuthProviderLookup,
+    SharedOAuthProvidersByUrl, SharedOAuthTokenProviders,
 };
 use rand::RngCore as _;
 use smol::net::{TcpListener, TcpStream};
 use std::net::{Ipv4Addr, TcpListener as StdTcpListener};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 use util::ResultExt as _;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 128;
 const STREAM_CHUNK_BYTES: usize = 8192;
+const DEFAULT_AUTH_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
 
 struct ProxyRoute {
     server_id: ContextServerId,
@@ -26,6 +29,7 @@ struct ProxyRoute {
     static_headers: HashMap<String, String>,
     proxy_secret: String,
     shared_providers: SharedOAuthTokenProviders,
+    url_providers: SharedOAuthProvidersByUrl,
     http_client: Arc<dyn HttpClient>,
 }
 
@@ -50,6 +54,8 @@ pub(super) struct McpOAuthProxy {
     observed_stores: Mutex<HashSet<EntityId>>,
     #[cfg(test)]
     active_connections: Arc<AtomicUsize>,
+    #[cfg(test)]
+    auth_wait_timeout_ms: Arc<AtomicU64>,
     shutdown_tx: Option<async_channel::Sender<()>>,
 }
 
@@ -74,11 +80,18 @@ impl McpOAuthProxy {
             cx.set_global(proxy);
         }
         let store_entity_id = context_server_store.entity_id();
-        let shared_providers = context_server_store.read(cx).shared_oauth_providers();
+        let (shared_providers, url_providers) = {
+            let store = context_server_store.read(cx);
+            (
+                store.shared_oauth_providers(),
+                store.shared_oauth_providers_by_url(),
+            )
+        };
         let http_client = cx.http_client();
         let registered = cx.global::<Self>().register_route(
             store_entity_id,
             shared_providers,
+            url_providers,
             server_id,
             upstream_url,
             static_headers,
@@ -116,12 +129,17 @@ impl McpOAuthProxy {
         let routes: Arc<RwLock<HashMap<String, Arc<ProxyRoute>>>> =
             Arc::new(RwLock::new(HashMap::default()));
         let active_connections = Arc::new(AtomicUsize::new(0));
+        let auth_wait_timeout_ms =
+            Arc::new(AtomicU64::new(DEFAULT_AUTH_WAIT_TIMEOUT.as_millis() as u64));
         let (shutdown_tx, shutdown_rx) = async_channel::bounded::<()>(1);
 
         let routes_for_worker = routes.clone();
         #[cfg(test)]
         let active_connections_for_struct = active_connections.clone();
         let active_connections_for_worker = active_connections;
+        #[cfg(test)]
+        let auth_wait_timeout_ms_for_struct = auth_wait_timeout_ms.clone();
+        let auth_wait_timeout_ms_for_worker = auth_wait_timeout_ms;
         thread::Builder::new()
             .name("mcp-oauth-proxy".to_string())
             .spawn(move || {
@@ -156,10 +174,19 @@ impl McpOAuthProxy {
                                 }
                                 let routes = routes_for_worker.clone();
                                 let counter = active_connections_for_worker.clone();
+                                let auth_wait_timeout_ms = auth_wait_timeout_ms_for_worker.clone();
+                                let shutdown_rx = shutdown_rx.clone();
                                 executor_for_loop
                                     .spawn(async move {
                                         let _guard = ConnectionCounterGuard(counter);
-                                        if let Err(error) = handle_connection(stream, routes).await {
+                                        if let Err(error) = handle_connection(
+                                            stream,
+                                            routes,
+                                            auth_wait_timeout_ms,
+                                            shutdown_rx,
+                                        )
+                                        .await
+                                        {
                                             log::debug!(
                                                 "Loopback MCP OAuth proxy connection ended: {error:#}"
                                             );
@@ -183,6 +210,8 @@ impl McpOAuthProxy {
             observed_stores: Mutex::new(HashSet::default()),
             #[cfg(test)]
             active_connections: active_connections_for_struct,
+            #[cfg(test)]
+            auth_wait_timeout_ms: auth_wait_timeout_ms_for_struct,
             shutdown_tx: Some(shutdown_tx),
         })
     }
@@ -191,6 +220,7 @@ impl McpOAuthProxy {
         &self,
         store_entity_id: EntityId,
         shared_providers: SharedOAuthTokenProviders,
+        url_providers: SharedOAuthProvidersByUrl,
         server_id: ContextServerId,
         upstream_url: Url,
         static_headers: HashMap<String, String>,
@@ -215,6 +245,7 @@ impl McpOAuthProxy {
                 static_headers,
                 proxy_secret: proxy_secret.clone(),
                 shared_providers,
+                url_providers,
                 http_client,
             });
             self.routes.write().insert(route_id.clone(), route);
@@ -249,6 +280,12 @@ impl McpOAuthProxy {
     #[cfg(test)]
     fn active_connections(&self) -> usize {
         self.active_connections.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn set_auth_wait_timeout(&self, timeout: Duration) {
+        self.auth_wait_timeout_ms
+            .store(timeout.as_millis() as u64, Ordering::Release);
     }
 }
 
@@ -666,6 +703,125 @@ async fn write_simple_response(
     Ok(())
 }
 
+enum ProviderWaitOutcome {
+    Ready(Arc<dyn OAuthTokenProvider>),
+    Unavailable { timed_out: bool },
+    ClientDisconnected,
+}
+
+enum After401TokenOutcome {
+    Refreshed(String),
+    Unavailable,
+    ClientDisconnected,
+}
+
+async fn wait_for_route_provider(
+    route: &ProxyRoute,
+    skip_provider: Option<&Arc<dyn OAuthTokenProvider>>,
+    stream_reader: &mut TcpStream,
+    read_buffer: &mut Vec<u8>,
+    client_wants_close: bool,
+    timeout: Duration,
+    shutdown_rx: &async_channel::Receiver<()>,
+) -> ProviderWaitOutcome {
+    let deadline = Instant::now() + timeout;
+    let mut logged_waiting = false;
+    let mut peer_probe_buffer = [0u8; 4096];
+    let mut discarded_peer_bytes = 0usize;
+
+    loop {
+        let local_lookup = match route.shared_providers.lookup_or_subscribe(&route.server_id) {
+            SharedOAuthProviderLookup::Ready(provider)
+                if skip_provider.is_some_and(|skip| Arc::ptr_eq(&provider, skip)) =>
+            {
+                SharedOAuthProviderLookup::Unavailable
+            }
+            other => other,
+        };
+
+        let rx = match local_lookup {
+            SharedOAuthProviderLookup::Ready(provider) => {
+                return ProviderWaitOutcome::Ready(provider);
+            }
+            SharedOAuthProviderLookup::Authenticating(rx) => rx,
+            SharedOAuthProviderLookup::Unavailable => {
+                match route.url_providers.lookup_or_subscribe(&route.upstream_url) {
+                    SharedOAuthProviderLookup::Ready(provider)
+                        if skip_provider.is_some_and(|skip| Arc::ptr_eq(&provider, skip)) =>
+                    {
+                        return ProviderWaitOutcome::Unavailable { timed_out: false };
+                    }
+                    SharedOAuthProviderLookup::Ready(provider) => {
+                        return ProviderWaitOutcome::Ready(provider);
+                    }
+                    SharedOAuthProviderLookup::Authenticating(rx) => rx,
+                    SharedOAuthProviderLookup::Unavailable => {
+                        return ProviderWaitOutcome::Unavailable { timed_out: false };
+                    }
+                }
+            }
+        };
+
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return ProviderWaitOutcome::Unavailable { timed_out: true };
+        };
+
+        if !logged_waiting {
+            logged_waiting = true;
+            log::info!(
+                "MCP OAuth proxy waiting up to {}s for in-progress OAuth authentication for '{}'",
+                timeout.as_secs(),
+                route.server_id
+            );
+        }
+
+        let mut state_changed = std::pin::pin!(rx.recv().fuse());
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "runs on the dedicated mcp-oauth-proxy smol::Executor thread outside GPUI's scheduler"
+        )]
+        let mut timer = std::pin::pin!(smol::Timer::after(remaining).fuse());
+        loop {
+            let can_poll_peer = if client_wants_close {
+                discarded_peer_bytes < MAX_HEADER_BYTES
+            } else {
+                read_buffer.len() < MAX_HEADER_BYTES
+            };
+            if !can_poll_peer {
+                select_biased! {
+                    _ = shutdown_rx.recv().fuse() => {
+                        return ProviderWaitOutcome::Unavailable { timed_out: false };
+                    }
+                    _ = state_changed => break,
+                    _ = timer => return ProviderWaitOutcome::Unavailable { timed_out: true },
+                }
+            }
+            select_biased! {
+                _ = shutdown_rx.recv().fuse() => {
+                    return ProviderWaitOutcome::Unavailable { timed_out: false };
+                }
+                _ = state_changed => break,
+                _ = timer => return ProviderWaitOutcome::Unavailable { timed_out: true },
+                peer_read = stream_reader.read(&mut peer_probe_buffer).fuse() => {
+                    match peer_read {
+                        Ok(0) | Err(_) => return ProviderWaitOutcome::ClientDisconnected,
+                        Ok(bytes_from_peer) => {
+                            if client_wants_close {
+                                discarded_peer_bytes =
+                                    discarded_peer_bytes.saturating_add(bytes_from_peer);
+                            } else {
+                                read_buffer.extend_from_slice(
+                                    &peer_probe_buffer[..bytes_from_peer],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn resolve_proactive_token(
     provider: &Arc<dyn OAuthTokenProvider>,
     server_id: &ContextServerId,
@@ -690,26 +846,58 @@ async fn resolve_refreshed_token_after_401(
     route: &ProxyRoute,
     previous_provider: &Arc<dyn OAuthTokenProvider>,
     failed_token: Option<&str>,
-) -> Option<String> {
-    let latest_provider = route
-        .shared_providers
-        .get(&route.server_id)
-        .unwrap_or_else(|| previous_provider.clone());
-
-    if !Arc::ptr_eq(&latest_provider, previous_provider) {
-        return resolve_proactive_token(&latest_provider, &route.server_id).await;
+    stream_reader: &mut TcpStream,
+    read_buffer: &mut Vec<u8>,
+    client_wants_close: bool,
+    auth_wait_timeout: Duration,
+    shutdown_rx: &async_channel::Receiver<()>,
+) -> After401TokenOutcome {
+    match route.shared_providers.lookup_or_subscribe(&route.server_id) {
+        SharedOAuthProviderLookup::Ready(latest_provider)
+            if !Arc::ptr_eq(&latest_provider, previous_provider) =>
+        {
+            if let Some(token) = resolve_proactive_token(&latest_provider, &route.server_id).await {
+                return After401TokenOutcome::Refreshed(token);
+            }
+        }
+        SharedOAuthProviderLookup::Ready(same_provider) => {
+            match same_provider.try_refresh_for_token(failed_token).await {
+                Ok(true) => {
+                    if let Some(token) = same_provider.access_token() {
+                        return After401TokenOutcome::Refreshed(token);
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    log::warn!(
+                        "MCP OAuth proxy 401 token refresh failed for '{}': {error:#}",
+                        route.server_id
+                    );
+                }
+            }
+        }
+        SharedOAuthProviderLookup::Authenticating(_) | SharedOAuthProviderLookup::Unavailable => {}
     }
 
-    match latest_provider.try_refresh_for_token(failed_token).await {
-        Ok(true) => latest_provider.access_token(),
-        Ok(false) => None,
-        Err(error) => {
-            log::warn!(
-                "MCP OAuth proxy 401 token refresh failed for '{}': {error:#}",
-                route.server_id
-            );
-            None
+    match wait_for_route_provider(
+        route,
+        Some(previous_provider),
+        stream_reader,
+        read_buffer,
+        client_wants_close,
+        auth_wait_timeout,
+        shutdown_rx,
+    )
+    .await
+    {
+        ProviderWaitOutcome::Ready(replacement_provider) => {
+            match resolve_proactive_token(&replacement_provider, &route.server_id).await {
+                Some(token) => After401TokenOutcome::Refreshed(token),
+                None => After401TokenOutcome::Unavailable,
+            }
         }
+        ProviderWaitOutcome::ClientDisconnected => After401TokenOutcome::ClientDisconnected,
+        ProviderWaitOutcome::Unavailable { .. } => After401TokenOutcome::Unavailable,
     }
 }
 
@@ -721,6 +909,8 @@ enum StreamReadOutcome {
 async fn handle_connection(
     stream: TcpStream,
     routes: Arc<RwLock<HashMap<String, Arc<ProxyRoute>>>>,
+    auth_wait_timeout_ms: Arc<AtomicU64>,
+    shutdown_rx: async_channel::Receiver<()>,
 ) -> Result<()> {
     stream.set_nodelay(true).log_err();
     let mut stream_reader = stream.clone();
@@ -857,6 +1047,10 @@ async fn handle_connection(
         };
 
         if !verify_bearer_secret(&head.headers, &route.proxy_secret) {
+            log::warn!(
+                "MCP OAuth proxy rejected request for '{}' due to invalid proxy bearer secret",
+                route.server_id
+            );
             write_simple_response(
                 &mut stream_writer,
                 401,
@@ -871,23 +1065,73 @@ async fn handle_connection(
             continue;
         }
 
-        let Some(provider) = route.shared_providers.get(&route.server_id) else {
-            write_simple_response(
-                &mut stream_writer,
-                401,
-                "Unauthorized",
-                "MCP server OAuth session unavailable; sign in again in Zed",
-                client_wants_close,
-            )
-            .await?;
-            if client_wants_close {
-                break;
+        let auth_wait_timeout = Duration::from_millis(auth_wait_timeout_ms.load(Ordering::Acquire));
+        let mut active_provider = match wait_for_route_provider(
+            &route,
+            None,
+            &mut stream_reader,
+            &mut read_buffer,
+            client_wants_close,
+            auth_wait_timeout,
+            &shutdown_rx,
+        )
+        .await
+        {
+            ProviderWaitOutcome::Ready(provider) => provider,
+            ProviderWaitOutcome::ClientDisconnected => break,
+            ProviderWaitOutcome::Unavailable { timed_out } => {
+                if timed_out {
+                    log::warn!(
+                        "MCP OAuth proxy timed out waiting for OAuth authentication for '{}'; returning 401",
+                        route.server_id
+                    );
+                } else {
+                    log::warn!(
+                        "MCP OAuth proxy has no active OAuth provider for '{}'; returning 401",
+                        route.server_id
+                    );
+                }
+                write_simple_response(
+                    &mut stream_writer,
+                    401,
+                    "Unauthorized",
+                    "MCP server OAuth session unavailable; sign in again in Zed",
+                    client_wants_close,
+                )
+                .await?;
+                if client_wants_close {
+                    break;
+                }
+                continue;
             }
-            continue;
         };
 
         let upstream_url = build_upstream_url(&route.upstream_url, extra_subpath, request_query);
-        let initial_token = resolve_proactive_token(&provider, &route.server_id).await;
+        let mut initial_token = resolve_proactive_token(&active_provider, &route.server_id).await;
+        if initial_token.is_none() {
+            match wait_for_route_provider(
+                &route,
+                Some(&active_provider),
+                &mut stream_reader,
+                &mut read_buffer,
+                client_wants_close,
+                auth_wait_timeout,
+                &shutdown_rx,
+            )
+            .await
+            {
+                ProviderWaitOutcome::Ready(replacement_provider) => {
+                    if let Some(token) =
+                        resolve_proactive_token(&replacement_provider, &route.server_id).await
+                    {
+                        active_provider = replacement_provider;
+                        initial_token = Some(token);
+                    }
+                }
+                ProviderWaitOutcome::ClientDisconnected => break,
+                ProviderWaitOutcome::Unavailable { .. } => {}
+            }
+        }
 
         let initial_request = build_upstream_request(
             &head.method,
@@ -922,44 +1166,68 @@ async fn handle_connection(
         };
 
         if upstream_response.status().as_u16() == 401 {
-            if let Some(refreshed_token) =
-                resolve_refreshed_token_after_401(&route, &provider, initial_token.as_deref()).await
+            match resolve_refreshed_token_after_401(
+                &route,
+                &active_provider,
+                initial_token.as_deref(),
+                &mut stream_reader,
+                &mut read_buffer,
+                client_wants_close,
+                auth_wait_timeout,
+                &shutdown_rx,
+            )
+            .await
             {
-                log::info!(
-                    "MCP OAuth proxy refreshed bearer token for '{}' after 401; retrying request",
-                    route.server_id
-                );
-                let retry_request = build_upstream_request(
-                    &head.method,
-                    &upstream_url,
-                    &route.static_headers,
-                    &head.headers,
-                    &connection_tokens,
-                    Some(&refreshed_token),
-                    body,
-                )?;
-                match route.http_client.send(retry_request).await {
-                    Ok(retry_response) => {
-                        upstream_response = retry_response;
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            "Loopback MCP OAuth proxy upstream retry failed for '{}': {error:#}",
-                            route.server_id
-                        );
-                        write_simple_response(
-                            &mut stream_writer,
-                            502,
-                            "Bad Gateway",
-                            "Upstream MCP server request failed after OAuth refresh",
-                            client_wants_close,
-                        )
-                        .await?;
-                        if client_wants_close {
-                            break;
+                After401TokenOutcome::Refreshed(refreshed_token) => {
+                    log::info!(
+                        "MCP OAuth proxy refreshed bearer token for '{}' after 401; retrying request",
+                        route.server_id
+                    );
+                    let retry_request = build_upstream_request(
+                        &head.method,
+                        &upstream_url,
+                        &route.static_headers,
+                        &head.headers,
+                        &connection_tokens,
+                        Some(&refreshed_token),
+                        body,
+                    )?;
+                    match route.http_client.send(retry_request).await {
+                        Ok(retry_response) => {
+                            if retry_response.status().as_u16() == 401 {
+                                log::warn!(
+                                    "MCP OAuth proxy upstream still returned 401 for '{}' after refreshing bearer token",
+                                    route.server_id
+                                );
+                            }
+                            upstream_response = retry_response;
                         }
-                        continue;
+                        Err(error) => {
+                            log::warn!(
+                                "Loopback MCP OAuth proxy upstream retry failed for '{}': {error:#}",
+                                route.server_id
+                            );
+                            write_simple_response(
+                                &mut stream_writer,
+                                502,
+                                "Bad Gateway",
+                                "Upstream MCP server request failed after OAuth refresh",
+                                client_wants_close,
+                            )
+                            .await?;
+                            if client_wants_close {
+                                break;
+                            }
+                            continue;
+                        }
                     }
+                }
+                After401TokenOutcome::ClientDisconnected => break,
+                After401TokenOutcome::Unavailable => {
+                    log::warn!(
+                        "MCP OAuth proxy could not refresh bearer token for '{}' after upstream 401; forwarding 401",
+                        route.server_id
+                    );
                 }
             }
         }
@@ -1991,5 +2259,337 @@ mod tests {
             assert!(proxy.route_index.lock().is_empty());
             assert!(proxy.observed_stores.lock().is_empty());
         });
+    }
+
+    #[gpui::test]
+    async fn test_proxy_waits_for_in_progress_reauth_and_fails_fast_on_cancel(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+
+        let fake_http = FakeHttpClient::create(|request| async move {
+            let auth = request
+                .headers()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .map(String::from);
+            if auth.as_deref() == Some("Bearer fresh-token-v2") {
+                Ok(Response::builder()
+                    .status(200)
+                    .body(AsyncBody::from(r#"{"reauthed":true}"#))
+                    .unwrap())
+            } else {
+                Ok(Response::builder()
+                    .status(401)
+                    .body(AsyncBody::from("Unauthorized"))
+                    .unwrap())
+            }
+        });
+        cx.update(|cx| cx.set_http_client(fake_http));
+
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let context_server_store =
+            project.read_with(cx, |project, _| project.context_server_store());
+
+        let initial_provider: Arc<dyn OAuthTokenProvider> =
+            Arc::new(RotatingTestOAuthProvider::new(Some("old-token"), vec![]));
+        context_server_store.update(cx, |store, cx| {
+            store.test_insert_http_server_with_provider(
+                "cloudflare",
+                "https://mcp.reauth-wait.example/mcp",
+                HashMap::default(),
+                Some(initial_provider),
+                ContextServerStatus::Running,
+                cx,
+            );
+        });
+
+        let (proxy_url, proxy_secret) = cx.update(|cx| {
+            McpOAuthProxy::register_for_app(
+                cx,
+                &context_server_store,
+                ContextServerId(Arc::from("cloudflare")),
+                Url::parse("https://mcp.reauth-wait.example/mcp").unwrap(),
+                HashMap::default(),
+            )
+            .expect("register loopback proxy route")
+        });
+        let port = proxy_url.port().expect("loopback port");
+        let path = proxy_url.path().to_string();
+
+        // 1. Entering Stopped (e.g. after logout) immediately stops serving the old token.
+        context_server_store.update(cx, |store, cx| {
+            store
+                .stop_server(&ContextServerId(Arc::from("cloudflare")), cx)
+                .expect("stop_server succeeds");
+        });
+        let raw_request = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {proxy_secret}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        let (stopped_status, _, _) = send_raw_http_request(port, raw_request.as_bytes());
+        assert_eq!(stopped_status, 401);
+
+        // 2. While Authenticating, an incoming request parks until the browser OAuth flow
+        //    finishes and then succeeds transparently with the fresh provider.
+        context_server_store.update(cx, |store, cx| {
+            store.test_insert_http_server_with_provider(
+                "cloudflare",
+                "https://mcp.reauth-wait.example/mcp",
+                HashMap::default(),
+                None,
+                ContextServerStatus::Authenticating,
+                cx,
+            );
+        });
+
+        let request_for_thread = raw_request.clone();
+        let in_flight =
+            thread::spawn(move || send_raw_http_request(port, request_for_thread.as_bytes()));
+
+        // Wait briefly for the proxy thread to accept and park the connection.
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_deadline {
+            let active = cx.read(|cx| cx.global::<McpOAuthProxy>().active_connections());
+            if active >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !in_flight.is_finished(),
+            "request should wait while OAuth authentication is in progress"
+        );
+
+        let fresh_provider: Arc<dyn OAuthTokenProvider> = Arc::new(RotatingTestOAuthProvider::new(
+            Some("fresh-token-v2"),
+            vec![],
+        ));
+        context_server_store.update(cx, |store, cx| {
+            store.test_insert_http_server_with_provider(
+                "cloudflare",
+                "https://mcp.reauth-wait.example/mcp",
+                HashMap::default(),
+                Some(fresh_provider),
+                ContextServerStatus::Running,
+                cx,
+            );
+        });
+
+        let (reauthed_status, _, reauthed_body) = in_flight
+            .join()
+            .expect("in-flight request thread completes");
+        assert_eq!(reauthed_status, 200);
+        assert!(reauthed_body.contains(r#""reauthed":true"#));
+
+        // 3. If Authenticating fails or is cancelled (transitioning to AuthRequired),
+        //    parked requests wake and return 401 immediately without waiting for the timeout.
+        cx.read(|cx| {
+            cx.global::<McpOAuthProxy>()
+                .set_auth_wait_timeout(Duration::from_secs(30));
+        });
+        context_server_store.update(cx, |store, cx| {
+            store.test_insert_http_server_with_provider(
+                "cloudflare",
+                "https://mcp.reauth-wait.example/mcp",
+                HashMap::default(),
+                None,
+                ContextServerStatus::Authenticating,
+                cx,
+            );
+        });
+
+        let cancel_started = Instant::now();
+        let request_for_cancel = raw_request;
+        let cancel_flight =
+            thread::spawn(move || send_raw_http_request(port, request_for_cancel.as_bytes()));
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_deadline {
+            let active = cx.read(|cx| cx.global::<McpOAuthProxy>().active_connections());
+            if active >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        context_server_store.update(cx, |store, cx| {
+            store.test_insert_http_server_with_provider(
+                "cloudflare",
+                "https://mcp.reauth-wait.example/mcp",
+                HashMap::default(),
+                None,
+                ContextServerStatus::AuthRequired,
+                cx,
+            );
+        });
+
+        let (cancel_status, _, _) = cancel_flight.join().expect("cancel request completes");
+        assert_eq!(cancel_status, 401);
+        assert!(
+            cancel_started.elapsed() < Duration::from_secs(5),
+            "expected prompt 401 on auth cancel instead of waiting for 30s timeout"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_proxy_recovers_via_cross_window_url_oauth_sync(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+
+        let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen_auth_for_client = seen_auth.clone();
+        let fake_http = FakeHttpClient::create(move |request| {
+            let seen_auth = seen_auth_for_client.clone();
+            async move {
+                let auth = request
+                    .headers()
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    .map(String::from);
+                seen_auth.lock().push(auth.clone());
+                match auth.as_deref() {
+                    Some("Bearer token-window-a") => Ok(Response::builder()
+                        .status(200)
+                        .body(AsyncBody::from(r#"{"window":"a1"}"#))
+                        .unwrap()),
+                    Some("Bearer token-window-a-v2") => Ok(Response::builder()
+                        .status(200)
+                        .body(AsyncBody::from(r#"{"window":"a2"}"#))
+                        .unwrap()),
+                    _ => Ok(Response::builder()
+                        .status(401)
+                        .body(AsyncBody::from("Unauthorized"))
+                        .unwrap()),
+                }
+            }
+        });
+        cx.update(|cx| cx.set_http_client(fake_http));
+
+        let fs = fs::FakeFs::new(cx.executor());
+        let project_a = Project::test(fs.clone(), [], cx).await;
+        let project_b = Project::test(fs, [], cx).await;
+        let store_a = project_a.read_with(cx, |project, _| project.context_server_store());
+        let store_b = project_b.read_with(cx, |project, _| project.context_server_store());
+
+        // Window B holds a revoked token while Window A has already re-authenticated
+        // the same canonical MCP URL.
+        let stale_provider_b: Arc<dyn OAuthTokenProvider> = Arc::new(
+            RotatingTestOAuthProvider::new(Some("token-stale-b"), vec![]),
+        );
+        store_b.update(cx, |store, cx| {
+            store.test_insert_http_server_with_provider(
+                "cloudflare",
+                "https://mcp.shared-window.example/mcp/",
+                HashMap::default(),
+                Some(stale_provider_b),
+                ContextServerStatus::Running,
+                cx,
+            );
+        });
+
+        let fresh_provider_a: Arc<dyn OAuthTokenProvider> = Arc::new(
+            RotatingTestOAuthProvider::new(Some("token-window-a"), vec![]),
+        );
+        store_a.update(cx, |store, cx| {
+            store.test_insert_http_server_with_provider(
+                "cloudflare",
+                "https://mcp.shared-window.example/mcp",
+                HashMap::default(),
+                Some(fresh_provider_a),
+                ContextServerStatus::Running,
+                cx,
+            );
+        });
+
+        let (proxy_url_b, proxy_secret_b) = cx.update(|cx| {
+            McpOAuthProxy::register_for_app(
+                cx,
+                &store_b,
+                ContextServerId(Arc::from("cloudflare")),
+                Url::parse("https://mcp.shared-window.example/mcp/").unwrap(),
+                HashMap::default(),
+            )
+            .expect("register proxy for store B")
+        });
+        let port = proxy_url_b.port().expect("loopback port");
+        let path = proxy_url_b.path().to_string();
+        let raw_request = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {proxy_secret_b}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+
+        let (status_one, _, body_one) = send_raw_http_request(port, raw_request.as_bytes());
+        assert_eq!(status_one, 200);
+        assert!(body_one.contains(r#""window":"a1""#));
+        assert_eq!(
+            seen_auth.lock().clone(),
+            vec![
+                Some("Bearer token-stale-b".to_string()),
+                Some("Bearer token-window-a".to_string()),
+            ]
+        );
+
+        // Next: Window B transitions to AuthRequired while Window A starts interactive
+        // OAuth (Authenticating) -> Window B's proxy waits for Window A and succeeds.
+        store_b.update(cx, |store, cx| {
+            store.test_insert_http_server_with_provider(
+                "cloudflare",
+                "https://mcp.shared-window.example/mcp/",
+                HashMap::default(),
+                None,
+                ContextServerStatus::AuthRequired,
+                cx,
+            );
+        });
+        store_a.update(cx, |store, cx| {
+            store.test_insert_http_server_with_provider(
+                "cloudflare",
+                "https://mcp.shared-window.example/mcp",
+                HashMap::default(),
+                None,
+                ContextServerStatus::Authenticating,
+                cx,
+            );
+        });
+
+        let request_for_thread = raw_request;
+        let in_flight =
+            thread::spawn(move || send_raw_http_request(port, request_for_thread.as_bytes()));
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_deadline {
+            let active = cx.read(|cx| cx.global::<McpOAuthProxy>().active_connections());
+            if active >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !in_flight.is_finished(),
+            "Window B proxy should wait while Window A is authenticating the same URL"
+        );
+
+        let fresh_provider_a2: Arc<dyn OAuthTokenProvider> = Arc::new(
+            RotatingTestOAuthProvider::new(Some("token-window-a-v2"), vec![]),
+        );
+        store_a.update(cx, |store, cx| {
+            store.test_insert_http_server_with_provider(
+                "cloudflare",
+                "https://mcp.shared-window.example/mcp",
+                HashMap::default(),
+                Some(fresh_provider_a2),
+                ContextServerStatus::Running,
+                cx,
+            );
+        });
+
+        let (status_two, _, body_two) = in_flight.join().expect("cross-window wait completes");
+        assert_eq!(status_two, 200);
+        assert!(body_two.contains(r#""window":"a2""#));
     }
 }
