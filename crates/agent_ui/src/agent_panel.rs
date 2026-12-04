@@ -61,7 +61,7 @@ use crate::{
 };
 use agent_settings::AgentSettings;
 use ai_onboarding::AgentPanelOnboarding;
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Result, anyhow};
 #[cfg(feature = "audio")]
 use audio::{Audio, Sound};
 use chrono::{DateTime, Utc};
@@ -1808,6 +1808,14 @@ impl AgentPanel {
         }
     }
 
+    pub(crate) fn project(&self) -> &Entity<Project> {
+        &self.project
+    }
+
+    pub(crate) fn workspace(&self) -> WeakEntity<Workspace> {
+        self.workspace.clone()
+    }
+
     fn should_restore_agent(&self, agent: &Agent, cx: &App) -> bool {
         let Agent::Custom { id } = agent else {
             return true;
@@ -3406,6 +3414,17 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ThreadId {
+        self.create_thread_with_options_and_view(options, source, window, cx)
+            .0
+    }
+
+    pub(crate) fn create_thread_with_options_and_view(
+        &mut self,
+        options: CreateThreadOptions,
+        source: AgentThreadSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (ThreadId, Entity<ConversationView>) {
         let (agent, override_used) = if self.project.read(cx).is_via_collab() {
             (Agent::NativeAgent, false)
         } else if let Some(override_agent) = options.agent {
@@ -3434,8 +3453,9 @@ impl AgentPanel {
             self.set_selected_agent_and_persist(original, cx);
         }
         let thread_id = thread.conversation_view.read(cx).thread_id;
+        let conversation_view = thread.conversation_view.clone();
         self.insert_retained_thread(thread_id, thread.conversation_view, cx);
-        thread_id
+        (thread_id, conversation_view)
     }
 
     pub fn active_thread_id(&self, cx: &App) -> Option<ThreadId> {
@@ -5079,176 +5099,14 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
     ) -> Task<Result<agent::SiblingThreadInfo>> {
         let panel = self.panel.clone();
         let window = self.window;
-        cx.spawn(async move |cx| {
-            let agent_choice = match request.agent_id.as_deref() {
-                None => None,
-                Some(id) if id == agent::ZED_AGENT_ID.as_ref() => Some(Agent::NativeAgent),
-                Some(id) => {
-                    // Reject unknown agent ids up front so the model gets a
-                    // structured error pointing at `list_agents_and_models`,
-                    // rather than a thread that silently fails to launch in
-                    // the user's sidebar.
-                    let known = panel
-                        .read_with(cx, |panel, cx| {
-                            let store = panel.project.read(cx).agent_server_store().clone();
-                            store
-                                .read(cx)
-                                .external_agents()
-                                .any(|known_id| known_id.0.as_ref() == id)
-                        })
-                        .unwrap_or(false);
-                    if !known {
-                        return Err(anyhow!(
-                            "Unknown agent id {id:?}. Call `list_agents_and_models` \
-                             to see the agents available for `create_thread`."
-                        ));
-                    }
-                    Some(Agent::Custom {
-                        id: project::AgentId(id.to_string().into()),
-                    })
-                }
-            };
-
-            let initial_content = AgentInitialContent::ContentBlock {
-                blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
-                    request.prompt.clone(),
-                ))],
-                auto_submit: true,
-            };
-
-            let title: SharedString = request.title.clone();
-            let options = CreateThreadOptions {
-                title: Some(title.clone()),
-                initial_content: Some(initial_content),
-                agent: agent_choice.clone(),
-                model: request.model.clone(),
-                work_dirs: None,
-            };
-
-            // If the caller asked for a fresh worktree, open a new workspace
-            // backed by a linked git worktree of each git repo in the parent
-            // project — the same flow the user gets when they pick "Create
-            // worktree" from the worktree picker. The sibling thread is then
-            // created inside the new workspace's agent panel, so it lives
-            // alongside any threads the user would create there manually.
-            let mut worktree_warning: Option<String> = None;
-            let target_panel = if request.use_new_worktree {
-                let workspace = panel.read_with(cx, |panel, _cx| panel.workspace.clone())?;
-                let workspace = workspace
-                    .upgrade()
-                    .ok_or_else(|| anyhow!("Source workspace is no longer available"))?;
-                // The branch target follows the existing UI semantics: when
-                // `base_ref` is set, treat it as the ref to base off of
-                // (resolved like `git switch --detach <ref>`); otherwise base
-                // off the current HEAD. Either way the new worktrees are in
-                // detached HEAD state — the agent can attach to a branch via
-                // git afterwards.
-                let branch_target = match request.base_ref.as_ref() {
-                    Some(ref_name) => zed_actions::NewWorktreeBranchTarget::ExistingBranch {
-                        name: ref_name.clone(),
-                    },
-                    None => zed_actions::NewWorktreeBranchTarget::CurrentBranch,
-                };
-                let action = zed_actions::CreateWorktree {
-                    worktree_name: request.worktree_name.clone(),
-                    branch_target,
-                };
-                let creation = window.update(cx, |_root, window, cx| {
-                    workspace.update(cx, |workspace, cx| {
-                        git_ui_core::worktree_service::create_worktree_workspace(
-                            workspace, &action, window, None, cx,
-                        )
-                    })
-                })?;
-                let created = creation
-                    .await
-                    .context("failed to create worktree workspace")?;
-                // The creation flow tells us when the project had multiple
-                // worktrees of the same underlying repo, which it consolidates
-                // into one new worktree — flag it so the calling agent knows
-                // the result may not reflect every source worktree's state.
-                if created.consolidated_worktrees {
-                    worktree_warning = Some(
-                        "The project contained multiple worktrees backed by the same git \
-                         repository, so they were consolidated into a single new worktree. \
-                         The new thread's worktree is based on one of them and may not \
-                         reflect the exact state of the others."
-                            .to_string(),
-                    );
-                }
-                // Locate the agent panel on the new workspace. We rely on
-                // the panel having registered by the time
-                // `create_worktree_workspace` returns — `open_worktree_workspace`
-                // explicitly awaits `take_panels_task` and the initial scan.
-                created
-                    .workspace
-                    .read_with(cx, |workspace, cx| workspace.panel::<AgentPanel>(cx))
-                    .ok_or_else(|| anyhow!("new workspace did not register an agent panel"))?
-                    .downgrade()
-            } else {
-                panel.clone()
-            };
-            // Both the source panel and any newly-opened worktree workspace
-            // live in the same OS window (the new workspace is a tab on the
-            // existing MultiWorkspace), so the original window handle is
-            // still the right context for the `create_thread_with_options`
-            // call regardless of which panel ends up the target.
-            let target_window = window;
-
-            // We deliberately don't wait for the new thread's session to
-            // become available here: there are currently no agent tools that
-            // operate on sibling threads by session ID, so requiring one would
-            // just introduce a race for no benefit.
-            let resolved_agent_id = target_window.update(cx, |_root, window, cx| {
-                target_panel.update(cx, |panel, cx| {
-                    panel.create_thread_with_options(
-                        options,
-                        AgentThreadSource::AgentPanel,
-                        window,
-                        cx,
-                    );
-                    let resolved_agent = agent_choice
-                        .clone()
-                        .unwrap_or_else(|| panel.selected_agent.clone());
-                    resolved_agent.id()
-                })
-            })??;
-
-            Ok(agent::SiblingThreadInfo {
-                title,
-                agent_id: resolved_agent_id.0.to_string(),
-                model: request.model,
-                warning: worktree_warning,
-            })
+        cx.update(|cx| {
+            crate::thread_control_plane::create_thread(None, Some((panel, window)), request, cx)
         })
     }
 
     fn list_available_agents(&self, cx: &mut App) -> Result<agent::AvailableAgents> {
-        let panel = self
-            .panel
-            .upgrade()
-            .ok_or_else(|| anyhow!("Agent panel is no longer available"))?;
-
-        let mut agents = vec![agent::available_native_agent(cx)];
-
-        let project = panel.read(cx).project.clone();
-        let agent_server_store = project.read(cx).agent_server_store().clone();
-        let store = agent_server_store.read(cx);
-        for agent_id in store.external_agents() {
-            let display = store
-                .agent_display_name(agent_id)
-                .unwrap_or_else(|| agent_id.0.clone());
-            agents.push(agent::AvailableAgent {
-                id: agent_id.0.to_string(),
-                name: display,
-                is_native: false,
-                // External agents pick their own models dynamically; we don't
-                // try to enumerate them ahead of time.
-                models: Vec::new(),
-            });
-        }
-
-        Ok(agent::AvailableAgents { agents })
+        let panel = self.panel.upgrade();
+        Ok(crate::thread_control_plane::list_available_agents_with_fallback(panel.as_ref(), cx))
     }
 }
 

@@ -26208,6 +26208,33 @@ pub(crate) mod tests {
                 cx,
             );
 
+            let mut create_call = acp_v1::ToolCall::new("create-thread-1", "Create thread: Beta Audit")
+                .kind(acp_v1::ToolKind::Other)
+                .status(acp_v1::ToolCallStatus::Completed)
+                .raw_input(serde_json::json!({
+                    "title": "Beta Audit",
+                    "prompt": "Audit beta crate tests",
+                    "agent": "zed",
+                    "model": "anthropic/claude-sonnet-4",
+                    "use_new_worktree": true,
+                }))
+                .raw_output(serde_json::json!({
+                    "thread_id": "new-thread-42",
+                    "title": "Beta Audit",
+                    "agent_id": "zed",
+                    "agent_label": "Zed Agent",
+                    "model": "anthropic/claude-sonnet-4",
+                    "workspace_paths": ["/home/user/beta"],
+                    "link": "zed:///agent/thread/new-thread-42?name=Beta+Audit",
+                    "activated": false,
+                }));
+            create_call.meta = Some(acp_thread::meta_with_tool_name("create_thread"));
+            connection.send_update(
+                root_session_id.clone(),
+                acp_v1::SessionUpdate::ToolCall(create_call),
+                cx,
+            );
+
             let mut thread_msg_chunk = acp_v1::ContentChunk::new(
                 "<thread_message from_thread_id=\"peer-thread-9\" from_title=\"Release Build Thread\" from_agent=\"Zed Agent\" hop=\"1\" max_hops=\"4\">\nBuild is green.\n</thread_message>"
                     .into(),
@@ -26283,11 +26310,16 @@ pub(crate) mod tests {
             "outgoing message_thread call should render as an inline agent message card",
         );
         assert!(
-            cx.debug_bounds("agent-message-user-3").is_some(),
-            "incoming peer thread message should render as an inline agent message card",
+            cx.debug_bounds("agent-message-tool-create-thread-1")
+                .is_some(),
+            "outgoing create_thread call should render as an inline agent message card",
         );
         assert!(
             cx.debug_bounds("agent-message-user-4").is_some(),
+            "incoming peer thread message should render as an inline agent message card",
+        );
+        assert!(
+            cx.debug_bounds("agent-message-user-5").is_some(),
             "incoming subagent result should render as a separate inline agent message card (not merged with peer message)",
         );
 
@@ -26315,11 +26347,16 @@ pub(crate) mod tests {
             "expanded shelf should include outgoing peer thread message row",
         );
         assert!(
-            cx.debug_bounds("agent-message-row-user-3").is_some(),
-            "expanded shelf should include incoming peer thread message row",
+            cx.debug_bounds("agent-message-row-tool-create-thread-1")
+                .is_some(),
+            "expanded shelf should include outgoing create_thread row",
         );
         assert!(
             cx.debug_bounds("agent-message-row-user-4").is_some(),
+            "expanded shelf should include incoming peer thread message row",
+        );
+        assert!(
+            cx.debug_bounds("agent-message-row-user-5").is_some(),
             "expanded shelf should include incoming subagent result row",
         );
     }

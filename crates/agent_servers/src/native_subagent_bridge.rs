@@ -162,10 +162,43 @@ pub struct NativeMessageThreadRequest {
     pub open_if_closed: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeAvailableAgentInfo {
+    pub id: String,
+    pub name: String,
+    pub is_native: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeCreateThreadRequest {
+    pub title: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub workspace_query: Option<String>,
+    #[serde(default)]
+    pub use_new_worktree: bool,
+    #[serde(default)]
+    pub worktree_name: Option<String>,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub activate: bool,
+}
+
 /// Bridge installed by `agent_ui` so external ACP connections can delegate subagents
 /// and thread-history queries to Zed's native `NativeAgent`.
 pub trait NativeSubagentBridge: 'static {
     fn list_models(&self, cx: &mut App) -> Vec<NativeSubagentModelInfo>;
+
+    fn list_available_agents(&self, _cx: &mut App) -> Vec<NativeAvailableAgentInfo> {
+        Vec::new()
+    }
 
     fn spawn_or_follow_up(
         &self,
@@ -206,6 +239,17 @@ pub trait NativeSubagentBridge: 'static {
     ) -> Task<Result<String>> {
         Task::ready(Err(anyhow::anyhow!(
             "Cross-thread messaging is not supported by this bridge"
+        )))
+    }
+
+    fn create_thread(
+        &self,
+        _caller_acp_thread: Option<Entity<AcpThread>>,
+        _request: NativeCreateThreadRequest,
+        _cx: &mut App,
+    ) -> Task<Result<String>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "Creating new threads is not supported by this bridge"
         )))
     }
 

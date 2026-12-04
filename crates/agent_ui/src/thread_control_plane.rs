@@ -6,22 +6,23 @@ use std::time::{Duration, Instant};
 
 use acp_thread::{AcpThread, AcpThreadEvent, ThreadStatus};
 use agent::{
-    CrossThreadDeliveryMode, DEFAULT_MAX_CROSS_THREAD_HOPS, ListOpenThreadsToolInput,
-    ListOpenThreadsToolOutput, MessageThreadToolInput, MessageThreadToolOutput, OpenThreadSummary,
-    OpenWindowSummary, OpenWorkspaceSummary, ThreadControlPlaneHost,
+    AvailableAgent, AvailableAgents, CrossThreadDeliveryMode, DEFAULT_MAX_CROSS_THREAD_HOPS,
+    ListOpenThreadsToolInput, ListOpenThreadsToolOutput, MessageThreadToolInput,
+    MessageThreadToolOutput, OpenThreadSummary, OpenWindowSummary, OpenWorkspaceSummary,
+    SiblingThreadInfo, SiblingThreadRequest, ThreadControlPlaneHost,
 };
 use agent_client_protocol::v2::schema as acp_v2;
-use anyhow::Result;
+use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Utc};
-use gpui::{AnyWindowHandle, App, Entity, SharedString, Task, Window, WindowHandle};
+use gpui::{AnyWindowHandle, App, Entity, SharedString, Task, WeakEntity, Window, WindowHandle};
 use url::Url;
 use util::ResultExt as _;
 use workspace::{MultiWorkspace, PathList, Workspace};
 
-use crate::agent_panel::AgentPanel;
+use crate::agent_panel::{AgentPanel, CreateThreadOptions};
 use crate::conversation_view::{ConversationView, ThreadView};
 use crate::thread_metadata_store::{ThreadId, ThreadMetadata, ThreadMetadataStore};
-use crate::{Agent, AgentThreadSource, DEFAULT_THREAD_TITLE};
+use crate::{Agent, AgentInitialContent, AgentThreadSource, DEFAULT_THREAD_TITLE};
 
 const DEFAULT_LIST_LIMIT: usize = 50;
 const MAX_LIST_LIMIT: usize = 200;
@@ -98,6 +99,19 @@ impl ThreadControlPlaneHost for AgentUiThreadControlPlaneHost {
         cx: &mut App,
     ) -> Task<Result<MessageThreadToolOutput>> {
         message_thread(caller_session_id, input, cx)
+    }
+
+    fn create_thread(
+        &self,
+        caller_session_id: Option<acp_v2::SessionId>,
+        request: SiblingThreadRequest,
+        cx: &mut App,
+    ) -> Task<Result<SiblingThreadInfo>> {
+        create_thread(caller_session_id, None, request, cx)
+    }
+
+    fn list_available_agents(&self, cx: &mut App) -> Result<AvailableAgents> {
+        Ok(list_available_agents(cx))
     }
 }
 
@@ -740,6 +754,431 @@ pub(crate) fn list_open_threads(
         windows,
         threads,
     }))
+}
+
+pub(crate) fn list_available_agents(cx: &App) -> AvailableAgents {
+    list_available_agents_with_fallback(None, cx)
+}
+
+pub(crate) fn list_available_agents_with_fallback(
+    fallback_panel: Option<&Entity<AgentPanel>>,
+    cx: &App,
+) -> AvailableAgents {
+    let mut agents = vec![agent::available_native_agent(cx)];
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    seen_ids.insert(agent::ZED_AGENT_ID.to_string());
+
+    let (_windows, workspace_targets, _open_records) = snapshot_open_state(cx);
+    let mut panels: Vec<Entity<AgentPanel>> = workspace_targets
+        .into_iter()
+        .map(|target| target.panel)
+        .collect();
+    if let Some(panel) = fallback_panel {
+        if !panels
+            .iter()
+            .any(|existing| existing.entity_id() == panel.entity_id())
+        {
+            panels.push(panel.clone());
+        }
+    }
+
+    for panel in panels {
+        let agent_server_store = panel
+            .read(cx)
+            .project()
+            .read(cx)
+            .agent_server_store()
+            .clone();
+        let store = agent_server_store.read(cx);
+        for agent_id in store.external_agents() {
+            let id_str = agent_id.0.to_string();
+            if !seen_ids.insert(id_str.clone()) {
+                continue;
+            }
+            let display = store
+                .agent_display_name(agent_id)
+                .unwrap_or_else(|| agent_id.0.clone());
+            agents.push(AvailableAgent {
+                id: id_str,
+                name: display,
+                is_native: false,
+                models: Vec::new(),
+            });
+        }
+    }
+
+    AvailableAgents { agents }
+}
+
+fn workspace_paths_for_workspace(workspace: &Entity<Workspace>, cx: &App) -> Vec<String> {
+    workspace
+        .read(cx)
+        .project()
+        .read(cx)
+        .visible_worktrees(cx)
+        .map(|worktree| worktree.read(cx).abs_path().to_string_lossy().into_owned())
+        .collect()
+}
+
+fn resolve_agent_choice(
+    raw_agent_id: Option<&str>,
+    panel: &Entity<AgentPanel>,
+    cx: &App,
+) -> Result<Option<Agent>> {
+    let Some(raw_id) = raw_agent_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+
+    if raw_id.eq_ignore_ascii_case(agent::ZED_AGENT_ID.as_ref())
+        || raw_id.eq_ignore_ascii_case("zed")
+        || raw_id.eq_ignore_ascii_case("zed_native")
+        || raw_id.eq_ignore_ascii_case("zed agent")
+    {
+        return Ok(Some(Agent::NativeAgent));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    if raw_id.eq_ignore_ascii_case("stub") || raw_id.eq_ignore_ascii_case("stub agent") {
+        return Ok(Some(Agent::Stub));
+    }
+
+    let agent_server_store = panel
+        .read(cx)
+        .project()
+        .read(cx)
+        .agent_server_store()
+        .clone();
+    let store = agent_server_store.read(cx);
+
+    let mut exact_match: Option<project::AgentId> = None;
+    let mut ci_id_match: Option<project::AgentId> = None;
+    let mut display_matches: Vec<project::AgentId> = Vec::new();
+    let mut available_ids: Vec<String> = vec![agent::ZED_AGENT_ID.to_string()];
+
+    for known_id in store.external_agents() {
+        available_ids.push(known_id.0.to_string());
+        if known_id.0.as_ref() == raw_id {
+            exact_match = Some(known_id.clone());
+            break;
+        }
+        if ci_id_match.is_none() && known_id.0.as_ref().eq_ignore_ascii_case(raw_id) {
+            ci_id_match = Some(known_id.clone());
+        }
+        if let Some(display) = store.agent_display_name(known_id)
+            && display.as_ref().eq_ignore_ascii_case(raw_id)
+        {
+            display_matches.push(known_id.clone());
+        }
+    }
+
+    if let Some(id) = exact_match.or(ci_id_match) {
+        return Ok(Some(Agent::Custom { id }));
+    }
+    if display_matches.len() == 1 {
+        if let Some(id) = display_matches.into_iter().next() {
+            return Ok(Some(Agent::Custom { id }));
+        }
+    }
+
+    available_ids.sort();
+    available_ids.dedup();
+    Err(anyhow!(
+        "Unknown agent id {raw_id:?}. Available agents: {}. Call `list_agents_and_models` \
+         to see the agents available for `create_thread`.",
+        available_ids.join(", ")
+    ))
+}
+
+fn agent_display_label(agent: &Agent, panel: &Entity<AgentPanel>, cx: &App) -> String {
+    match agent {
+        Agent::NativeAgent => "Zed Agent".to_string(),
+        Agent::Custom { id } => panel
+            .read(cx)
+            .project()
+            .read(cx)
+            .agent_server_store()
+            .read(cx)
+            .agent_display_name(id)
+            .map(|name| name.to_string())
+            .unwrap_or_else(|| agent.label().to_string()),
+        #[cfg(any(test, feature = "test-support"))]
+        Agent::Stub => agent.label().to_string(),
+    }
+}
+
+pub(crate) fn create_thread(
+    caller_session_id: Option<acp_v2::SessionId>,
+    default_panel: Option<(WeakEntity<AgentPanel>, AnyWindowHandle)>,
+    request: SiblingThreadRequest,
+    cx: &mut App,
+) -> Task<Result<SiblingThreadInfo>> {
+    if request.prompt.trim().is_empty() {
+        return Task::ready(Err(anyhow!("prompt must not be empty")));
+    }
+
+    let (_windows, workspace_targets, open_records) = snapshot_open_state(cx);
+
+    let resolved_target: Result<(
+        AnyWindowHandle,
+        Option<Entity<Workspace>>,
+        Entity<AgentPanel>,
+        Vec<String>,
+    )> = if let Some(workspace_query) = request
+        .workspace_query
+        .as_deref()
+        .map(str::trim)
+        .filter(|query| !query.is_empty())
+    {
+        let needle = workspace_query.to_lowercase();
+        let matched = workspace_targets
+            .iter()
+            .filter(|target| {
+                target
+                    .workspace_paths
+                    .iter()
+                    .any(|path| path.to_lowercase().contains(&needle))
+            })
+            .max_by_key(|target| {
+                let exact_leaf = target.workspace_paths.iter().any(|path| {
+                    path.trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|leaf| leaf.eq_ignore_ascii_case(workspace_query))
+                });
+                (
+                    usize::from(exact_leaf),
+                    usize::from(target.is_active_window),
+                    usize::from(target.is_active_workspace),
+                    std::cmp::Reverse(target.window_index),
+                )
+            });
+
+        if let Some(target) = matched {
+            Ok((
+                target.window_handle.into(),
+                Some(target.workspace.clone()),
+                target.panel.clone(),
+                target.workspace_paths.clone(),
+            ))
+        } else {
+            let mut open_paths: Vec<String> = workspace_targets
+                .iter()
+                .flat_map(|target| target.workspace_paths.iter().cloned())
+                .collect();
+            open_paths.sort();
+            open_paths.dedup();
+            let open_desc = if open_paths.is_empty() {
+                "none".to_string()
+            } else {
+                open_paths.join(", ")
+            };
+            Err(anyhow!(
+                "No open Zed workspace matched workspace_query {workspace_query:?}. \
+                 Open workspaces: {open_desc}"
+            ))
+        }
+    } else if let Some(caller_record) = caller_session_id.as_ref().and_then(|caller_sid| {
+        open_records
+            .iter()
+            .find(|record| record.matches_caller_session(caller_sid))
+    }) {
+        Ok((
+            caller_record.window_handle.into(),
+            Some(caller_record.workspace.clone()),
+            caller_record.panel.clone(),
+            caller_record.workspace_paths.clone(),
+        ))
+    } else if let Some((weak_panel, window_handle)) = default_panel {
+        if let Some(panel) = weak_panel.upgrade() {
+            if let Some(target) = workspace_targets
+                .iter()
+                .find(|target| target.panel.entity_id() == panel.entity_id())
+            {
+                Ok((
+                    target.window_handle.into(),
+                    Some(target.workspace.clone()),
+                    target.panel.clone(),
+                    target.workspace_paths.clone(),
+                ))
+            } else {
+                let workspace = panel.read(cx).workspace().upgrade();
+                let workspace_paths = workspace
+                    .as_ref()
+                    .map(|ws| workspace_paths_for_workspace(ws, cx))
+                    .unwrap_or_default();
+                Ok((window_handle, workspace, panel, workspace_paths))
+            }
+        } else {
+            Err(anyhow!("Agent panel is no longer available"))
+        }
+    } else if let Some(target) = pick_best_workspace_target(&workspace_targets, None, None) {
+        Ok((
+            target.window_handle.into(),
+            Some(target.workspace.clone()),
+            target.panel.clone(),
+            target.workspace_paths.clone(),
+        ))
+    } else {
+        Err(anyhow!(
+            "No open Zed window with an Agent Panel is available to host a new thread."
+        ))
+    };
+
+    let (target_window, target_workspace, target_panel, target_workspace_paths) =
+        match resolved_target {
+            Ok(target) => target,
+            Err(error) => return Task::ready(Err(error)),
+        };
+
+    let agent_choice = match resolve_agent_choice(request.agent_id.as_deref(), &target_panel, cx) {
+        Ok(choice) => choice,
+        Err(error) => return Task::ready(Err(error)),
+    };
+
+    let display_title: SharedString = if request.title.trim().is_empty() {
+        DEFAULT_THREAD_TITLE.into()
+    } else {
+        request.title.trim().to_string().into()
+    };
+
+    cx.spawn(async move |cx| {
+        let initial_content = AgentInitialContent::ContentBlock {
+            blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                request.prompt.clone(),
+            ))],
+            auto_submit: true,
+        };
+
+        let options = CreateThreadOptions {
+            title: Some(display_title.clone()),
+            initial_content: Some(initial_content),
+            agent: agent_choice.clone(),
+            model: request.model.clone(),
+            work_dirs: None,
+        };
+
+        let mut worktree_warning: Option<String> = None;
+        let (final_workspace, final_panel, final_workspace_paths) = if request.use_new_worktree {
+            let workspace = target_workspace
+                .ok_or_else(|| anyhow!("Source workspace is no longer available"))?;
+            let branch_target = match request.base_ref.as_ref() {
+                Some(ref_name) => zed_actions::NewWorktreeBranchTarget::ExistingBranch {
+                    name: ref_name.clone(),
+                },
+                None => zed_actions::NewWorktreeBranchTarget::CurrentBranch,
+            };
+            let action = zed_actions::CreateWorktree {
+                worktree_name: request.worktree_name.clone(),
+                branch_target,
+            };
+            let creation = target_window.update(cx, |_root, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    git_ui_core::worktree_service::create_worktree_workspace(
+                        workspace, &action, window, None, cx,
+                    )
+                })
+            })?;
+            let created = creation
+                .await
+                .context("failed to create worktree workspace")?;
+            if created.consolidated_worktrees {
+                worktree_warning = Some(
+                    "The project contained multiple worktrees backed by the same git \
+                     repository, so they were consolidated into a single new worktree. \
+                     The new thread's worktree is based on one of them and may not \
+                     reflect the exact state of the others."
+                        .to_string(),
+                );
+            }
+            let new_panel = created
+                .workspace
+                .read_with(cx, |workspace, cx| workspace.panel::<AgentPanel>(cx))
+                .ok_or_else(|| anyhow!("new workspace did not register an agent panel"))?;
+            let new_paths = cx.update(|cx| workspace_paths_for_workspace(&created.workspace, cx));
+            (Some(created.workspace), new_panel, new_paths)
+        } else {
+            (target_workspace, target_panel, target_workspace_paths)
+        };
+
+        let (thread_id, session_id, resolved_agent_id, resolved_agent_label) = target_window
+            .update(cx, |_root, window, cx| {
+                let (thread_id, conversation_view) = final_panel.update(cx, |panel, cx| {
+                    panel.create_thread_with_options_and_view(
+                        options,
+                        AgentThreadSource::AgentPanel,
+                        window,
+                        cx,
+                    )
+                });
+
+                let (resolved_agent, session_id) = {
+                    let cv = conversation_view.read(cx);
+                    let agent = cv.agent_key().clone();
+                    let sid = cv
+                        .root_thread(cx)
+                        .map(|thread| thread.read(cx).session_id().0.to_string())
+                        .or_else(|| cv.root_session_id.as_ref().map(|sid| sid.0.to_string()));
+                    (agent, sid)
+                };
+                let resolved_agent_id = resolved_agent.id();
+                let resolved_agent_label = agent_display_label(&resolved_agent, &final_panel, cx);
+
+                if request.activate {
+                    if let Some(ws) = final_workspace.as_ref() {
+                        if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
+                            let needs_activate =
+                                multi_workspace.read(cx).workspace().entity_id() != ws.entity_id();
+                            if needs_activate {
+                                multi_workspace.update(cx, |mw, cx| {
+                                    mw.activate(ws.clone(), None, window, cx);
+                                });
+                            }
+                        }
+                    }
+                    window.activate_window();
+                    if let Some(ws) = final_workspace.as_ref() {
+                        ws.update(cx, |workspace, cx| {
+                            workspace.focus_panel::<AgentPanel>(window, cx);
+                        });
+                    }
+                    final_panel.update(cx, |panel, cx| {
+                        panel.load_agent_thread(
+                            resolved_agent,
+                            thread_id,
+                            None,
+                            Some(display_title.clone()),
+                            true,
+                            AgentThreadSource::AgentPanel,
+                            window,
+                            cx,
+                        );
+                    });
+                }
+
+                (
+                    thread_id,
+                    session_id,
+                    resolved_agent_id,
+                    resolved_agent_label,
+                )
+            })?;
+
+        let thread_id_str = thread_id.to_key_string();
+        let link = format_thread_link(&thread_id_str, display_title.as_ref());
+
+        Ok(SiblingThreadInfo {
+            thread_id: thread_id_str,
+            session_id,
+            title: display_title,
+            agent_id: resolved_agent_id.0.to_string(),
+            agent_label: Some(resolved_agent_label),
+            model: request.model,
+            workspace_paths: final_workspace_paths,
+            link,
+            activated: request.activate,
+            warning: worktree_warning,
+        })
+    })
 }
 
 fn find_metadata_by_identifier(identifier: &str, cx: &App) -> Option<ThreadMetadata> {
@@ -1802,5 +2241,260 @@ mod tests {
             })
             .unwrap();
         assert!(jumped);
+    }
+
+    #[gpui::test]
+    async fn test_create_thread_across_windows_background_activate_and_errors(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            ThreadMetadataStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs_a = FakeFs::new(cx.executor());
+        fs_a.insert_tree(path!("/alpha"), serde_json::json!({ "a.rs": "" }))
+            .await;
+        let project_a = Project::test(fs_a, [path!("/alpha").as_ref()], cx).await;
+
+        let fs_b = FakeFs::new(cx.executor());
+        fs_b.insert_tree(path!("/beta"), serde_json::json!({ "b.rs": "" }))
+            .await;
+        let project_b = Project::test(fs_b, [path!("/beta").as_ref()], cx).await;
+
+        let window_a =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+        let workspace_a = window_a
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let mut cx_a = VisualTestContext::from_window(window_a.into(), cx);
+        let conn_a = StubAgentConnection::new();
+        let panel_a = workspace_a.update_in(&mut cx_a, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<AgentPanel>(window, cx);
+            panel
+        });
+        open_thread_with_connection(&panel_a, conn_a.clone(), &mut cx_a);
+
+        let window_b =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project_b.clone(), window, cx));
+        let workspace_b = window_b
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let mut cx_b = VisualTestContext::from_window(window_b.into(), cx);
+        let conn_b = StubAgentConnection::new();
+        let panel_b = workspace_b.update_in(&mut cx_b, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<AgentPanel>(window, cx);
+            panel
+        });
+        open_thread_with_connection(&panel_b, conn_b.clone(), &mut cx_b);
+
+        let (thread_a_id, session_a) = panel_a.read_with(cx, |panel, cx| {
+            let cv = panel.active_conversation_view().unwrap().read(cx);
+            let sid = cv.root_thread(cx).unwrap().read(cx).session_id().clone();
+            (cv.thread_id, sid)
+        });
+        let thread_b_id = panel_b.read_with(cx, |panel, cx| {
+            panel.active_conversation_view().unwrap().read(cx).thread_id
+        });
+
+        // 1. Available agents always includes native Zed agent.
+        let available = cx.update(|cx| list_available_agents(cx));
+        assert!(
+            available
+                .agents
+                .iter()
+                .any(|agent| agent.id == agent::ZED_AGENT_ID.as_ref() && agent.is_native),
+            "expected native zed agent in available agents: {:?}",
+            available.agents
+        );
+
+        // 2. Empty prompt, unknown agent, and unknown workspace_query fail with clear errors.
+        let empty_prompt = cx
+            .update(|cx| {
+                create_thread(
+                    Some(session_a.clone()),
+                    None,
+                    SiblingThreadRequest {
+                        title: "Empty".into(),
+                        prompt: "   ".to_string(),
+                        agent_id: Some("zed".to_string()),
+                        model: None,
+                        workspace_query: None,
+                        use_new_worktree: false,
+                        worktree_name: None,
+                        base_ref: None,
+                        activate: false,
+                    },
+                    cx,
+                )
+            })
+            .await;
+        assert!(empty_prompt.is_err());
+
+        let unknown_agent = cx
+            .update(|cx| {
+                create_thread(
+                    Some(session_a.clone()),
+                    None,
+                    SiblingThreadRequest {
+                        title: "Bad Agent".into(),
+                        prompt: "Run checks".to_string(),
+                        agent_id: Some("nonexistent-agent".to_string()),
+                        model: None,
+                        workspace_query: None,
+                        use_new_worktree: false,
+                        worktree_name: None,
+                        base_ref: None,
+                        activate: false,
+                    },
+                    cx,
+                )
+            })
+            .await;
+        let unknown_agent_err = unknown_agent.unwrap_err().to_string();
+        assert!(
+            unknown_agent_err.contains("Unknown agent id")
+                && unknown_agent_err.contains(agent::ZED_AGENT_ID.as_ref()),
+            "unexpected error: {unknown_agent_err}"
+        );
+
+        let unknown_workspace = cx
+            .update(|cx| {
+                create_thread(
+                    Some(session_a.clone()),
+                    None,
+                    SiblingThreadRequest {
+                        title: "Bad Workspace".into(),
+                        prompt: "Run checks".to_string(),
+                        agent_id: Some("zed".to_string()),
+                        model: None,
+                        workspace_query: Some("gamma".to_string()),
+                        use_new_worktree: false,
+                        worktree_name: None,
+                        base_ref: None,
+                        activate: false,
+                    },
+                    cx,
+                )
+            })
+            .await;
+        let unknown_ws_err = unknown_workspace.unwrap_err().to_string();
+        assert!(
+            unknown_ws_err.contains("No open Zed workspace matched")
+                && unknown_ws_err.contains("alpha")
+                && unknown_ws_err.contains("beta"),
+            "unexpected error: {unknown_ws_err}"
+        );
+
+        // 3. Background creation in caller's workspace does not steal active focus and shows up in radar.
+        let bg_created = cx
+            .update(|cx| {
+                create_thread(
+                    Some(session_a.clone()),
+                    None,
+                    SiblingThreadRequest {
+                        title: "Alpha Audit".into(),
+                        prompt: "Audit alpha crate".to_string(),
+                        agent_id: Some("zed".to_string()),
+                        model: None,
+                        workspace_query: None,
+                        use_new_worktree: false,
+                        worktree_name: None,
+                        base_ref: None,
+                        activate: false,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(bg_created.title.as_ref(), "Alpha Audit");
+        assert_eq!(bg_created.agent_id, agent::ZED_AGENT_ID.as_ref());
+        assert_eq!(bg_created.agent_label.as_deref(), Some("Zed Agent"));
+        assert!(!bg_created.activated);
+        assert!(bg_created.link.starts_with("zed:///agent/thread/"));
+        assert!(
+            bg_created
+                .workspace_paths
+                .iter()
+                .any(|p| p.contains("alpha")),
+            "expected alpha workspace path, got {:?}",
+            bg_created.workspace_paths
+        );
+        panel_a.read_with(cx, |panel, cx| {
+            assert_eq!(
+                panel.active_thread_id(cx),
+                Some(thread_a_id),
+                "background create_thread must not steal active thread in panel A"
+            );
+        });
+
+        let radar = cx
+            .update(|cx| {
+                list_open_threads(
+                    Some(session_a.clone()),
+                    ListOpenThreadsToolInput::default(),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        match radar {
+            ListOpenThreadsToolOutput::Ok { threads, .. } => {
+                assert!(
+                    threads.iter().any(|t| t.thread_id == bg_created.thread_id),
+                    "new background thread should immediately appear in list_open_threads"
+                );
+            }
+            ListOpenThreadsToolOutput::Error { error } => panic!("unexpected error: {error}"),
+        }
+
+        // 4. Targeting window B via `workspace_query: Some("beta")` with `activate: true` activates in panel B.
+        let fg_created = cx
+            .update(|cx| {
+                create_thread(
+                    Some(session_a.clone()),
+                    None,
+                    SiblingThreadRequest {
+                        title: "Beta Fix".into(),
+                        prompt: "Fix beta build".to_string(),
+                        agent_id: Some("zed".to_string()),
+                        model: None,
+                        workspace_query: Some("beta".to_string()),
+                        use_new_worktree: false,
+                        worktree_name: None,
+                        base_ref: None,
+                        activate: true,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(fg_created.title.as_ref(), "Beta Fix");
+        assert!(fg_created.activated);
+        assert!(
+            fg_created
+                .workspace_paths
+                .iter()
+                .any(|p| p.contains("beta")),
+            "expected beta workspace path, got {:?}",
+            fg_created.workspace_paths
+        );
+        panel_b.read_with(cx, |panel, cx| {
+            let active_id = panel.active_thread_id(cx).unwrap();
+            assert_ne!(active_id, thread_b_id);
+            assert_eq!(active_id.to_key_string(), fg_created.thread_id);
+        });
     }
 }

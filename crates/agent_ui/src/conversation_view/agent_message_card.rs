@@ -408,6 +408,29 @@ impl AgentMessageCardModel {
                     default_expanded,
                 }
             }
+            AgentMessageKind::CreateThread => {
+                let thread_id =
+                    non_empty_trimmed(info.recipient_id.as_deref()).map(ToString::to_string);
+                let label = non_empty_trimmed(info.recipient_label.as_deref())
+                    .map(SharedString::from)
+                    .or_else(|| thread_id.as_deref().map(short_thread_label))
+                    .unwrap_or_else(|| SharedString::from("New Thread"));
+                Self {
+                    kind: info.kind,
+                    direction: info.direction,
+                    accent: AgentMessageAccent::Peer,
+                    verb: "Started thread",
+                    counterpart: AgentMessageCounterpart::PeerThread { thread_id, label },
+                    agent_label,
+                    workspace_label,
+                    badges: vec![AgentMessageBadge::new(
+                        "Started",
+                        AgentMessageBadgeTone::Success,
+                    )],
+                    body,
+                    default_expanded,
+                }
+            }
         }
     }
 
@@ -426,6 +449,13 @@ impl AgentMessageCardModel {
         }
         if tool_call.is_message_thread() {
             return Some(Self::from_message_thread_tool_call(
+                tool_call,
+                resolve_thread_title,
+                cx,
+            ));
+        }
+        if tool_call.is_create_thread() {
+            return Some(Self::from_create_thread_tool_call(
                 tool_call,
                 resolve_thread_title,
                 cx,
@@ -718,6 +748,209 @@ impl AgentMessageCardModel {
         }
     }
 
+    fn from_create_thread_tool_call(
+        tool_call: &ToolCall,
+        resolve_thread_title: impl FnOnce(&str) -> Option<SharedString>,
+        cx: &App,
+    ) -> Self {
+        let raw_input = tool_call.raw_input.as_ref();
+        let input_title = raw_input
+            .and_then(|v| v.get("title"))
+            .and_then(Value::as_str)
+            .and_then(|s| non_empty_trimmed(Some(s)))
+            .map(SharedString::from);
+        let input_agent = raw_input
+            .and_then(|v| v.get("agent"))
+            .and_then(Value::as_str)
+            .and_then(|s| non_empty_trimmed(Some(s)))
+            .map(format_agent_display_name);
+        let input_model = raw_input
+            .and_then(|v| v.get("model"))
+            .and_then(Value::as_str)
+            .and_then(|s| non_empty_trimmed(Some(s)));
+        let input_workspace = raw_input
+            .and_then(|v| v.get("workspace_query"))
+            .and_then(Value::as_str)
+            .and_then(|s| non_empty_trimmed(Some(s)))
+            .map(format_workspace_short);
+        let use_new_worktree = raw_input
+            .and_then(|v| v.get("use_new_worktree"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let worktree_name = raw_input
+            .and_then(|v| v.get("worktree_name"))
+            .and_then(Value::as_str)
+            .and_then(|s| non_empty_trimmed(Some(s)));
+        let input_activate = raw_input
+            .and_then(|v| v.get("activate"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let output_json = parse_tool_call_json_output(tool_call, cx);
+        let output_error = output_json
+            .as_ref()
+            .and_then(|v| v.get("error"))
+            .and_then(Value::as_str)
+            .and_then(|s| non_empty_trimmed(Some(s)));
+        let output_warning = output_json
+            .as_ref()
+            .and_then(|v| v.get("warning"))
+            .and_then(Value::as_str)
+            .and_then(|s| non_empty_trimmed(Some(s)));
+        let output_thread_id = output_json
+            .as_ref()
+            .and_then(|v| v.get("thread_id"))
+            .and_then(Value::as_str)
+            .and_then(|s| non_empty_trimmed(Some(s)))
+            .map(ToString::to_string);
+        let output_title = output_json
+            .as_ref()
+            .and_then(|v| v.get("title"))
+            .and_then(Value::as_str)
+            .and_then(|s| non_empty_trimmed(Some(s)))
+            .map(SharedString::from);
+        let output_agent = output_json
+            .as_ref()
+            .and_then(|v| v.get("agent_label"))
+            .and_then(Value::as_str)
+            .and_then(|s| non_empty_trimmed(Some(s)))
+            .map(SharedString::from)
+            .or_else(|| {
+                output_json
+                    .as_ref()
+                    .and_then(|v| v.get("agent_id"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| non_empty_trimmed(Some(s)))
+                    .map(format_agent_display_name)
+            });
+        let output_model = output_json
+            .as_ref()
+            .and_then(|v| v.get("model"))
+            .and_then(Value::as_str)
+            .and_then(|s| non_empty_trimmed(Some(s)));
+        let output_workspace = output_json
+            .as_ref()
+            .and_then(|v| v.get("workspace_paths"))
+            .and_then(Value::as_array)
+            .and_then(|paths| paths.first())
+            .and_then(Value::as_str)
+            .and_then(|s| non_empty_trimmed(Some(s)))
+            .map(format_workspace_short);
+        let activated = output_json
+            .as_ref()
+            .and_then(|v| v.get("activated"))
+            .and_then(Value::as_bool)
+            .unwrap_or(input_activate);
+
+        let label = output_title
+            .or(input_title)
+            .or_else(|| {
+                output_thread_id
+                    .as_deref()
+                    .and_then(resolve_thread_title)
+                    .filter(|title| !title.trim().is_empty())
+            })
+            .or_else(|| output_thread_id.as_deref().map(short_thread_label))
+            .unwrap_or_else(|| SharedString::from("New Thread"));
+
+        let is_error =
+            matches!(tool_call.status(), ToolCallStatus::Failed) || output_error.is_some();
+        let is_active = matches!(
+            tool_call.status(),
+            ToolCallStatus::Pending | ToolCallStatus::InProgress
+        );
+
+        let mut badges = Vec::new();
+        if is_error {
+            badges.push(AgentMessageBadge::new(
+                "Failed",
+                AgentMessageBadgeTone::Error,
+            ));
+        } else if matches!(
+            tool_call.status(),
+            ToolCallStatus::Canceled | ToolCallStatus::Rejected
+        ) {
+            badges.push(AgentMessageBadge::new(
+                "Canceled",
+                AgentMessageBadgeTone::Warning,
+            ));
+        } else if matches!(tool_call.status(), ToolCallStatus::WaitingForConfirmation) {
+            badges.push(AgentMessageBadge::new(
+                "Waiting approval",
+                AgentMessageBadgeTone::Warning,
+            ));
+        } else if is_active {
+            badges.push(AgentMessageBadge::new(
+                "Starting…",
+                AgentMessageBadgeTone::Muted,
+            ));
+        } else if activated {
+            badges.push(AgentMessageBadge::new(
+                "Focused",
+                AgentMessageBadgeTone::Accent,
+            ));
+        } else {
+            badges.push(AgentMessageBadge::new(
+                "Background",
+                AgentMessageBadgeTone::Success,
+            ));
+        }
+
+        if let Some(model) = output_model.or(input_model) {
+            let short_model = model
+                .rsplit('/')
+                .next()
+                .filter(|segment| !segment.is_empty())
+                .unwrap_or(model);
+            badges.push(AgentMessageBadge::new(
+                short_model.to_string(),
+                AgentMessageBadgeTone::Muted,
+            ));
+        }
+        if use_new_worktree {
+            let worktree_badge = worktree_name
+                .map(|name| format!("Worktree: {name}"))
+                .unwrap_or_else(|| "New worktree".to_string());
+            badges.push(AgentMessageBadge::new(
+                worktree_badge,
+                AgentMessageBadgeTone::Muted,
+            ));
+        }
+        if output_warning.is_some() && !is_error {
+            badges.push(AgentMessageBadge::new(
+                "Warning",
+                AgentMessageBadgeTone::Warning,
+            ));
+        }
+
+        let body = extract_create_thread_body(tool_call, output_warning, output_error, cx);
+        let default_expanded = should_default_expand(AgentMessageKind::CreateThread, &body);
+
+        Self {
+            kind: AgentMessageKind::CreateThread,
+            direction: AgentMessageDirection::Outgoing,
+            accent: if is_error {
+                AgentMessageAccent::Error
+            } else {
+                AgentMessageAccent::Peer
+            },
+            verb: if is_active {
+                "Starting thread"
+            } else {
+                "Started thread"
+            },
+            counterpart: AgentMessageCounterpart::PeerThread {
+                thread_id: output_thread_id,
+                label,
+            },
+            agent_label: output_agent.or(input_agent),
+            workspace_label: output_workspace.or(input_workspace),
+            badges,
+            body,
+            default_expanded,
+        }
+    }
+
     pub(crate) fn from_queued_cross_thread(
         delivery: &QueuedCrossThreadDelivery,
         is_sending: bool,
@@ -837,6 +1070,21 @@ pub(crate) fn extract_tool_call_card_body(tool_call: &ToolCall, cx: &App) -> Opt
         let body = extract_message_thread_body(tool_call, output_error, cx);
         return (!body.trim().is_empty()).then_some(body);
     }
+    if tool_call.is_create_thread() {
+        let output_json = parse_tool_call_json_output(tool_call, cx);
+        let output_warning = output_json
+            .as_ref()
+            .and_then(|v| v.get("warning"))
+            .and_then(Value::as_str)
+            .and_then(|s| non_empty_trimmed(Some(s)));
+        let output_error = output_json
+            .as_ref()
+            .and_then(|v| v.get("error"))
+            .and_then(Value::as_str)
+            .and_then(|s| non_empty_trimmed(Some(s)));
+        let body = extract_create_thread_body(tool_call, output_warning, output_error, cx);
+        return (!body.trim().is_empty()).then_some(body);
+    }
     None
 }
 
@@ -872,6 +1120,35 @@ fn extract_message_thread_body(
         (false, None) => message,
         (true, Some(error)) => error.to_string(),
         (true, None) => extract_tool_call_text_content(tool_call, cx),
+    }
+}
+
+fn extract_create_thread_body(
+    tool_call: &ToolCall,
+    output_warning: Option<&str>,
+    output_error: Option<&str>,
+    cx: &App,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(prompt) = tool_call
+        .raw_input
+        .as_ref()
+        .and_then(|v| v.get("prompt"))
+        .and_then(Value::as_str)
+        .and_then(|s| non_empty_trimmed(Some(s)))
+    {
+        parts.push(prompt.to_string());
+    }
+    if let Some(warning) = output_warning {
+        parts.push(format!("> **Warning:** {warning}"));
+    }
+    if let Some(error) = output_error {
+        parts.push(format!("> **Error:** {error}"));
+    }
+    if parts.is_empty() {
+        extract_tool_call_text_content(tool_call, cx)
+    } else {
+        parts.join("\n\n")
     }
 }
 

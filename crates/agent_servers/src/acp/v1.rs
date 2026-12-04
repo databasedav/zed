@@ -77,6 +77,7 @@ const ZED_VALIDATE_TYPST_META_KEY: &str = "zed_validate_typst";
 const ZED_NATIVE_SUBAGENTS_META_KEY: &str = "zed_native_subagents";
 const ZED_THREAD_HISTORY_META_KEY: &str = "zed_thread_history";
 const ZED_CROSS_THREAD_CONTROL_PLANE_META_KEY: &str = "zed_cross_thread_control_plane";
+const ZED_CREATE_THREAD_META_KEY: &str = "zed_create_thread";
 
 fn is_zero_usize(value: &usize) -> bool {
     *value == 0
@@ -196,6 +197,8 @@ struct ZedListNativeModelsRequest {
 #[serde(rename_all = "camelCase")]
 struct ZedListNativeModelsResponse {
     models: Vec<crate::NativeSubagentModelInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    available_agents: Vec<crate::NativeAvailableAgentInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
@@ -372,6 +375,38 @@ struct ZedMessageThreadRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
 #[serde(rename_all = "camelCase")]
 struct ZedMessageThreadResponse {
+    content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_zed/create_thread", response = ZedCreateThreadResponse)]
+#[serde(rename_all = "camelCase")]
+struct ZedCreateThreadRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<acp::SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_session_id: Option<acp::SessionId>,
+    title: String,
+    prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_query: Option<String>,
+    #[serde(default)]
+    use_new_worktree: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worktree_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_ref: Option<String>,
+    #[serde(default)]
+    activate: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+struct ZedCreateThreadResponse {
     content: String,
 }
 
@@ -878,6 +913,10 @@ fn client_builder(
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
+            on_request!(handle_zed_create_thread),
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
             on_request!(handle_zed_cancel_native_subagent),
             agent_client_protocol::on_receive_request!(),
         )
@@ -939,6 +978,7 @@ fn client_capabilities_for_agent(agent_id: &AgentId) -> acp::ClientCapabilities 
         (ZED_NATIVE_SUBAGENTS_META_KEY.into(), true.into()),
         (ZED_THREAD_HISTORY_META_KEY.into(), true.into()),
         (ZED_CROSS_THREAD_CONTROL_PLANE_META_KEY.into(), true.into()),
+        (ZED_CREATE_THREAD_META_KEY.into(), true.into()),
         (ZED_TRUNCATE_SESSION_META_KEY.into(), true.into()),
         (ZED_VALIDATE_TYPST_META_KEY.into(), true.into()),
     ]);
@@ -11659,6 +11699,10 @@ exit 7
             meta.get("zed_cross_thread_control_plane"),
             Some(&serde_json::Value::Bool(true))
         );
+        assert_eq!(
+            meta.get("zed_create_thread"),
+            Some(&serde_json::Value::Bool(true))
+        );
 
         let list_open_req = ZedListOpenThreadsRequest {
             session_id: Some(acp::SessionId::new("sess-1")),
@@ -11703,6 +11747,37 @@ exit 7
                 "deliveryMode": "steer",
                 "expectReply": true,
                 "openIfClosed": true,
+            })
+        );
+
+        let create_req = ZedCreateThreadRequest {
+            session_id: Some(acp::SessionId::new("sess-1")),
+            host_session_id: Some(acp::SessionId::new("host-1")),
+            title: "Investigate flaky test".to_string(),
+            prompt: "Reproduce and fix the flaky test.".to_string(),
+            agent: Some("zed".to_string()),
+            model: Some("anthropic/claude-sonnet-4".to_string()),
+            workspace_query: Some("zed".to_string()),
+            use_new_worktree: true,
+            worktree_name: Some("flaky-fix".to_string()),
+            base_ref: Some("main".to_string()),
+            activate: true,
+        };
+        assert_eq!(create_req.method(), "_zed/create_thread");
+        assert_eq!(
+            create_req.to_untyped_message().unwrap().params,
+            serde_json::json!({
+                "sessionId": "sess-1",
+                "hostSessionId": "host-1",
+                "title": "Investigate flaky test",
+                "prompt": "Reproduce and fix the flaky test.",
+                "agent": "zed",
+                "model": "anthropic/claude-sonnet-4",
+                "workspaceQuery": "zed",
+                "useNewWorktree": true,
+                "worktreeName": "flaky-fix",
+                "baseRef": "main",
+                "activate": true,
             })
         );
 
@@ -13461,9 +13536,13 @@ fn handle_zed_list_native_models(
         Ok(bridge) => bridge,
         Err(error) => return respond_err(responder, error),
     };
-    let models = cx.update(|cx| bridge.list_models(cx));
+    let (models, available_agents) =
+        cx.update(|cx| (bridge.list_models(cx), bridge.list_available_agents(cx)));
     responder
-        .respond(ZedListNativeModelsResponse { models })
+        .respond(ZedListNativeModelsResponse {
+            models,
+            available_agents,
+        })
         .log_err();
 }
 
@@ -13737,6 +13816,45 @@ fn handle_zed_message_thread(
         respond_result(
             responder,
             result.map(|content| ZedMessageThreadResponse { content }),
+        );
+    })
+    .detach();
+}
+
+fn handle_zed_create_thread(
+    args: ZedCreateThreadRequest,
+    responder: Responder<ZedCreateThreadResponse>,
+    cx: &mut AsyncApp,
+    ctx: &ClientContext,
+) {
+    let bridge = match native_subagent_bridge(cx) {
+        Ok(bridge) => bridge,
+        Err(error) => return respond_err(responder, error),
+    };
+    let caller_thread = args.session_id.as_ref().and_then(|session_id| {
+        upgraded_session_thread_with_fallback(ctx, session_id, args.host_session_id.as_ref()).ok()
+    });
+    let request = crate::NativeCreateThreadRequest {
+        title: args.title,
+        prompt: args.prompt,
+        agent: args.agent,
+        model: args.model,
+        workspace_query: args.workspace_query,
+        use_new_worktree: args.use_new_worktree,
+        worktree_name: args.worktree_name,
+        base_ref: args.base_ref,
+        activate: args.activate,
+    };
+
+    cx.spawn(async move |cx| {
+        let task = cx.update(|cx| bridge.create_thread(caller_thread, request, cx));
+        let cancellation = responder.cancellation();
+        let result = cancellation
+            .run_until_cancelled(async { task.await.map_err(agent_client_protocol::Error::from) })
+            .await;
+        respond_result(
+            responder,
+            result.map(|content| ZedCreateThreadResponse { content }),
         );
     })
     .detach();

@@ -7353,31 +7353,15 @@ async fn test_lsp_tools_gated_by_feature_flag(cx: &mut TestAppContext) {
 async fn test_thread_tools_feature_gating(cx: &mut TestAppContext) {
     let fake = init_test(cx);
 
-    // `CreateThreadToolFeatureFlag::enabled_for_staff()` returns true, which
-    // means tests in debug builds resolve it to ON unless we explicitly
-    // override it via `FeatureFlagsSettings`. Register the settings type and
-    // install an (empty) `FeatureFlagStore` global so the `cx.has_flag` path
-    // actually consults overrides instead of falling back to the
-    // staff-debug-build default.
+    // `CreateThreadToolFeatureFlag::enabled_for_all()` returns true, so both
+    // `create_thread` and `list_agents_and_models` remain exposed even without
+    // staff status or explicit user overrides.
     cx.update(|cx| {
         SettingsStore::update_global(cx, |store, _| {
             store.register_setting::<feature_flags::FeatureFlagsSettings>();
         });
         cx.update_flags(false, vec![]);
     });
-
-    fn set_flag_override(value: &str, cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            SettingsStore::update_global(cx, |store, cx| {
-                store.update_user_settings(cx, |content| {
-                    content
-                        .feature_flags
-                        .get_or_insert_default()
-                        .insert("create-thread-tool".to_string(), value.to_string());
-                });
-            });
-        });
-    }
 
     let fs = FakeFs::new(cx.executor());
     fs.insert_tree(path!("/test"), json!({})).await;
@@ -7404,43 +7388,14 @@ async fn test_thread_tools_feature_gating(cx: &mut TestAppContext) {
         thread
     });
 
-    // Both tools are registered regardless of feature state. Only creating a
-    // sibling thread is gated; model discovery is also used by subagents.
     thread.read_with(cx, |thread, _| {
         assert!(thread.has_registered_tool(CreateThreadTool::NAME));
         assert!(thread.has_registered_tool(ListAgentsAndModelsTool::NAME));
     });
 
-    // Flag explicitly off: model discovery remains available.
-    set_flag_override("off", cx);
     thread
         .update(cx, |thread, cx| {
             thread.send(ClientUserMessageId::new(), ["hello"], cx)
-        })
-        .unwrap();
-    cx.run_until_parked();
-
-    let completion = fake.pending_completions().pop().unwrap();
-    let tool_names = tool_names_for_completion(&completion);
-    assert!(!tool_names.iter().any(|tool| tool == CreateThreadTool::NAME));
-    assert!(
-        tool_names
-            .iter()
-            .any(|tool| tool == ListAgentsAndModelsTool::NAME)
-    );
-    // Sanity check: an unrelated default tool should still be exposed.
-    assert!(
-        tool_names.iter().any(|t| t == ReadFileTool::NAME),
-        "expected non-sibling-thread tools to still be exposed, got: {tool_names:?}"
-    );
-    fake.end_last(&model);
-    cx.run_until_parked();
-
-    // Flag explicitly on: the next completion request includes both tools.
-    set_flag_override("on", cx);
-    thread
-        .update(cx, |thread, cx| {
-            thread.send(ClientUserMessageId::new(), ["hello again"], cx)
         })
         .unwrap();
     cx.run_until_parked();
@@ -7453,6 +7408,12 @@ async fn test_thread_tools_feature_gating(cx: &mut TestAppContext) {
             .iter()
             .any(|tool| tool == ListAgentsAndModelsTool::NAME)
     );
+    assert!(
+        tool_names.iter().any(|t| t == ReadFileTool::NAME),
+        "expected non-sibling-thread tools to still be exposed, got: {tool_names:?}"
+    );
+    fake.end_last(&model);
+    cx.run_until_parked();
 }
 
 #[gpui::test]

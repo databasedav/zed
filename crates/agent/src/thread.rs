@@ -1056,11 +1056,13 @@ pub struct SiblingThreadRequest {
     pub title: SharedString,
     /// The initial prompt to send to the new thread.
     pub prompt: String,
-    /// Optional agent ID to use. Defaults to the native Zed agent.
+    /// Optional agent ID to use. Defaults to the native Zed agent or panel default.
     pub agent_id: Option<String>,
     /// Optional model override, as `provider/model-id`.
     /// Defaults to the user's configured default model for the agent.
     pub model: Option<String>,
+    /// Optional case-insensitive substring matching an open workspace path to host the new thread.
+    pub workspace_query: Option<String>,
     /// Whether to create the thread in a new git worktree workspace.
     pub use_new_worktree: bool,
     /// Optional worktree directory name. When `None`, the UI generates a
@@ -1070,17 +1072,32 @@ pub struct SiblingThreadRequest {
     /// Git ref (branch, tag, or commit) to base the new worktree on.
     /// Only relevant when `use_new_worktree` is true.
     pub base_ref: Option<String>,
+    /// Whether to bring the new thread and its window to the foreground.
+    /// Defaults to `false` (runs in the background without stealing focus).
+    pub activate: bool,
 }
 
 /// Information returned when a sibling thread is successfully created.
 #[derive(Debug, Clone)]
 pub struct SiblingThreadInfo {
+    /// Stable thread identifier that can be passed to `message_thread` or `query_thread_history`.
+    pub thread_id: String,
+    /// Optional active ACP session ID, when available immediately upon creation.
+    pub session_id: Option<String>,
     /// The title assigned to the thread.
     pub title: SharedString,
     /// The agent ID used for the thread.
     pub agent_id: String,
+    /// Human-readable agent label shown in the UI.
+    pub agent_label: Option<String>,
     /// The model ID used for the thread, if known.
     pub model: Option<String>,
+    /// Workspace root paths hosting the created thread.
+    pub workspace_paths: Vec<String>,
+    /// Clickable `zed:///agent/thread/...` link that opens and focuses the thread.
+    pub link: String,
+    /// Whether the new thread was activated in the foreground.
+    pub activated: bool,
     /// An optional, non-fatal heads-up about the created thread that the
     /// caller should relay or take into account (e.g., the project had an
     /// unusual worktree layout that affected how the new worktree was set

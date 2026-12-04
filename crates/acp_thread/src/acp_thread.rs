@@ -427,6 +427,7 @@ pub enum AgentMessageKind {
     SubagentResult,
     ThreadMessage,
     ThreadReply,
+    CreateThread,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -571,6 +572,14 @@ impl UserMessage {
                         markdown,
                         "## Thread Reply ({preposition} {})",
                         label.unwrap_or("Peer Thread")
+                    )
+                    .unwrap();
+                }
+                AgentMessageKind::CreateThread => {
+                    writeln!(
+                        markdown,
+                        "## Started Thread ({})",
+                        label.unwrap_or("New Thread")
                     )
                     .unwrap();
                 }
@@ -2231,6 +2240,11 @@ impl ToolCall {
                         .and_then(|value| value.as_str())
                         .is_some()
             })
+    }
+
+    pub fn is_create_thread(&self) -> bool {
+        self.tool_name.as_deref() == Some("create_thread")
+            || self.name.as_deref() == Some("create_thread")
     }
 
     pub fn is_background_task(&self) -> bool {

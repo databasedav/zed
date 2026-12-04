@@ -558,8 +558,8 @@ pub trait SiblingThreadHost {
     fn list_available_agents(&self, cx: &mut App) -> Result<AvailableAgents>;
 }
 
-/// UI-side bridge implementing Zed's live cross-thread control plane (`list_open_threads`
-/// and `message_thread`) across all open windows, workspaces, and agent backends.
+/// UI-side bridge implementing Zed's live cross-thread control plane (`list_open_threads`,
+/// `message_thread`, and `create_thread`) across all open windows, workspaces, and agent backends.
 pub trait ThreadControlPlaneHost {
     fn list_open_threads(
         &self,
@@ -574,6 +574,23 @@ pub trait ThreadControlPlaneHost {
         input: crate::MessageThreadToolInput,
         cx: &mut App,
     ) -> Task<Result<crate::MessageThreadToolOutput>>;
+
+    fn create_thread(
+        &self,
+        _caller_session_id: Option<acp_v2::SessionId>,
+        _request: SiblingThreadRequest,
+        _cx: &mut App,
+    ) -> Task<Result<SiblingThreadInfo>> {
+        Task::ready(Err(anyhow!(
+            "Creating threads through the cross-thread control plane is not supported in this environment."
+        )))
+    }
+
+    fn list_available_agents(&self, cx: &mut App) -> Result<AvailableAgents> {
+        Ok(AvailableAgents {
+            agents: vec![available_native_agent(cx)],
+        })
+    }
 }
 
 pub struct GlobalThreadControlPlaneHost(pub Rc<dyn ThreadControlPlaneHost>);
@@ -5463,20 +5480,40 @@ impl ThreadEnvironment for NativeThreadEnvironment {
         request: SiblingThreadRequest,
         cx: &mut AsyncApp,
     ) -> Task<Result<SiblingThreadInfo>> {
-        let host = match self
+        let sibling_host = match self
             .agent
             .read_with(cx, |agent, _| agent.sibling_thread_host())
         {
-            Ok(Some(host)) => host,
-            Ok(None) => {
-                return Task::ready(Err(anyhow!(
-                    "No sibling-thread host is registered. This usually means the \
-                     agent panel hasn't been initialized in this workspace."
-                )));
-            }
+            Ok(host) => host,
             Err(err) => return Task::ready(Err(err)),
         };
-        host.create_sibling_thread(request, cx)
+        if let Some(host) = sibling_host {
+            return host.create_sibling_thread(request, cx);
+        }
+
+        let (caller_session_id, control_plane_host) = cx.update(|cx| {
+            let caller_session_id = self
+                .thread
+                .upgrade()
+                .map(|thread| thread.read(cx).id().clone());
+            let host = self
+                .agent
+                .read_with(cx, |agent, _| agent.thread_control_plane_host())
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    cx.try_global::<GlobalThreadControlPlaneHost>()
+                        .map(|global| global.0.clone())
+                });
+            (caller_session_id, host)
+        });
+        match control_plane_host {
+            Some(host) => cx.update(|cx| host.create_thread(caller_session_id, request, cx)),
+            None => Task::ready(Err(anyhow!(
+                "No sibling-thread host or cross-thread control plane is registered. \
+                 This usually means the agent panel hasn't been initialized in this workspace."
+            ))),
+        }
     }
 
     fn list_available_agents(&self, cx: &mut App) -> Result<AvailableAgents> {
@@ -5484,6 +5521,19 @@ impl ThreadEnvironment for NativeThreadEnvironment {
             .agent
             .read_with(cx, |agent, _| agent.sibling_thread_host())?;
         if let Some(host) = host {
+            return host.list_available_agents(cx);
+        }
+
+        let control_plane_host = self
+            .agent
+            .read_with(cx, |agent, _| agent.thread_control_plane_host())
+            .ok()
+            .flatten()
+            .or_else(|| {
+                cx.try_global::<GlobalThreadControlPlaneHost>()
+                    .map(|global| global.0.clone())
+            });
+        if let Some(host) = control_plane_host {
             host.list_available_agents(cx)
         } else {
             Ok(AvailableAgents {

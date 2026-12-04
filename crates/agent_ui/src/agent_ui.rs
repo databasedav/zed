@@ -983,6 +983,18 @@ impl agent_servers::NativeSubagentBridge for AgentUiNativeSubagentBridge {
         })
     }
 
+    fn list_available_agents(&self, cx: &mut App) -> Vec<agent_servers::NativeAvailableAgentInfo> {
+        thread_control_plane::list_available_agents(cx)
+            .agents
+            .into_iter()
+            .map(|agent| agent_servers::NativeAvailableAgentInfo {
+                id: agent.id,
+                name: agent.name.to_string(),
+                is_native: agent.is_native,
+            })
+            .collect()
+    }
+
     fn message_thread(
         &self,
         caller_acp_thread: Entity<acp_thread::AcpThread>,
@@ -1010,6 +1022,45 @@ impl agent_servers::NativeSubagentBridge for AgentUiNativeSubagentBridge {
         let task = thread_control_plane::message_thread(caller_session_id, input, cx);
         cx.spawn(async move |_cx| {
             let output = task.await?;
+            Ok(serde_json::to_string_pretty(&output)?)
+        })
+    }
+
+    fn create_thread(
+        &self,
+        caller_acp_thread: Option<Entity<acp_thread::AcpThread>>,
+        request: agent_servers::NativeCreateThreadRequest,
+        cx: &mut App,
+    ) -> gpui::Task<anyhow::Result<String>> {
+        let caller_session_id =
+            caller_acp_thread.map(|thread| thread.read(cx).session_id().clone());
+        let sibling_request = agent::SiblingThreadRequest {
+            title: request.title.into(),
+            prompt: request.prompt,
+            agent_id: request.agent,
+            model: request.model,
+            workspace_query: request.workspace_query,
+            use_new_worktree: request.use_new_worktree,
+            worktree_name: request.worktree_name,
+            base_ref: request.base_ref,
+            activate: request.activate,
+        };
+        let task =
+            thread_control_plane::create_thread(caller_session_id, None, sibling_request, cx);
+        cx.spawn(async move |_cx| {
+            let info = task.await?;
+            let output = agent::CreateThreadToolOutput::Success {
+                thread_id: info.thread_id,
+                session_id: info.session_id,
+                title: info.title.to_string(),
+                agent_id: info.agent_id,
+                agent_label: info.agent_label,
+                model: info.model,
+                workspace_paths: info.workspace_paths,
+                link: info.link,
+                activated: info.activated,
+                warning: info.warning,
+            };
             Ok(serde_json::to_string_pretty(&output)?)
         })
     }

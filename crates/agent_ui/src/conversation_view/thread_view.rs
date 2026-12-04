@@ -7344,6 +7344,7 @@ impl ThreadView {
         match card.kind {
             AgentMessageKind::ThreadReply => IconName::ReplyArrowRight,
             AgentMessageKind::SubagentResult => IconName::Sparkle,
+            AgentMessageKind::CreateThread => IconName::Thread,
             _ if card.direction == AgentMessageDirection::Outgoing => IconName::Send,
             _ => IconName::Envelope,
         }
@@ -12795,7 +12796,9 @@ impl ThreadView {
             }),
             AgentThreadEntry::SessionMessage(_) => true,
             AgentThreadEntry::ToolCall(tool_call) => {
-                tool_call.is_subagent_steer() || tool_call.is_message_thread()
+                tool_call.is_subagent_steer()
+                    || tool_call.is_message_thread()
+                    || tool_call.is_create_thread()
             }
             _ => false,
         }
