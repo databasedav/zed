@@ -1105,14 +1105,10 @@ fn test_clone(cx: &mut TestAppContext) {
         );
     });
 
-    let cloned_editor = editor
-        .update(cx, |editor, _, cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| editor.clone(window, cx))
-            })
-        })
-        .unwrap()
-        .unwrap();
+    let original_editor = editor.root(cx).unwrap();
+    let cloned_editor = cx.add_window(move |window, cx| {
+        original_editor.update(cx, |editor, cx| editor.clone(window, cx))
+    });
 
     let snapshot = editor
         .update(cx, |e, window, cx| e.snapshot(window, cx))
@@ -28078,6 +28074,7 @@ async fn test_following(cx: &mut TestAppContext) {
     });
     let leader = cx.add_window(|window, cx| build_editor(buffer.clone(), window, cx));
     let follower = cx.update(|cx| {
+        let buffer = buffer.clone();
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::from_corners(
@@ -28086,10 +28083,10 @@ async fn test_following(cx: &mut TestAppContext) {
                 ))),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| build_editor(buffer.clone(), window, cx)),
+            move |window, cx| cx.new(|cx| build_editor(buffer, window, cx)),
         )
-        .unwrap()
     });
+    let follower = follower.await.unwrap();
 
     let is_still_following = Rc::new(RefCell::new(true));
     let follower_edit_event_count = Rc::new(RefCell::new(0));
@@ -50749,7 +50746,7 @@ async fn test_custom_fallback_highlights(cx: &mut TestAppContext) {
     for (test_case, expected) in test_cases {
         let custom_rust_lang = Arc::into_inner(rust_lang())
             .unwrap()
-            .with_highlights_query(format! {r#"(type_identifier) {test_case}"#}.as_str())
+            .with_highlights_query(format! {r#"(type_identifier) {test_case}"#})
             .unwrap();
         let theme = setup_syntax_highlighting(Arc::new(custom_rust_lang), &mut cx);
         let expected = expected.map_or_else(Vec::new, |expected_color| {
