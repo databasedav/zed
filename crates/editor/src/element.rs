@@ -1593,7 +1593,7 @@ impl EditorElement {
                 editor.scroll_manager.scrollbars_visible()
                 ||
                 // Cursors out of sight. Kept last, as it is the only check that resolves cursor positions.
-                scrollbar_cursors.get_or_insert_with(collect_cursors).any_non_visible
+                (scrollbar_settings.cursors && scrollbar_cursors.get_or_insert_with(collect_cursors).any_non_visible)
             }
             ShowScrollbar::System => self.editor.read(cx).scroll_manager.scrollbars_visible(),
             ShowScrollbar::Always => true,
@@ -8391,6 +8391,7 @@ impl LineWithInvisibles {
         match whitespace_setting {
             ShowWhitespaceSetting::None => (),
             ShowWhitespaceSetting::All => invisible_iter.for_each(|(_, paint)| paint(window, cx)),
+            ShowWhitespaceSetting::Selection if selection_ranges.is_empty() => (),
             ShowWhitespaceSetting::Selection => invisible_iter.for_each(|([start, _], paint)| {
                 let invisible_point = DisplayPoint::new(row, start as u32);
                 if !selection_ranges
@@ -13838,7 +13839,7 @@ mod tests {
             });
         });
         let scrollbars = layout_scrollbars(150, cx);
-        assert!(scrollbars.visible);
+        assert!(!scrollbars.visible);
         assert!(scrollbars.cursor_markers.is_empty());
 
         cx.update(|_, cx| {

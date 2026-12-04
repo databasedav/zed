@@ -638,6 +638,7 @@ mod tests {
             },
             thinking_display: Default::default(),
             reasoning_summary: None,
+            terminal_output_limit_bytes: agent_settings::DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES,
         }
     }
 

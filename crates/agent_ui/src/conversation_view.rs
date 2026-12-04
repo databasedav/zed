@@ -19899,7 +19899,11 @@ pub(crate) mod tests {
         cx.write_to_clipboard(ClipboardItem::new_string(DEFAULT_THREAD_TITLE.into()));
         cx.dispatch_action(Paste);
         cx.run_until_parked();
-        assert_title(Some(DEFAULT_THREAD_TITLE), Some(DEFAULT_THREAD_TITLE), cx);
+        assert_title(None, Some(DEFAULT_THREAD_TITLE), cx);
+        assert!(connection.take_set_title_calls().is_empty());
+        cx.focus(&conversation_view);
+        cx.run_until_parked();
+        assert_title(Some(DEFAULT_THREAD_TITLE), None, cx);
         assert_eq!(
             connection.take_set_title_calls(),
             vec![(session_id.clone(), DEFAULT_THREAD_TITLE.into())]
@@ -19912,17 +19916,10 @@ pub(crate) mod tests {
                 thread.update_session_info(acp_v2::SessionInfoUpdate::new().title(title), cx);
             });
             cx.run_until_parked();
-            assert_title(title, Some(DEFAULT_THREAD_TITLE), cx);
+            assert_title(title, None, cx);
             assert!(connection.take_set_title_calls().is_empty());
         }
 
-        cx.update(|_, cx| {
-            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                let mut metadata = store.entry(thread_id).expect("thread metadata").clone();
-                metadata.title_override = None;
-                store.save(metadata, cx);
-            });
-        });
         thread.update(cx, |thread, cx| {
             thread.update_session_info(
                 acp_v2::SessionInfoUpdate::new().title("Agent title to keep"),
@@ -19932,6 +19929,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert_title(Some("Agent title to keep"), None, cx);
         assert!(connection.take_set_title_calls().is_empty());
+        cx.focus(&title_editor);
         cx.dispatch_action(editor::actions::DeleteLine);
         cx.run_until_parked();
         cx.write_to_clipboard(ClipboardItem::new_string("Agent title to keep".into()));
@@ -19939,6 +19937,12 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert_title(Some("Agent title to keep"), Some("Agent title to keep"), cx);
         assert!(connection.take_set_title_calls().is_empty());
+        cx.focus(&conversation_view);
+        cx.run_until_parked();
+        assert_eq!(
+            connection.take_set_title_calls(),
+            vec![(session_id.clone(), "Agent title to keep".into())]
+        );
         for title in [Some("Agent replacement after explicit choice"), None] {
             thread.update(cx, |thread, cx| {
                 let title = title
@@ -19947,7 +19951,7 @@ pub(crate) mod tests {
                 thread.update_session_info(acp_v2::SessionInfoUpdate::new().title(title), cx);
             });
             cx.run_until_parked();
-            assert_title(title, Some("Agent title to keep"), cx);
+            assert_title(title, None, cx);
             assert!(connection.take_set_title_calls().is_empty());
         }
 
@@ -19959,28 +19963,27 @@ pub(crate) mod tests {
         cx.focus(&title_editor);
 
         cx.dispatch_action(editor::actions::DeleteLine);
-        cx.simulate_input("My Custom Title");
+        cx.simulate_input("My  Custom Title");
 
         cx.run_until_parked();
 
-        title_editor.read_with(cx, |editor, cx| {
-            assert_eq!(editor.text(cx), "My Custom Title");
-        });
-        thread.read_with(cx, |thread, _cx| {
-            assert_eq!(thread.title(), Some("My Custom Title".into()));
-        });
-        assert_title(Some("My Custom Title"), Some("My Custom Title"), cx);
-        let title_calls = connection.take_set_title_calls();
+        assert_title(None, Some("My  Custom Title"), cx);
+        assert!(connection.take_set_title_calls().is_empty());
+        let response = connection.defer_next_title_response();
+        cx.focus(&conversation_view);
+        cx.run_until_parked();
         assert_eq!(
-            title_calls.last(),
-            Some(&(session_id.clone(), "My Custom Title".into()))
+            connection.take_set_title_calls(),
+            vec![(session_id, "My  Custom Title".into())]
         );
-        assert!(title_calls.iter().all(|(id, title)| {
-            id == &session_id && "My Custom Title".starts_with(title.as_ref())
-        }));
+        response
+            .send(Ok("My Custom Title".into()))
+            .expect("reply to rename");
+        cx.run_until_parked();
+        assert_title(Some("My Custom Title"), None, cx);
 
         cx.focus(&conversation_view);
-        for title in [Some("Subsequent Agent Title"), None] {
+        for title in [Some("Renamed in another client"), None] {
             thread.update(cx, |thread, cx| {
                 let title = title
                     .map(|title| MaybeUndefined::Value(title.into()))
@@ -19988,9 +19991,82 @@ pub(crate) mod tests {
                 thread.update_session_info(acp_v2::SessionInfoUpdate::new().title(title), cx);
             });
             cx.run_until_parked();
-            assert_title(title, Some("My Custom Title"), cx);
+            assert_title(title, None, cx);
             assert!(connection.take_set_title_calls().is_empty());
         }
+    }
+
+    #[gpui::test]
+    async fn test_empty_title_edit_restores_local_title(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        let title_editor = active_thread(&conversation_view, cx)
+            .read_with(cx, |view, _| view.title_editor.clone());
+        let thread_id = conversation_view.read_with(cx, |view, _| view.thread_id);
+        let store = cx.read(ThreadMetadataStore::global);
+        store.update(cx, |store, cx| {
+            store.set_title_override(thread_id, "Previous local title".into(), cx);
+        });
+        cx.run_until_parked();
+
+        cx.focus(&title_editor);
+        cx.dispatch_action(editor::actions::SelectAll);
+        cx.simulate_input("ab");
+        cx.dispatch_action(editor::actions::Backspace);
+        cx.run_until_parked();
+        cx.dispatch_action(editor::actions::Backspace);
+        cx.run_until_parked();
+        assert_eq!(title_editor.read_with(cx, |editor, cx| editor.text(cx)), "");
+        cx.focus(&conversation_view);
+        cx.run_until_parked();
+
+        assert!(connection.take_set_title_calls().is_empty());
+        assert_eq!(
+            title_editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "Previous local title"
+        );
+        store.read_with(cx, |store, _| {
+            assert_eq!(
+                store.entry(thread_id).unwrap().title_override.as_deref(),
+                Some("Previous local title")
+            );
+        });
+
+        let response = connection.defer_next_title_response();
+        cx.focus(&title_editor);
+        cx.dispatch_action(editor::actions::SelectAll);
+        cx.simulate_input("First  title");
+        cx.focus(&conversation_view);
+        cx.run_until_parked();
+        let calls = connection.take_set_title_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "First  title");
+
+        cx.focus(&title_editor);
+        cx.dispatch_action(editor::actions::SelectAll);
+        cx.simulate_input("Second");
+        cx.dispatch_action(editor::actions::DeleteLine);
+        cx.run_until_parked();
+        response
+            .send(Ok("First title".into()))
+            .expect("finish the earlier rename");
+        cx.run_until_parked();
+        assert_eq!(title_editor.read_with(cx, |editor, cx| editor.text(cx)), "");
+        cx.focus(&conversation_view);
+        cx.run_until_parked();
+        assert!(connection.take_set_title_calls().is_empty());
+        assert_eq!(
+            title_editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "First title"
+        );
+        store.read_with(cx, |store, _| {
+            let metadata = store.entry(thread_id).unwrap();
+            assert_eq!(metadata.title.as_deref(), Some("First title"));
+            assert!(metadata.title_override.is_none());
+        });
     }
 
     #[gpui::test]
