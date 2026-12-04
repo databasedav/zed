@@ -11628,10 +11628,22 @@ impl ThreadView {
         }
     }
 
-    fn select_previous_transcript_entry(
+    fn is_navigable_chat_message_entry(entry: &AgentThreadEntry, cx: &App) -> bool {
+        match entry {
+            AgentThreadEntry::UserMessage(message) => !message.content.source_blocks().is_empty(),
+            AgentThreadEntry::AssistantMessage(message) => message.chunks.iter().any(|chunk| {
+                matches!(
+                    chunk,
+                    AssistantMessageChunk::Message { block, .. } if block.visible_content(cx)
+                )
+            }),
+            _ => false,
+        }
+    }
+
+    fn select_previous_transcript_entry_matching(
         &mut self,
-        _: &SelectPreviousTranscriptEntry,
-        _window: &mut Window,
+        predicate: impl Fn(&AgentThreadEntry, &App) -> bool,
         cx: &mut Context<Self>,
     ) {
         let entries = self.thread.read(cx).entries();
@@ -11646,16 +11658,15 @@ impl ThreadView {
             .min(entries.len());
         let target = (0..end)
             .rev()
-            .find(|&index| Self::is_navigable_transcript_entry(&entries[index], cx));
+            .find(|&index| entries.get(index).is_some_and(|entry| predicate(entry, cx)));
         if let Some(target) = target {
             self.select_transcript_entry(target, cx);
         }
     }
 
-    fn select_next_transcript_entry(
+    fn select_next_transcript_entry_matching(
         &mut self,
-        _: &SelectNextTranscriptEntry,
-        _window: &mut Window,
+        predicate: impl Fn(&AgentThreadEntry, &App) -> bool,
         cx: &mut Context<Self>,
     ) {
         let entries = self.thread.read(cx).entries();
@@ -11667,10 +11678,46 @@ impl ThreadView {
             )
             .min(entries.len());
         let target = (start..entries.len())
-            .find(|&index| Self::is_navigable_transcript_entry(&entries[index], cx));
+            .find(|&index| entries.get(index).is_some_and(|entry| predicate(entry, cx)));
         if let Some(target) = target {
             self.select_transcript_entry(target, cx);
         }
+    }
+
+    fn select_previous_transcript_entry(
+        &mut self,
+        _: &SelectPreviousTranscriptEntry,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_previous_transcript_entry_matching(Self::is_navigable_transcript_entry, cx);
+    }
+
+    fn select_next_transcript_entry(
+        &mut self,
+        _: &SelectNextTranscriptEntry,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_next_transcript_entry_matching(Self::is_navigable_transcript_entry, cx);
+    }
+
+    fn select_previous_chat_message(
+        &mut self,
+        _: &SelectPreviousChatMessage,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_previous_transcript_entry_matching(Self::is_navigable_chat_message_entry, cx);
+    }
+
+    fn select_next_chat_message(
+        &mut self,
+        _: &SelectNextChatMessage,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_next_transcript_entry_matching(Self::is_navigable_chat_message_entry, cx);
     }
 
     fn select_transcript_entry(&mut self, entry_index: usize, cx: &mut Context<Self>) {
@@ -18427,6 +18474,8 @@ impl Render for ThreadView {
             .on_action(cx.listener(Self::scroll_output_to_next_message))
             .on_action(cx.listener(Self::select_previous_transcript_entry))
             .on_action(cx.listener(Self::select_next_transcript_entry))
+            .on_action(cx.listener(Self::select_previous_chat_message))
+            .on_action(cx.listener(Self::select_next_chat_message))
             .on_action(cx.listener(Self::toggle_selected_transcript_entry))
             .on_action(cx.listener(Self::toggle_search))
             .on_action(cx.listener(|this, _: &ToggleFastMode, window, cx| {

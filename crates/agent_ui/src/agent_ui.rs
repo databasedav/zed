@@ -402,6 +402,10 @@ actions!(
         SelectPreviousTranscriptEntry,
         /// Selects the next navigable entry in the agent transcript.
         SelectNextTranscriptEntry,
+        /// Selects the previous user or assistant message in the agent transcript.
+        SelectPreviousChatMessage,
+        /// Selects the next user or assistant message in the agent transcript.
+        SelectNextChatMessage,
         /// Toggles or activates the selected entry in the agent transcript.
         ToggleSelectedTranscriptEntry,
         /// Toggles in-thread search over the current agent thread's contents.

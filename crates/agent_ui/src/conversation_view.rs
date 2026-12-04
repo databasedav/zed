@@ -98,10 +98,11 @@ use crate::{
     OpenAddContextMenu, OpenAgentDiff, RejectAll, RejectOnce, RemoveFirstQueuedMessage,
     ResetThreadToDefaults, SaveThreadAsDefaults, ScrollOutputLineDown, ScrollOutputLineUp,
     ScrollOutputPageDown, ScrollOutputPageUp, ScrollOutputToBottom, ScrollOutputToNextMessage,
-    ScrollOutputToPreviousMessage, ScrollOutputToTop, SelectNextTranscriptEntry,
-    SelectPreviousTranscriptEntry, SendImmediately, SendNextQueuedMessage, ToggleFastMode,
-    ToggleInputOutputFocus, ToggleProfileSelector, ToggleSelectedTranscriptEntry,
-    ToggleSteerFirstQueuedMessage, ToggleThinkingEffortMenu, ToggleThinkingMode, UndoLastReject,
+    ScrollOutputToPreviousMessage, ScrollOutputToTop, SelectNextChatMessage,
+    SelectNextTranscriptEntry, SelectPreviousChatMessage, SelectPreviousTranscriptEntry,
+    SendImmediately, SendNextQueuedMessage, ToggleFastMode, ToggleInputOutputFocus,
+    ToggleProfileSelector, ToggleSelectedTranscriptEntry, ToggleSteerFirstQueuedMessage,
+    ToggleThinkingEffortMenu, ToggleThinkingMode, UndoLastReject,
 };
 
 const STOPWATCH_THRESHOLD: Duration = Duration::from_secs(1);

@@ -10888,6 +10888,102 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    async fn test_chat_message_navigation_skips_tool_calls_and_thoughts(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        cx.update(|_, cx| {
+            let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                "keymaps/default-linux.json",
+                cx,
+            )
+            .expect("default Linux keymap should load");
+            cx.bind_keys(bindings);
+        });
+
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![
+            acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(
+                "Thinking before tool".into(),
+            )),
+            acp::SessionUpdate::ToolCall(
+                acp::ToolCall::new("tool-1", "Inspect file")
+                    .kind(acp::ToolKind::Read)
+                    .status(acp::ToolCallStatus::Completed),
+            ),
+            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                "First visible answer".into(),
+            )),
+        ]);
+        open_thread_with_connection(&panel, connection.clone(), &mut cx);
+        send_message(&panel, &mut cx);
+
+        connection.set_next_prompt_updates(vec![
+            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new("   \n  ".into())),
+            acp::SessionUpdate::ToolCall(
+                acp::ToolCall::new("tool-2", "Run check")
+                    .kind(acp::ToolKind::Execute)
+                    .status(acp::ToolCallStatus::Completed),
+            ),
+            acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(
+                "Thinking before final reply".into(),
+            )),
+            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                "Second visible answer".into(),
+            )),
+        ]);
+        send_message(&panel, &mut cx);
+
+        let thread_view = panel.read_with(&cx, |panel, cx| {
+            panel
+                .active_thread_view(cx)
+                .expect("thread should be active")
+        });
+        let message_editor = thread_view.read_with(&cx, |view, _cx| view.message_editor.clone());
+
+        cx.focus(&message_editor);
+        cx.simulate_keystrokes("ctrl-k o");
+        cx.run_until_parked();
+        assert_transcript_selection(&thread_view, 7, &cx);
+
+        for expected_entry_index in [4, 3, 0, 0] {
+            cx.simulate_keystrokes("shift-up");
+            cx.run_until_parked();
+            assert_transcript_selection(&thread_view, expected_entry_index, &cx);
+        }
+
+        for expected_entry_index in [3, 4, 7, 7] {
+            cx.simulate_keystrokes("shift-down");
+            cx.run_until_parked();
+            assert_transcript_selection(&thread_view, expected_entry_index, &cx);
+        }
+
+        // Interleave entry-level navigation onto a tool call and thinking-only block.
+        cx.simulate_keystrokes("shift-pageup");
+        cx.run_until_parked();
+        assert_transcript_selection(&thread_view, 6, &cx);
+
+        cx.simulate_keystrokes("shift-up");
+        cx.run_until_parked();
+        assert_transcript_selection(&thread_view, 4, &cx);
+
+        thread_view.update_in(&mut cx, |view, window, cx| {
+            view.select_previous_transcript_entry_for_tests(window, cx);
+            view.select_previous_transcript_entry_for_tests(window, cx);
+            view.select_previous_transcript_entry_for_tests(window, cx);
+        });
+        assert_transcript_selection(&thread_view, 1, &cx);
+
+        cx.simulate_keystrokes("shift-down");
+        cx.run_until_parked();
+        assert_transcript_selection(&thread_view, 3, &cx);
+
+        // Shift+Up/Down must remain inactive while the message editor has focus.
+        cx.focus(&message_editor);
+        cx.simulate_keystrokes("shift-up");
+        cx.run_until_parked();
+        assert_transcript_selection(&thread_view, 3, &cx);
+    }
+
     fn assert_transcript_selection(
         thread_view: &Entity<ThreadView>,
         expected_entry_index: usize,
