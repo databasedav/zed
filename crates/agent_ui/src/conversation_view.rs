@@ -19792,7 +19792,7 @@ pub(crate) mod tests {
         });
         add_to_workspace(conversation_view, cx);
         let title_editor = subagent_view.update_in(cx, |view, window, cx| {
-            view.rename("Subagent title".into(), window, cx);
+            view.sync_title_editor("Subagent title".into(), window, cx);
             view.title_editor.clone()
         });
 

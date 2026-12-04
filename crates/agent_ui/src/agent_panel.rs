@@ -11731,14 +11731,16 @@ mod tests {
                     store
                         .read(cx)
                         .entry(thread_id)
-                        .and_then(|entry| entry.title_override.as_deref()),
-                    Some(title),
+                        .and_then(|entry| entry.title()),
+                    Some(title.into()),
                 );
             });
         }
 
-        thread_view.update_in(&mut cx, |view, window, cx| {
-            view.rename("Renamed from the sidebar".into(), window, cx);
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.set_title_override(thread_id, "Renamed from the sidebar".into(), cx);
+            });
         });
         cx.run_until_parked();
         title_editor.read_with(&cx, |editor, cx| {
@@ -15464,12 +15466,18 @@ mod tests {
         // Empty threads render a placeholder instead of the focusable title editor.
         send_message(&panel, &mut cx);
 
+        let thread_id = active_thread_id(&panel, &cx);
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.set_title_override(thread_id, "Original title".into(), cx);
+            });
+        });
+        cx.run_until_parked();
         let thread_view = panel.read_with(&cx, |panel, cx| {
             assert!(panel.active_thread_has_messages(cx));
             panel.active_thread_view(cx).expect("thread should be open")
         });
-        let (title_editor, message_editor) = thread_view.update_in(&mut cx, |view, window, cx| {
-            view.rename("Original title".into(), window, cx);
+        let (title_editor, message_editor) = thread_view.read_with(&cx, |view, cx| {
             (
                 view.title_editor.clone(),
                 view.message_editor.read(cx).editor().clone(),
@@ -15508,7 +15516,13 @@ mod tests {
 
         thread_view.read_with(&cx, |view, cx| {
             assert_eq!(view.title_editor.read(cx).text(cx), "Renamed thread");
-            assert_eq!(view.thread.read(cx).title(), Some("Renamed thread".into()));
+            assert_eq!(
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(thread_id)
+                    .and_then(|entry| entry.title()),
+                Some("Renamed thread".into()),
+            );
         });
 
         if let Some(normal_mode) = normal_mode {
