@@ -172,6 +172,9 @@ pub const SUBAGENT_SESSION_INFO_META_KEY: &str = "subagent_session_info";
 /// Key used in ACP ToolCall meta to store background command / scheduled timer metadata
 pub const BACKGROUND_TASK_INFO_META_KEY: &str = "background_task_info";
 
+/// Key used in ACP UserMessage / ToolCall meta to store structured inter-agent message metadata
+pub const AGENT_MESSAGE_INFO_META_KEY: &str = "agent_message_info";
+
 pub const SANDBOX_AUTHORIZATION_META_KEY: &str = "sandbox_authorization";
 
 /// Stable `PermissionOption` ids for the sandbox-escalation approval prompt.
@@ -416,6 +419,72 @@ pub fn background_task_info_from_meta(meta: &Option<acp_v2::Meta>) -> Option<Bac
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMessageKind {
+    SubagentPrompt,
+    SubagentSteer,
+    SubagentResult,
+    ThreadMessage,
+    ThreadReply,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMessageDirection {
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMessageSenderKind {
+    User,
+    ParentAgent,
+    Subagent,
+    PeerThread,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AgentMessageInfo {
+    pub kind: AgentMessageKind,
+    pub direction: AgentMessageDirection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_kind: Option<AgentMessageSenderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hops: Option<u8>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expect_reply: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupt: bool,
+}
+
+pub fn agent_message_info_from_meta(meta: &Option<acp_v2::Meta>) -> Option<AgentMessageInfo> {
+    meta.as_ref()
+        .and_then(|m| m.get(AGENT_MESSAGE_INFO_META_KEY))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+}
+
 #[derive(Debug)]
 pub struct UserMessage {
     pub identity: MessageIdentity,
@@ -443,9 +512,72 @@ pub enum MessageKind {
 }
 
 impl UserMessage {
+    pub fn agent_message_info(&self) -> Option<AgentMessageInfo> {
+        agent_message_info_from_meta(&self.meta)
+    }
+
     fn to_markdown(&self, cx: &App) -> String {
         let mut markdown = String::new();
-        writeln!(markdown, "## User").unwrap();
+        if let Some(info) = self.agent_message_info() {
+            let label = match info.direction {
+                AgentMessageDirection::Outgoing => info.recipient_label.as_deref(),
+                AgentMessageDirection::Incoming => info.sender_label.as_deref(),
+            }
+            .map(str::trim)
+            .filter(|label| !label.is_empty());
+            match info.kind {
+                AgentMessageKind::SubagentResult => {
+                    writeln!(
+                        markdown,
+                        "## Subagent Result ({})",
+                        label.unwrap_or("Subagent")
+                    )
+                    .unwrap();
+                }
+                AgentMessageKind::SubagentSteer => {
+                    let prefix = if info.interrupt { "Interrupt" } else { "Steer" };
+                    let who = if info.sender_kind == Some(AgentMessageSenderKind::User) {
+                        "You"
+                    } else {
+                        label.unwrap_or("Parent Agent")
+                    };
+                    writeln!(markdown, "## {prefix} ({who})").unwrap();
+                }
+                AgentMessageKind::SubagentPrompt => {
+                    if info.sender_kind == Some(AgentMessageSenderKind::User) {
+                        writeln!(markdown, "## User").unwrap();
+                    } else {
+                        writeln!(markdown, "## From {}", label.unwrap_or("Parent Agent")).unwrap();
+                    }
+                }
+                AgentMessageKind::ThreadMessage => {
+                    let preposition = match info.direction {
+                        AgentMessageDirection::Outgoing => "To",
+                        AgentMessageDirection::Incoming => "From",
+                    };
+                    writeln!(
+                        markdown,
+                        "## Thread Message ({preposition} {})",
+                        label.unwrap_or("Peer Thread")
+                    )
+                    .unwrap();
+                }
+                AgentMessageKind::ThreadReply => {
+                    let preposition = match info.direction {
+                        AgentMessageDirection::Outgoing => "To",
+                        AgentMessageDirection::Incoming => "From",
+                    };
+                    writeln!(
+                        markdown,
+                        "## Thread Reply ({preposition} {})",
+                        label.unwrap_or("Peer Thread")
+                    )
+                    .unwrap();
+                }
+            }
+        } else {
+            writeln!(markdown, "## User").unwrap();
+        }
         writeln!(markdown).unwrap();
         writeln!(markdown, "{}", self.content.to_markdown(cx)).unwrap();
         writeln!(markdown).unwrap();
@@ -2072,6 +2204,33 @@ impl ToolCall {
     pub fn is_subagent(&self) -> bool {
         self.tool_name.as_ref().is_some_and(|s| s == "spawn_agent")
             || self.subagent_session_info.is_some()
+    }
+
+    pub fn is_subagent_steer(&self) -> bool {
+        self.subagent_session_info
+            .as_ref()
+            .is_some_and(|info| info.is_steer)
+    }
+
+    pub fn is_message_thread(&self) -> bool {
+        if self.tool_name.as_deref() == Some("message_thread")
+            || self.name.as_deref() == Some("message_thread")
+        {
+            return true;
+        }
+        self.raw_input
+            .as_ref()
+            .and_then(|value| value.as_object())
+            .is_some_and(|object| {
+                object
+                    .get("target_thread_id")
+                    .and_then(|value| value.as_str())
+                    .is_some()
+                    && object
+                        .get("message")
+                        .and_then(|value| value.as_str())
+                        .is_some()
+            })
     }
 
     pub fn is_background_task(&self) -> bool {
@@ -4346,6 +4505,9 @@ pub struct AcpThread {
     /// Cross-thread automation hop depth for loop prevention. Human prompts reset
     /// this to 0; incoming cross-thread messages set it to sender_hop + 1.
     cross_thread_hop: u8,
+    /// Optional metadata queued for the next local user message pushed into this thread
+    /// (used to tag native subagent prompts and steers with sender metadata).
+    queued_user_message_meta: std::collections::VecDeque<acp_v2::Meta>,
 }
 
 enum IdleSleepPrevention {
@@ -4702,6 +4864,7 @@ impl AcpThread {
             cancelling_follow_up_task: None,
             follow_up_interrupts_in_flight: 0,
             cross_thread_hop: 0,
+            queued_user_message_meta: std::collections::VecDeque::new(),
         }
     }
 
@@ -5935,6 +6098,7 @@ impl AcpThread {
             acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk {
                 content,
                 message_id,
+                meta,
                 ..
             }) => {
                 let content = content::from_v1(content).map_err(acp_v1::Error::from)?;
@@ -5955,13 +6119,18 @@ impl AcpThread {
                         let already_in_user_message = message.is_optimistic
                             && message.content.source_blocks().contains(&content)
                             && can_merge_message_chunks(protocol_id.as_ref(), message_id.as_ref());
-                        if already_in_user_message && protocol_id.is_none() {
-                            *protocol_id = message_id.clone();
+                        if already_in_user_message {
+                            if protocol_id.is_none() {
+                                *protocol_id = message_id.clone();
+                            }
+                            if message.meta.is_none() {
+                                message.meta = meta.clone();
+                            }
                         }
                         already_in_user_message
                     });
                 if !already_in_user_message {
-                    self.push_user_content_block_from_agent(message_id, content, cx);
+                    self.push_user_content_block_from_agent(message_id, content, meta, cx);
                 }
             }
             acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk {
@@ -6601,6 +6770,26 @@ impl AcpThread {
             None,
             chunk,
             indented,
+            None,
+            cx,
+        )
+    }
+
+    pub fn push_user_content_block_with_meta(
+        &mut self,
+        client_id: Option<ClientUserMessageId>,
+        protocol_id: Option<acp_v1::MessageId>,
+        chunk: acp_v2::ContentBlock,
+        meta: Option<acp_v2::Meta>,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_user_content_block_with_protocol_id(
+            client_id,
+            false,
+            protocol_id,
+            chunk,
+            false,
+            meta,
             cx,
         )
     }
@@ -6609,6 +6798,7 @@ impl AcpThread {
         &mut self,
         id: Option<acp_v1::MessageId>,
         chunk: acp_v2::ContentBlock,
+        meta: Option<acp_v2::Meta>,
         cx: &mut Context<Self>,
     ) {
         let client_id = self
@@ -6619,7 +6809,7 @@ impl AcpThread {
                     .map(ClientUserMessageId::from_message_id)
             })
             .flatten();
-        self.push_user_content_block_with_protocol_id(client_id, false, id, chunk, false, cx)
+        self.push_user_content_block_with_protocol_id(client_id, false, id, chunk, false, meta, cx)
     }
 
     fn push_user_content_block_with_protocol_id(
@@ -6629,6 +6819,7 @@ impl AcpThread {
         protocol_id: Option<acp_v1::MessageId>,
         chunk: acp_v2::ContentBlock,
         indented: bool,
+        meta: Option<acp_v2::Meta>,
         cx: &mut Context<Self>,
     ) {
         let language_registry = self.project.read(cx).languages().clone();
@@ -6636,9 +6827,12 @@ impl AcpThread {
         let entries_len = self.entries.len();
         self.flush_streaming_text(cx);
 
+        let incoming_agent_msg = agent_message_info_from_meta(&meta);
+
         if let Some(last_entry) = self.entries.last_mut()
             && let AgentThreadEntry::UserMessage(UserMessage {
                 identity: MessageIdentity::Legacy(existing_protocol_id),
+                meta: existing_meta,
                 client_id: existing_client_id,
                 content,
                 is_optimistic: existing_is_optimistic,
@@ -6651,6 +6845,22 @@ impl AcpThread {
                 && !is_optimistic
                 && existing_protocol_id.is_none()
                 && protocol_id.is_some())
+            && {
+                let existing_agent_msg = agent_message_info_from_meta(existing_meta);
+                match (&existing_agent_msg, &incoming_agent_msg) {
+                    (None, None) => true,
+                    (Some(existing), Some(incoming)) => {
+                        existing == incoming
+                            && protocol_id.is_some()
+                            && existing_protocol_id.as_ref() == protocol_id.as_ref()
+                    }
+                    (Some(_), None) => {
+                        protocol_id.is_some()
+                            && existing_protocol_id.as_ref() == protocol_id.as_ref()
+                    }
+                    (None, Some(_)) => false,
+                }
+            }
         {
             if let Some(incoming_client_id) = incoming_client_id {
                 *existing_client_id = Some(incoming_client_id);
@@ -6658,6 +6868,9 @@ impl AcpThread {
             *existing_is_optimistic |= is_optimistic;
             if existing_protocol_id.is_none() {
                 *existing_protocol_id = protocol_id;
+            }
+            if existing_meta.is_none() && meta.is_some() {
+                *existing_meta = meta;
             }
             content.append_prompt(chunk, &language_registry, path_style, cx);
             let idx = entries_len - 1;
@@ -6668,7 +6881,7 @@ impl AcpThread {
             self.push_entry(
                 AgentThreadEntry::UserMessage(UserMessage {
                     identity: MessageIdentity::Legacy(protocol_id),
-                    meta: None,
+                    meta,
                     client_id: incoming_client_id,
                     is_optimistic,
                     content,
@@ -8911,10 +9124,25 @@ impl AcpThread {
         })
     }
 
+    pub fn queue_next_user_message_meta(&mut self, meta: acp_v2::Meta) {
+        self.queued_user_message_meta.push_back(meta);
+    }
+
     pub fn upsert_local_user_message(
         &mut self,
         id: ClientUserMessageId,
         content: Vec<acp_v2::ContentBlock>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let meta = self.queued_user_message_meta.pop_front();
+        self.upsert_local_user_message_with_meta(id, content, meta, cx)
+    }
+
+    pub fn upsert_local_user_message_with_meta(
+        &mut self,
+        id: ClientUserMessageId,
+        content: Vec<acp_v2::ContentBlock>,
+        meta: Option<acp_v2::Meta>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let previous_entry_count = self.entries.len();
@@ -8928,6 +9156,9 @@ impl AcpThread {
         };
         message.client_id = Some(id);
         message.is_optimistic = false;
+        if meta.is_some() {
+            message.meta = meta;
+        }
         message
             .content
             .replace_prompt(content, &language_registry, path_style, cx);
@@ -17500,6 +17731,7 @@ mod tests {
                 None,
                 "Typed prompt".into(),
                 false,
+                None,
                 cx,
             );
             thread
@@ -17533,6 +17765,132 @@ mod tests {
                 agent_message.identity,
                 MessageIdentity::Legacy(Some("agent_user_chunk".into()))
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_user_message_chunk_preserves_agent_message_info_and_prevents_merging(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let connection = Rc::new(FakeAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(project, PathList::new(&[Path::new(path!("/test"))]), cx)
+            })
+            .await
+            .unwrap();
+
+        let make_meta = |sender_id: &str, sender_label: &str, status: &str| {
+            let mut meta = acp_v1::Meta::new();
+            meta.insert(
+                AGENT_MESSAGE_INFO_META_KEY.to_string(),
+                serde_json::json!({
+                    "kind": "subagent_result",
+                    "direction": "incoming",
+                    "sender_kind": "subagent",
+                    "sender_id": sender_id,
+                    "sender_label": sender_label,
+                    "status": status,
+                }),
+            );
+            meta
+        };
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::UserMessageChunk(
+                        acp_v1::ContentChunk::new("Result from worker A".into()).meta(make_meta(
+                            "sub-a",
+                            "Worker A",
+                            "completed",
+                        )),
+                    ),
+                    cx,
+                )
+                .unwrap();
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::UserMessageChunk(
+                        acp_v1::ContentChunk::new("Result from worker B".into())
+                            .meta(make_meta("sub-b", "Worker B", "failed")),
+                    ),
+                    cx,
+                )
+                .unwrap();
+
+            let mut queued_meta = acp_v2::Meta::new();
+            queued_meta.insert(
+                AGENT_MESSAGE_INFO_META_KEY.to_string(),
+                serde_json::json!({
+                    "kind": "subagent_steer",
+                    "direction": "incoming",
+                    "sender_kind": "parent_agent",
+                    "sender_id": "parent-1",
+                    "sender_label": "Coordinator",
+                    "interrupt": true,
+                }),
+            );
+            thread.queue_next_user_message_meta(queued_meta);
+            thread
+                .upsert_local_user_message(
+                    ClientUserMessageId::new(),
+                    vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                        "Focus on parser tests",
+                    ))],
+                    cx,
+                )
+                .unwrap();
+        });
+
+        thread.update(cx, |thread, cx| {
+            assert_eq!(thread.entries.len(), 3);
+
+            let AgentThreadEntry::UserMessage(first) = &thread.entries[0] else {
+                panic!("expected first entry to be UserMessage");
+            };
+            assert_eq!(first.content.to_markdown(cx), "Result from worker A");
+            let first_info = first
+                .agent_message_info()
+                .expect("first agent_message_info");
+            assert_eq!(first_info.kind, AgentMessageKind::SubagentResult);
+            assert_eq!(first_info.direction, AgentMessageDirection::Incoming);
+            assert_eq!(
+                first_info.sender_kind,
+                Some(AgentMessageSenderKind::Subagent)
+            );
+            assert_eq!(first_info.sender_id.as_deref(), Some("sub-a"));
+            assert_eq!(first_info.sender_label.as_deref(), Some("Worker A"));
+            assert_eq!(first_info.status.as_deref(), Some("completed"));
+
+            let AgentThreadEntry::UserMessage(second) = &thread.entries[1] else {
+                panic!("expected second entry to be UserMessage");
+            };
+            assert_eq!(second.content.to_markdown(cx), "Result from worker B");
+            let second_info = second
+                .agent_message_info()
+                .expect("second agent_message_info");
+            assert_eq!(second_info.sender_id.as_deref(), Some("sub-b"));
+            assert_eq!(second_info.status.as_deref(), Some("failed"));
+
+            let AgentThreadEntry::UserMessage(third) = &thread.entries[2] else {
+                panic!("expected third entry to be UserMessage");
+            };
+            assert_eq!(third.content.to_markdown(cx), "Focus on parser tests");
+            let third_info = third
+                .agent_message_info()
+                .expect("third agent_message_info");
+            assert_eq!(third_info.kind, AgentMessageKind::SubagentSteer);
+            assert_eq!(
+                third_info.sender_kind,
+                Some(AgentMessageSenderKind::ParentAgent)
+            );
+            assert_eq!(third_info.sender_label.as_deref(), Some("Coordinator"));
+            assert!(third_info.interrupt);
         });
     }
 

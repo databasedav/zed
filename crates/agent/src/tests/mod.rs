@@ -6404,7 +6404,7 @@ async fn test_subagent_tool_call_end_to_end(cx: &mut TestAppContext) {
     assert_eq!(
         subagent_thread.read_with(cx, |thread, cx| thread.to_markdown(cx)),
         indoc! {"
-            ## User
+            ## From Parent Agent
 
             subagent task prompt
 
@@ -6447,6 +6447,12 @@ async fn test_subagent_tool_call_end_to_end(cx: &mut TestAppContext) {
             ## Assistant
 
             Working while subagent runs
+
+            ## Subagent Result (label)
+
+            subagent task response
+
+            ## Assistant
 
             Response
 
@@ -6583,7 +6589,7 @@ async fn test_subagent_tool_output_does_not_include_thinking(cx: &mut TestAppCon
     assert_eq!(
         subagent_thread.read_with(cx, |thread, cx| thread.to_markdown(cx)),
         indoc! {"
-            ## User
+            ## From Parent Agent
 
             subagent task prompt
 
@@ -6622,6 +6628,12 @@ async fn test_subagent_tool_output_does_not_include_thinking(cx: &mut TestAppCon
 
             **Tool Call: label**
             Status: Completed
+
+            subagent task response 1
+
+            subagent task response 2
+
+            ## Subagent Result (label)
 
             subagent task response 1
 
@@ -6767,7 +6779,7 @@ async fn test_subagent_tool_call_cancellation_during_task_prompt(cx: &mut TestAp
         assert_eq!(
             thread.to_markdown(cx),
             indoc! {"
-                ## User
+                ## From Parent Agent
 
                 subagent task prompt
 
@@ -6996,7 +7008,7 @@ async fn test_subagent_tool_resume_session(cx: &mut TestAppContext) {
     assert_eq!(
         subagent_acp_thread.read_with(cx, |thread, cx| thread.to_markdown(cx)),
         indoc! {"
-            ## User
+            ## From Parent Agent
 
             do the first task
 
@@ -7004,7 +7016,7 @@ async fn test_subagent_tool_resume_session(cx: &mut TestAppContext) {
 
             first task response
 
-            ## User
+            ## From Parent Agent
 
             do the follow-up task
 

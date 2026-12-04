@@ -3068,9 +3068,48 @@ impl NativeAgentConnection {
                                     thread.upsert_local_user_message(message.id, content, cx)
                                 })??;
                             }
-                            ThreadEvent::SubagentResultBoundary => {
+                            ThreadEvent::SubagentResultBoundary(results) => {
                                 assistant_message_id =
                                     uuid::Uuid::new_v4().to_string().into();
+                                for result in results {
+                                    let info = acp_thread::AgentMessageInfo {
+                                        kind: acp_thread::AgentMessageKind::SubagentResult,
+                                        direction: acp_thread::AgentMessageDirection::Incoming,
+                                        sender_kind: Some(
+                                            acp_thread::AgentMessageSenderKind::Subagent,
+                                        ),
+                                        sender_id: Some(result.session_id.0.to_string()),
+                                        sender_label: Some(result.label.to_string()),
+                                        sender_agent: None,
+                                        sender_workspace: None,
+                                        recipient_id: None,
+                                        recipient_label: None,
+                                        recipient_agent: None,
+                                        delivery_mode: None,
+                                        status: Some(result.status.as_str().to_string()),
+                                        hop: None,
+                                        max_hops: None,
+                                        expect_reply: false,
+                                        interrupt: false,
+                                    };
+                                    if let Ok(info_value) = serde_json::to_value(&info) {
+                                        let meta = acp_v2::Meta::from_iter([(
+                                            acp_thread::AGENT_MESSAGE_INFO_META_KEY.into(),
+                                            info_value,
+                                        )]);
+                                        let message_id: agent_client_protocol::v1::schema::MessageId =
+                                            uuid::Uuid::new_v4().to_string().into();
+                                        acp_thread.update(cx, |thread, cx| {
+                                            thread.push_user_content_block_with_meta(
+                                                None,
+                                                Some(message_id),
+                                                result.output.into(),
+                                                Some(meta),
+                                                cx,
+                                            );
+                                        })?;
+                                    }
+                                }
                             }
                             ThreadEvent::DiscardLastAssistantMessage => {
                                 assistant_message_id =
@@ -3840,7 +3879,12 @@ impl NativeAgent {
                 if is_running {
                     let entry_count = acp_thread.read(cx).entries().len();
                     let pending_steers = subagent_thread.update(cx, |thread, cx| {
-                        thread.enqueue_subagent_steer(message, interrupt, cx)
+                        thread.enqueue_subagent_steer(
+                            message,
+                            interrupt,
+                            crate::SubagentSteerSource::ParentAgent,
+                            cx,
+                        )
                     });
                     if interrupt {
                         self.interrupt_session_for_follow_up(&subagent_session_id);
@@ -4090,7 +4134,11 @@ impl NativeAgent {
                 subagent_thread.clone(),
                 acp_thread.clone(),
                 None,
+                None,
+                Some(parent_session_id.clone()),
                 message,
+                crate::SubagentSteerSource::ParentAgent,
+                false,
                 cx,
             )
             .await;
@@ -4461,7 +4509,12 @@ impl acp_thread::AgentConnection for NativeAgentConnection {
             || subagent_acp_thread.read(cx).status() != acp_thread::ThreadStatus::Idle;
         if is_running {
             subagent_thread.update(cx, |thread, cx| {
-                thread.enqueue_subagent_steer(message, interrupt, cx);
+                thread.enqueue_subagent_steer(
+                    message,
+                    interrupt,
+                    crate::SubagentSteerSource::User,
+                    cx,
+                );
             });
             if interrupt {
                 self.0.update(cx, |agent, _cx| {
@@ -4556,7 +4609,9 @@ impl acp_thread::AgentConnection for NativeAgentConnection {
         let parent_session_id = parent_session_id.clone();
         let subagent_session_id = subagent_session_id.clone();
         cx.spawn(async move |cx| {
-            let send_result = handle.send(message, cx).await;
+            let send_result = handle
+                .send_with_source(message, crate::SubagentSteerSource::User, false, cx)
+                .await;
             cx.update(|cx| {
                 session_info.message_end_index = Some(handle.num_entries(cx).saturating_sub(1));
                 let meta = acp_v2::Meta::from_iter([(
@@ -5247,7 +5302,12 @@ impl ThreadEnvironment for NativeThreadEnvironment {
         if is_running {
             let entry_count = acp_thread.read(cx).entries().len();
             let pending_steers = subagent_thread.update(cx, |thread, cx| {
-                thread.enqueue_subagent_steer(message, interrupt, cx)
+                thread.enqueue_subagent_steer(
+                    message,
+                    interrupt,
+                    crate::SubagentSteerSource::ParentAgent,
+                    cx,
+                )
             });
             if interrupt {
                 self.agent.update(cx, |agent, _cx| {
@@ -5460,6 +5520,26 @@ impl NativeSubagentHandle {
             acp_thread,
         }
     }
+    fn send_with_source(
+        &self,
+        message: String,
+        source: crate::SubagentSteerSource,
+        is_steer: bool,
+        cx: &AsyncApp,
+    ) -> Task<crate::SubagentSendResult> {
+        run_subagent_turn_loop(
+            self.session_id.clone(),
+            self.subagent_thread.clone(),
+            self.acp_thread.clone(),
+            Some(self.parent_thread.clone()),
+            Some(self.parent_acp_thread.clone()),
+            None,
+            message,
+            source,
+            is_steer,
+            cx,
+        )
+    }
 }
 
 fn run_subagent_turn_loop(
@@ -5467,7 +5547,11 @@ fn run_subagent_turn_loop(
     thread: Entity<Thread>,
     acp_thread: Entity<acp_thread::AcpThread>,
     parent_thread: Option<WeakEntity<Thread>>,
+    parent_acp_thread: Option<WeakEntity<acp_thread::AcpThread>>,
+    parent_session_id: Option<acp_v2::SessionId>,
     message: String,
+    initial_source: crate::SubagentSteerSource,
+    initial_is_steer: bool,
     cx: &AsyncApp,
 ) -> Task<crate::SubagentSendResult> {
     cx.spawn(async move |cx| {
@@ -5483,9 +5567,82 @@ fn run_subagent_turn_loop(
         });
 
         let mut current_message = message;
+        let mut current_source = initial_source;
+        let mut current_is_steer = initial_is_steer;
+        let mut current_was_interrupted = false;
         let response = loop {
             let prompt_message = current_message;
+            let turn_source = current_source;
+            let turn_is_steer = current_is_steer;
+            let turn_was_interrupted = current_was_interrupted;
             let (task, token_limit_rx, _subscription) = cx.update(|cx| {
+                let sender_kind = match turn_source {
+                    crate::SubagentSteerSource::ParentAgent => {
+                        acp_thread::AgentMessageSenderKind::ParentAgent
+                    }
+                    crate::SubagentSteerSource::User => acp_thread::AgentMessageSenderKind::User,
+                };
+                let (sender_id, sender_label) = match turn_source {
+                    crate::SubagentSteerSource::ParentAgent => {
+                        let resolved_parent_id = parent_session_id
+                            .as_ref()
+                            .map(|id| id.0.to_string())
+                            .or_else(|| {
+                                thread
+                                    .read(cx)
+                                    .parent_thread_id()
+                                    .map(|id| id.0.to_string())
+                            });
+                        let resolved_parent_label = parent_acp_thread
+                            .as_ref()
+                            .and_then(|parent| parent.upgrade())
+                            .and_then(|parent| parent.read(cx).title())
+                            .map(|title| title.to_string())
+                            .filter(|title| !title.is_empty())
+                            .or_else(|| {
+                                parent_thread
+                                    .as_ref()
+                                    .and_then(|parent| parent.upgrade())
+                                    .and_then(|parent| parent.read(cx).title())
+                                    .map(|title| title.to_string())
+                                    .filter(|title| !title.is_empty())
+                            });
+                        (resolved_parent_id, resolved_parent_label)
+                    }
+                    crate::SubagentSteerSource::User => (None, None),
+                };
+                let info = acp_thread::AgentMessageInfo {
+                    kind: if turn_is_steer {
+                        acp_thread::AgentMessageKind::SubagentSteer
+                    } else {
+                        acp_thread::AgentMessageKind::SubagentPrompt
+                    },
+                    direction: acp_thread::AgentMessageDirection::Incoming,
+                    sender_kind: Some(sender_kind),
+                    sender_id,
+                    sender_label,
+                    sender_agent: None,
+                    sender_workspace: None,
+                    recipient_id: Some(subagent_session_id.0.to_string()),
+                    recipient_label: acp_thread.read(cx).title().map(|title| title.to_string()),
+                    recipient_agent: None,
+                    delivery_mode: None,
+                    status: None,
+                    hop: None,
+                    max_hops: None,
+                    expect_reply: false,
+                    interrupt: turn_was_interrupted,
+                };
+                if let Ok(info_value) = serde_json::to_value(&info) {
+                    let meta = acp_v2::Meta::from_iter([(
+                        acp_thread::AGENT_MESSAGE_INFO_META_KEY.into(),
+                        info_value,
+                    )]);
+                    acp_thread.update(cx, |acp_thread, _| {
+                        acp_thread.queue_next_user_message_meta(meta);
+                    });
+                }
+
                 let ratio_before_prompt = thread
                     .read(cx)
                     .latest_token_usage()
@@ -5546,7 +5703,7 @@ fn run_subagent_turn_loop(
             let queued_steer = cx.update(|cx| {
                 thread.update(cx, |thread, _| thread.take_queued_subagent_steer())
             });
-            if let Some((steered_message, was_interrupted)) = queued_steer {
+            if let Some((steered_message, was_interrupted, steer_source)) = queued_steer {
                 let can_continue_into_steer = match &turn_response {
                     Ok(acp_v2::StopReason::EndTurn) => true,
                     Ok(acp_v2::StopReason::Cancelled) if was_interrupted => true,
@@ -5554,6 +5711,9 @@ fn run_subagent_turn_loop(
                 };
                 if can_continue_into_steer {
                     current_message = steered_message;
+                    current_source = steer_source;
+                    current_is_steer = true;
+                    current_was_interrupted = was_interrupted;
                     continue;
                 }
             }
@@ -5707,14 +5867,7 @@ impl SubagentHandle for NativeSubagentHandle {
     }
 
     fn send(&self, message: String, cx: &AsyncApp) -> Task<crate::SubagentSendResult> {
-        run_subagent_turn_loop(
-            self.session_id.clone(),
-            self.subagent_thread.clone(),
-            self.acp_thread.clone(),
-            Some(self.parent_thread.clone()),
-            message,
-            cx,
-        )
+        self.send_with_source(message, crate::SubagentSteerSource::ParentAgent, false, cx)
     }
 
     fn complete(

@@ -223,13 +223,20 @@ pub enum SubagentResultStatus {
 }
 
 impl SubagentResultStatus {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Completed => "completed",
             Self::Error => "error",
             Self::Canceled => "canceled",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentSteerSource {
+    ParentAgent,
+    User,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1129,7 +1136,7 @@ pub struct AvailableModel {
 #[derive(Debug)]
 pub enum ThreadEvent {
     UserMessage(UserMessage),
-    SubagentResultBoundary,
+    SubagentResultBoundary(Vec<SubagentResultMessage>),
     DiscardLastAssistantMessage,
     AgentText(String),
     AgentThinking(String),
@@ -1608,7 +1615,7 @@ pub struct Thread {
     pending_subagent_results: Vec<SubagentResultMessage>,
     pending_canceled_subagent_results: Vec<SubagentResultMessage>,
     completed_background_tool_calls: HashMap<LanguageModelToolUseId, CompletedBackgroundToolCall>,
-    queued_subagent_steers: std::collections::VecDeque<String>,
+    queued_subagent_steers: std::collections::VecDeque<(String, SubagentSteerSource)>,
     steered_interrupt_requested: bool,
     active_subagent_run: bool,
     inherits_parent_model_settings: bool,
@@ -1903,10 +1910,10 @@ impl Thread {
                     }
                 }
                 Message::Resume => {}
-                Message::SubagentResult { .. } => {
+                Message::SubagentResult { results, .. } => {
                     stream
                         .sender
-                        .unbounded_send(Ok(ThreadEvent::SubagentResultBoundary))
+                        .unbounded_send(Ok(ThreadEvent::SubagentResultBoundary(results.clone())))
                         .ok();
                 }
                 Message::Compaction(info) => {
@@ -2907,9 +2914,10 @@ impl Thread {
         &mut self,
         message: String,
         interrupt: bool,
+        source: SubagentSteerSource,
         cx: &mut Context<Self>,
     ) -> usize {
-        self.queued_subagent_steers.push_back(message);
+        self.queued_subagent_steers.push_back((message, source));
         self.end_turn_at_next_boundary = true;
         if interrupt {
             self.steered_interrupt_requested = true;
@@ -2918,19 +2926,23 @@ impl Thread {
         self.queued_subagent_steers.len()
     }
 
-    pub fn take_queued_subagent_steer(&mut self) -> Option<(String, bool)> {
+    pub fn take_queued_subagent_steer(&mut self) -> Option<(String, bool, SubagentSteerSource)> {
         let was_interrupted = std::mem::replace(&mut self.steered_interrupt_requested, false);
         if self.queued_subagent_steers.is_empty() {
             self.end_turn_at_next_boundary = false;
             return None;
         }
-        let combined = self
-            .queued_subagent_steers
-            .drain(..)
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let mut combined_parts = Vec::with_capacity(self.queued_subagent_steers.len());
+        let mut source = SubagentSteerSource::ParentAgent;
+        for (message, steer_source) in self.queued_subagent_steers.drain(..) {
+            combined_parts.push(message);
+            if steer_source == SubagentSteerSource::User {
+                source = SubagentSteerSource::User;
+            }
+        }
+        let combined = combined_parts.join("\n\n");
         self.end_turn_at_next_boundary = false;
-        Some((combined, was_interrupted))
+        Some((combined, was_interrupted, source))
     }
 
     pub fn cancel_turn(&mut self, cx: &mut Context<Self>) -> Task<()> {
@@ -3193,13 +3205,23 @@ impl Thread {
     }
 
     pub fn flush_pending_subagent_results(&mut self, cx: &mut Context<Self>) -> bool {
+        !self
+            .flush_pending_subagent_results_with_items(cx)
+            .is_empty()
+    }
+
+    pub fn flush_pending_subagent_results_with_items(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Vec<SubagentResultMessage> {
         if self.pending_subagent_results.is_empty()
             && self.pending_canceled_subagent_results.is_empty()
         {
-            return false;
+            return Vec::new();
         }
         let mut results = std::mem::take(&mut self.pending_canceled_subagent_results);
         results.extend(std::mem::take(&mut self.pending_subagent_results));
+        let flushed = results.clone();
         let running_subagents = self
             .running_subagents
             .iter()
@@ -3217,7 +3239,7 @@ impl Thread {
         self.updated_at = Utc::now();
         self.clear_summary();
         cx.notify();
-        true
+        flushed
     }
 
     pub fn deliver_pending_subagent_results(
@@ -3227,9 +3249,9 @@ impl Thread {
         if !self.has_pending_subagent_results() {
             return None;
         }
-        self.flush_pending_subagent_results(cx);
+        let flushed = self.flush_pending_subagent_results_with_items(cx);
         self.advance_prompt_id();
-        Some(self.run_turn(cx))
+        Some(self.run_turn_with_initial_subagent_results(flushed, cx))
     }
 
     pub(crate) fn record_background_subagent_completion(
@@ -3527,6 +3549,14 @@ impl Thread {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Result<mpsc::UnboundedReceiver<Result<ThreadEvent>>> {
+        self.run_turn_with_initial_subagent_results(Vec::new(), cx)
+    }
+
+    fn run_turn_with_initial_subagent_results(
+        &mut self,
+        initial_subagent_results: Vec<SubagentResultMessage>,
+        cx: &mut Context<Self>,
+    ) -> Result<mpsc::UnboundedReceiver<Result<ThreadEvent>>> {
         // Flush the old pending message synchronously before cancelling,
         // to avoid a race where the detached cancel task might flush the NEW
         // turn's pending message instead of the old one.
@@ -3535,6 +3565,14 @@ impl Thread {
 
         let (events_tx, events_rx) = mpsc::unbounded::<Result<ThreadEvent>>();
         let event_stream = ThreadEventStream::new(events_tx);
+        if !initial_subagent_results.is_empty() {
+            event_stream
+                .sender
+                .unbounded_send(Ok(ThreadEvent::SubagentResultBoundary(
+                    initial_subagent_results,
+                )))
+                .ok();
+        }
         let message_ix = self.messages.len().saturating_sub(1);
         self.clear_summary();
         let tools = self.enabled_tools(cx);
@@ -4012,13 +4050,22 @@ impl Thread {
                     return Ok(());
                 }
                 typst_repair_context = None;
-                let has_ready_subagent_results = this.update(cx, |this, cx| {
-                    let had_non_canceled = this.has_pending_subagent_results();
-                    if !end_turn || had_non_canceled {
-                        this.flush_pending_subagent_results(cx);
-                    }
-                    had_non_canceled
-                })?;
+                let (has_ready_subagent_results, flushed_results) =
+                    this.update(cx, |this, cx| {
+                        let had_non_canceled = this.has_pending_subagent_results();
+                        let flushed = if !end_turn || had_non_canceled {
+                            this.flush_pending_subagent_results_with_items(cx)
+                        } else {
+                            Vec::new()
+                        };
+                        (had_non_canceled, flushed)
+                    })?;
+                if !flushed_results.is_empty() {
+                    event_stream
+                        .sender
+                        .unbounded_send(Ok(ThreadEvent::SubagentResultBoundary(flushed_results)))
+                        .ok();
+                }
                 if end_turn && !has_ready_subagent_results {
                     if typst_repair_attempts < MAX_TYPST_REPAIR_ATTEMPTS {
                         let maybe_invalid_draft = this.read_with(cx, |this, _| {

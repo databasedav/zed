@@ -110,6 +110,7 @@ const LIVE_METRICS_TICK_INTERVAL: Duration = Duration::from_millis(250);
 
 pub(crate) const DRAFT_PROMPT_PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
 
+pub(crate) mod agent_message_card;
 pub(crate) mod elicitation;
 mod message_queue;
 mod subagent_card;
@@ -26098,5 +26099,342 @@ pub(crate) mod tests {
                 "subagent tool call that finished while load_session was in flight must not be force-expanded"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_agent_message_cards_and_activity_bar_shelf(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new()
+            .with_supports_load_session(true)
+            .with_subagent_messaging(true);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+
+        let root_view = active_thread(&conversation_view, cx);
+        let root_thread = root_view.read_with(cx, |view, _| view.thread.clone());
+        let root_session_id = root_thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let child_session_id = acp_v2::SessionId::new("subagent-worker-1");
+
+        assert!(
+            cx.debug_bounds("agent-messages-summary").is_none(),
+            "agent messages shelf should be hidden when no inter-agent messages exist",
+        );
+
+        let spawn_meta = acp_v1::Meta::from_iter([(
+            acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
+            serde_json::to_value(acp_thread::SubagentSessionInfo {
+                session_id: child_session_id.clone(),
+                message_start_index: 0,
+                message_end_index: None,
+                model_name: Some("Claude Sonnet".into()),
+                thinking_effort: None,
+                speed: None,
+                is_steer: false,
+            })
+            .expect("spawn meta should serialize"),
+        )]);
+        let steer_meta = acp_v1::Meta::from_iter([(
+            acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
+            serde_json::to_value(acp_thread::SubagentSessionInfo {
+                session_id: child_session_id,
+                message_start_index: 0,
+                message_end_index: None,
+                model_name: None,
+                thinking_effort: None,
+                speed: None,
+                is_steer: true,
+            })
+            .expect("steer meta should serialize"),
+        )]);
+
+        cx.update(|_, cx| {
+            let mut spawn_call = acp_v1::ToolCall::new("spawn-worker", "Audit thread view")
+                .kind(acp_v1::ToolKind::Other)
+                .status(acp_v1::ToolCallStatus::InProgress);
+            spawn_call.meta = Some(spawn_meta);
+            connection.send_update(
+                root_session_id.clone(),
+                acp_v1::SessionUpdate::ToolCall(spawn_call),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("running-subagents-summary").is_some(),
+            "active subagent should appear in running subagents shelf",
+        );
+        assert!(
+            cx.debug_bounds("agent-messages-summary").is_none(),
+            "regular spawn card alone should not populate agent messages shelf",
+        );
+
+        cx.update(|_, cx| {
+            let mut steer_call = acp_v1::ToolCall::new("steer-worker-1", "Steer worker")
+                .kind(acp_v1::ToolKind::Other)
+                .status(acp_v1::ToolCallStatus::Completed)
+                .raw_input(serde_json::json!({
+                    "session_id": "subagent-worker-1",
+                    "label": "Temporary steer label",
+                    "message": "Focus on thread_view.rs only",
+                    "interrupt": true,
+                }));
+            steer_call.meta = Some(steer_meta);
+            connection.send_update(
+                root_session_id.clone(),
+                acp_v1::SessionUpdate::ToolCall(steer_call),
+                cx,
+            );
+
+            let mut peer_call = acp_v1::ToolCall::new("msg-peer-1", "Message thread")
+                .kind(acp_v1::ToolKind::Other)
+                .status(acp_v1::ToolCallStatus::Completed)
+                .raw_input(serde_json::json!({
+                    "target_thread_id": "peer-thread-9",
+                    "message": "Please verify the build",
+                    "delivery_mode": "steer",
+                    "expect_reply": true,
+                }))
+                .raw_output(serde_json::json!({
+                    "target_title": "Release Build Thread",
+                    "target_agent": "Zed Agent",
+                    "status": "sent",
+                }));
+            peer_call.meta = Some(acp_thread::meta_with_tool_name("message_thread"));
+            connection.send_update(
+                root_session_id.clone(),
+                acp_v1::SessionUpdate::ToolCall(peer_call),
+                cx,
+            );
+
+            let mut thread_msg_chunk = acp_v1::ContentChunk::new(
+                "<thread_message from_thread_id=\"peer-thread-9\" from_title=\"Release Build Thread\" from_agent=\"Zed Agent\" hop=\"1\" max_hops=\"4\">\nBuild is green.\n</thread_message>"
+                    .into(),
+            );
+            thread_msg_chunk.meta = Some(acp_v1::Meta::from_iter([(
+                acp_thread::AGENT_MESSAGE_INFO_META_KEY.into(),
+                serde_json::to_value(acp_thread::AgentMessageInfo {
+                    kind: acp_thread::AgentMessageKind::ThreadMessage,
+                    direction: acp_thread::AgentMessageDirection::Incoming,
+                    sender_kind: Some(acp_thread::AgentMessageSenderKind::PeerThread),
+                    sender_id: Some("peer-thread-9".into()),
+                    sender_label: Some("Release Build Thread".into()),
+                    sender_agent: Some("Zed Agent".into()),
+                    sender_workspace: None,
+                    recipient_id: None,
+                    recipient_label: None,
+                    recipient_agent: None,
+                    delivery_mode: None,
+                    status: None,
+                    hop: Some(1),
+                    max_hops: Some(4),
+                    expect_reply: false,
+                    interrupt: false,
+                })
+                .expect("thread message info should serialize"),
+            )]));
+            connection.send_update(
+                root_session_id.clone(),
+                acp_v1::SessionUpdate::UserMessageChunk(thread_msg_chunk),
+                cx,
+            );
+
+            let mut subagent_result_chunk = acp_v1::ContentChunk::new(
+                "Audited thread_view.rs and verified all selectors.".into(),
+            );
+            subagent_result_chunk.meta = Some(acp_v1::Meta::from_iter([(
+                acp_thread::AGENT_MESSAGE_INFO_META_KEY.into(),
+                serde_json::to_value(acp_thread::AgentMessageInfo {
+                    kind: acp_thread::AgentMessageKind::SubagentResult,
+                    direction: acp_thread::AgentMessageDirection::Incoming,
+                    sender_kind: Some(acp_thread::AgentMessageSenderKind::Subagent),
+                    sender_id: Some("subagent-worker-1".into()),
+                    sender_label: Some("Audit thread view".into()),
+                    sender_agent: None,
+                    sender_workspace: None,
+                    recipient_id: None,
+                    recipient_label: None,
+                    recipient_agent: None,
+                    delivery_mode: None,
+                    status: Some("completed".into()),
+                    hop: None,
+                    max_hops: None,
+                    expect_reply: false,
+                    interrupt: false,
+                })
+                .expect("subagent result info should serialize"),
+            )]));
+            connection.send_update(
+                root_session_id.clone(),
+                acp_v1::SessionUpdate::UserMessageChunk(subagent_result_chunk),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("agent-message-tool-steer-worker-1")
+                .is_some(),
+            "outgoing subagent steer should render as an inline agent message card",
+        );
+        assert!(
+            cx.debug_bounds("agent-message-tool-msg-peer-1").is_some(),
+            "outgoing message_thread call should render as an inline agent message card",
+        );
+        assert!(
+            cx.debug_bounds("agent-message-user-3").is_some(),
+            "incoming peer thread message should render as an inline agent message card",
+        );
+        assert!(
+            cx.debug_bounds("agent-message-user-4").is_some(),
+            "incoming subagent result should render as a separate inline agent message card (not merged with peer message)",
+        );
+
+        let running_titles = root_view.read_with(cx, |view, cx| view.running_subagent_titles(cx));
+        assert_eq!(
+            running_titles,
+            vec![SharedString::from("Audit thread view")],
+            "steer call must not duplicate running subagent or overwrite its label",
+        );
+
+        let summary_bounds = cx
+            .debug_bounds("agent-messages-summary")
+            .expect("agent messages summary shelf should render");
+        cx.simulate_click(summary_bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("agent-message-row-tool-steer-worker-1")
+                .is_some(),
+            "expanded shelf should include outgoing steer row",
+        );
+        assert!(
+            cx.debug_bounds("agent-message-row-tool-msg-peer-1")
+                .is_some(),
+            "expanded shelf should include outgoing peer thread message row",
+        );
+        assert!(
+            cx.debug_bounds("agent-message-row-user-3").is_some(),
+            "expanded shelf should include incoming peer thread message row",
+        );
+        assert!(
+            cx.debug_bounds("agent-message-row-user-4").is_some(),
+            "expanded shelf should include incoming subagent result row",
+        );
+    }
+
+    #[gpui::test]
+    async fn test_subagent_thread_hides_single_initial_prompt_shelf_until_steer(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection = StubAgentConnection::new()
+            .with_supports_load_session(true)
+            .with_subagent_messaging(true);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+
+        let root_thread =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        let root_session_id = root_thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let child_thread = conversation_view.update(cx, |view, cx| {
+            create_test_acp_thread(
+                Some(root_session_id.clone()),
+                "child-worker",
+                Rc::new(connection.clone()),
+                view.project.clone(),
+                cx,
+            )
+        });
+        let child_session_id = child_thread.read_with(cx, |thread, _| thread.session_id().clone());
+        root_thread.update(cx, |root, cx| {
+            root.register_subagent(child_thread.clone(), cx)
+        });
+        cx.run_until_parked();
+
+        conversation_view.update_in(cx, |view, window, cx| {
+            view.navigate_to_thread(child_session_id.clone(), window, cx);
+        });
+        cx.run_until_parked();
+
+        child_thread.update(cx, |thread, cx| {
+            let mut prompt_chunk = acp_v1::ContentChunk::new("Inspect the parser module".into());
+            prompt_chunk.meta = Some(acp_v1::Meta::from_iter([(
+                acp_thread::AGENT_MESSAGE_INFO_META_KEY.into(),
+                serde_json::to_value(acp_thread::AgentMessageInfo {
+                    kind: acp_thread::AgentMessageKind::SubagentPrompt,
+                    direction: acp_thread::AgentMessageDirection::Incoming,
+                    sender_kind: Some(acp_thread::AgentMessageSenderKind::ParentAgent),
+                    sender_id: Some(root_session_id.0.to_string()),
+                    sender_label: Some("Main Thread".into()),
+                    sender_agent: None,
+                    sender_workspace: None,
+                    recipient_id: Some("child-worker".into()),
+                    recipient_label: Some("Parser Audit".into()),
+                    recipient_agent: None,
+                    delivery_mode: None,
+                    status: None,
+                    hop: None,
+                    max_hops: None,
+                    expect_reply: false,
+                    interrupt: false,
+                })
+                .expect("prompt info should serialize"),
+            )]));
+            thread
+                .handle_session_update(acp_v1::SessionUpdate::UserMessageChunk(prompt_chunk), cx)
+                .expect("insert initial parent prompt");
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("agent-message-user-0").is_some(),
+            "initial parent prompt inside subagent should render as an inline labeled card",
+        );
+        assert!(
+            cx.debug_bounds("agent-messages-summary").is_none(),
+            "single initial parent prompt alone should not clutter subagent with a 1-item shelf",
+        );
+
+        child_thread.update(cx, |thread, cx| {
+            let mut steer_chunk = acp_v1::ContentChunk::new("Also check error recovery".into());
+            steer_chunk.meta = Some(acp_v1::Meta::from_iter([(
+                acp_thread::AGENT_MESSAGE_INFO_META_KEY.into(),
+                serde_json::to_value(acp_thread::AgentMessageInfo {
+                    kind: acp_thread::AgentMessageKind::SubagentSteer,
+                    direction: acp_thread::AgentMessageDirection::Incoming,
+                    sender_kind: Some(acp_thread::AgentMessageSenderKind::User),
+                    sender_id: None,
+                    sender_label: Some("You".into()),
+                    sender_agent: None,
+                    sender_workspace: None,
+                    recipient_id: Some("child-worker".into()),
+                    recipient_label: Some("Parser Audit".into()),
+                    recipient_agent: None,
+                    delivery_mode: None,
+                    status: None,
+                    hop: None,
+                    max_hops: None,
+                    expect_reply: false,
+                    interrupt: true,
+                })
+                .expect("steer info should serialize"),
+            )]));
+            thread
+                .handle_session_update(acp_v1::SessionUpdate::UserMessageChunk(steer_chunk), cx)
+                .expect("insert user steer");
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("agent-message-user-1").is_some(),
+            "incoming steer inside subagent should render as a separate inline labeled card",
+        );
+        assert!(
+            cx.debug_bounds("agent-messages-summary").is_some(),
+            "once a steer arrives, the agent messages shelf should appear in the subagent view",
+        );
     }
 }

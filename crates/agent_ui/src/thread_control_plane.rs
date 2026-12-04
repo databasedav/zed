@@ -43,6 +43,14 @@ pub(crate) struct CrossThreadReplyTarget {
 #[derive(Clone, Debug)]
 pub(crate) struct QueuedCrossThreadDelivery {
     pub hop: u8,
+    pub max_hops: u8,
+    pub sender_thread_id: String,
+    pub sender_title: String,
+    pub sender_agent_id: String,
+    pub sender_workspace: String,
+    pub is_reply: bool,
+    pub expect_reply: bool,
+    pub body: String,
     pub reply_to: Option<CrossThreadReplyTarget>,
 }
 
@@ -1116,6 +1124,14 @@ pub(crate) fn message_thread(
 
         let delivery_meta = QueuedCrossThreadDelivery {
             hop: next_hop,
+            max_hops: DEFAULT_MAX_CROSS_THREAD_HOPS,
+            sender_thread_id: sender_id_display,
+            sender_title,
+            sender_agent_id,
+            sender_workspace,
+            is_reply: false,
+            expect_reply: input.expect_reply,
+            body: input.message.trim().to_string(),
             reply_to,
         };
 
@@ -1218,7 +1234,7 @@ pub(crate) fn watch_for_cross_thread_reply(
         let reply_hop = target_hop.saturating_add(1);
         let envelope = format_cross_thread_reply_envelope(&reply_to, &reply_body, reply_hop);
         cx.update(|cx| {
-            deliver_reply_to_sender(&reply_to, envelope, reply_hop, cx).log_err();
+            deliver_reply_to_sender(&reply_to, envelope, reply_body, reply_hop, cx).log_err();
         });
     })
     .detach();
@@ -1229,6 +1245,7 @@ pub(crate) fn watch_for_cross_thread_reply(
 fn deliver_reply_to_sender(
     reply_to: &CrossThreadReplyTarget,
     envelope: String,
+    reply_body: String,
     reply_hop: u8,
     cx: &mut App,
 ) -> Result<()> {
@@ -1264,6 +1281,14 @@ fn deliver_reply_to_sender(
                 CrossThreadDeliveryMode::Queue,
                 QueuedCrossThreadDelivery {
                     hop: reply_hop,
+                    max_hops: DEFAULT_MAX_CROSS_THREAD_HOPS,
+                    sender_thread_id: reply_to.target_thread_id.to_key_string(),
+                    sender_title: reply_to.target_title.clone(),
+                    sender_agent_id: reply_to.target_agent_id.clone(),
+                    sender_workspace: reply_to.target_workspace.clone(),
+                    is_reply: true,
+                    expect_reply: false,
+                    body: reply_body.trim().to_string(),
                     reply_to: None,
                 },
                 window,
@@ -1272,6 +1297,25 @@ fn deliver_reply_to_sender(
         });
     })?;
     Ok(())
+}
+
+pub(crate) fn lookup_thread_title(identifier: &str, cx: &App) -> Option<SharedString> {
+    let trimmed = identifier.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (_windows, _targets, open_records) = snapshot_open_state(cx);
+    if let Some(open_record) = open_records
+        .into_iter()
+        .find(|record| record.matches_identifier(trimmed))
+    {
+        if !open_record.title.trim().is_empty() {
+            return Some(SharedString::from(open_record.title));
+        }
+    }
+
+    find_metadata_by_identifier(trimmed, cx).and_then(|metadata| metadata.title())
 }
 
 fn activate_and_load_in_window(

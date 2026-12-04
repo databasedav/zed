@@ -14,6 +14,7 @@ use gpui::{
     Focusable, ScrollHandle, TextStyleRefinement, WeakEntity, Window,
 };
 use language::language_settings::SoftWrap;
+use markdown::Markdown;
 use multi_buffer::MultiBuffer;
 use project::{AgentId, Project, project_settings::DiagnosticSeverity};
 use rope::Point;
@@ -23,6 +24,9 @@ use theme_settings::ThemeSettings;
 use ui::{Context, TextSize};
 use workspace::Workspace;
 
+use crate::conversation_view::agent_message_card::{
+    extract_tool_call_card_body, extract_user_message_card_body,
+};
 use crate::message_editor::{MessageEditor, MessageEditorEvent, SharedSessionCapabilities};
 
 /// Top padding, in rems, inside agent terminals. The tool card adds it to the
@@ -317,6 +321,12 @@ impl EntryViewState {
 
         match thread_entry {
             AgentThreadEntry::UserMessage(message) => {
+                let is_subagent_thread = thread.read(cx).parent_session_id().is_some();
+                let card_body = extract_user_message_card_body(message, is_subagent_thread, cx);
+                let language_registry = self
+                    .project
+                    .upgrade()
+                    .map(|project| project.read(cx).languages().clone());
                 let can_rewind = thread
                     .read(cx)
                     .can_rewind_to(message.client_id.as_ref(), cx);
@@ -329,6 +339,7 @@ impl EntryViewState {
                 if let Some(Entry::UserMessage {
                     editor,
                     synced_source_version,
+                    agent_message_markdown,
                 }) = self.entries.get_mut(index)
                 {
                     // Read-only messages cannot hold drafts, so focus must not
@@ -345,6 +356,12 @@ impl EntryViewState {
                         });
                         *synced_source_version = source_version;
                     }
+                    sync_optional_markdown(
+                        agent_message_markdown,
+                        card_body,
+                        language_registry,
+                        cx,
+                    );
                 } else {
                     let source_blocks = source_blocks.to_vec();
                     let message_editor = cx.new(|cx| {
@@ -375,17 +392,32 @@ impl EntryViewState {
                         })
                     })
                     .detach();
+                    let mut agent_message_markdown = None;
+                    sync_optional_markdown(
+                        &mut agent_message_markdown,
+                        card_body,
+                        language_registry,
+                        cx,
+                    );
                     self.set_entry(
                         index,
                         Entry::UserMessage {
                             editor: message_editor,
                             synced_source_version: source_version,
+                            agent_message_markdown,
                         },
                     );
                 }
             }
             AgentThreadEntry::ToolCall(tool_call) => {
                 let id = tool_call.id.clone();
+                let card_body = extract_tool_call_card_body(tool_call, cx);
+                let language_registry = self
+                    .project
+                    .upgrade()
+                    .map(|project| project.read(cx).languages().clone());
+                let is_tool_call_completed =
+                    matches!(tool_call.status(), acp_thread::ToolCallStatus::Completed);
                 let materialize_content =
                     materialize_tool_calls || self.is_tool_call_content_visible(tool_call);
                 let terminals = tool_call.terminals().cloned().collect::<Vec<_>>();
@@ -418,6 +450,7 @@ impl EntryViewState {
                                 patch_hunk_ids: HashSet::default(),
                                 restored_view_ids: HashSet::default(),
                                 focus_handle: cx.focus_handle(),
+                                agent_message_markdown: None,
                             }),
                         );
                         let Some(Entry::ToolCall(tool_call)) = self.entries.get_mut(index) else {
@@ -425,14 +458,18 @@ impl EntryViewState {
                         };
                         tool_call
                     };
+                sync_optional_markdown(
+                    &mut tool_call_entry.agent_message_markdown,
+                    card_body,
+                    language_registry,
+                    cx,
+                );
                 let ToolCallEntry {
                     content: views,
                     restored_view_ids,
                     ..
                 } = tool_call_entry;
 
-                let is_tool_call_completed =
-                    matches!(tool_call.status(), acp_thread::ToolCallStatus::Completed);
                 let emit_new_view_events = matches!(tool_call_sync, ToolCallSync::Live);
 
                 if materialize_content {
@@ -718,6 +755,7 @@ pub struct ToolCallEntry {
     patch_hunk_ids: HashSet<EntityId>,
     restored_view_ids: HashSet<EntityId>,
     focus_handle: FocusHandle,
+    agent_message_markdown: Option<Entity<Markdown>>,
 }
 
 #[derive(Debug)]
@@ -725,6 +763,7 @@ pub enum Entry {
     UserMessage {
         editor: Entity<MessageEditor>,
         synced_source_version: acp_thread::MessageContentVersion,
+        agent_message_markdown: Option<Entity<Markdown>>,
     },
     AssistantMessage(AssistantMessageEntry),
     SessionMessage {
@@ -755,6 +794,20 @@ impl Entry {
             Self::AssistantMessage(_)
             | Self::SessionMessage { .. }
             | Self::ToolCall(_)
+            | Self::Elicitation { .. }
+            | Self::ContextCompaction => None,
+        }
+    }
+
+    pub fn agent_message_markdown(&self) -> Option<&Entity<Markdown>> {
+        match self {
+            Self::UserMessage {
+                agent_message_markdown,
+                ..
+            } => agent_message_markdown.as_ref(),
+            Self::ToolCall(tool_call) => tool_call.agent_message_markdown.as_ref(),
+            Self::AssistantMessage(_)
+            | Self::SessionMessage { .. }
             | Self::Elicitation { .. }
             | Self::ContextCompaction => None,
         }
@@ -834,6 +887,29 @@ impl Focusable for Entry {
             Self::Elicitation { focus_handle } => focus_handle.clone(),
             Self::ContextCompaction => cx.focus_handle(),
         }
+    }
+}
+
+fn sync_optional_markdown(
+    slot: &mut Option<Entity<Markdown>>,
+    body: Option<String>,
+    language_registry: Option<Arc<language::LanguageRegistry>>,
+    cx: &mut Context<EntryViewState>,
+) {
+    match (slot.as_ref(), body) {
+        (Some(markdown), Some(body)) => {
+            if markdown.read(cx).source() != body.as_str() {
+                markdown.update(cx, |markdown, cx| markdown.reset(body.into(), cx));
+            }
+        }
+        (None, Some(body)) => {
+            let markdown = cx.new(|cx| Markdown::new(body.into(), language_registry, None, cx));
+            *slot = Some(markdown);
+        }
+        (Some(_), None) => {
+            *slot = None;
+        }
+        (None, None) => {}
     }
 }
 

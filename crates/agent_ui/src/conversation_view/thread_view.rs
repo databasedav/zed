@@ -1,5 +1,9 @@
 use crate::{
     CycleResponseSpeed, DEFAULT_THREAD_TITLE, SelectPermissionGranularity,
+    conversation_view::agent_message_card::{
+        AgentMessageAccent, AgentMessageBadge, AgentMessageBadgeTone, AgentMessageCardModel,
+        AgentMessageCounterpart,
+    },
     conversation_view::thread_search_bar::{ThreadSearchBar, ThreadSearchBarEvent},
     entry_view_state::TERMINAL_CONTENT_TOP_PADDING,
     open_abs_path_at_point, project_path_for_file_link,
@@ -13,10 +17,11 @@ use std::{
 };
 
 use acp_thread::{
-    Elicitation, ElicitationEntryId, ElicitationStatus, ForegroundActivity, LiveStreamPhase,
-    LiveStreamTelemetry, OutputTokensUpdate, SandboxAuthorizationDetails,
-    SandboxFallbackAuthorizationDetails, SandboxNotAppliedReason, SessionMessageSide, SubmissionId,
-    SubmissionResponse, SubmissionState, ToolCallLocation, decode_path_escapes,
+    AgentMessageDirection, AgentMessageKind, Elicitation, ElicitationEntryId, ElicitationStatus,
+    ForegroundActivity, LiveStreamPhase, LiveStreamTelemetry, OutputTokensUpdate,
+    SandboxAuthorizationDetails, SandboxFallbackAuthorizationDetails, SandboxNotAppliedReason,
+    SessionMessageSide, SubmissionId, SubmissionResponse, SubmissionState, ToolCallLocation,
+    decode_path_escapes,
 };
 use agent::{
     SandboxStatusKey, SandboxStatusRefresh, SkillLoadingIssue, SkillLoadingIssueKind,
@@ -779,6 +784,13 @@ impl PermissionSelection {
     }
 }
 
+struct AgentMessageFeedItem {
+    key: SharedString,
+    entry_index: Option<usize>,
+    is_queued: bool,
+    card: AgentMessageCardModel,
+}
+
 pub struct ThreadView {
     pub(crate) root_thread_id: ThreadId,
     pub session_id: acp_v2::SessionId,
@@ -822,6 +834,8 @@ pub struct ThreadView {
     pub subagent_scroll_handles: RefCell<HashMap<acp_v2::SessionId, ScrollHandle>>,
     pub running_subagents_expanded: bool,
     pub background_tasks_expanded: bool,
+    pub agent_messages_expanded: bool,
+    agent_message_body_overrides: HashMap<String, bool>,
     subagent_composers: HashMap<acp_v2::SessionId, SubagentComposerState>,
     pub edits_expanded: bool,
     pub plan_expanded: bool,
@@ -1585,6 +1599,8 @@ impl ThreadView {
             subagent_scroll_handles: RefCell::new(HashMap::default()),
             running_subagents_expanded: false,
             background_tasks_expanded: false,
+            agent_messages_expanded: false,
+            agent_message_body_overrides: HashMap::default(),
             subagent_composers: HashMap::default(),
             edits_expanded: false,
             plan_expanded: false,
@@ -4827,6 +4843,8 @@ impl ThreadView {
         let has_running_subagents = !running_subagents.is_empty();
         let background_tasks = self.collect_background_tasks(cx);
         let has_background_tasks = !background_tasks.is_empty();
+        let agent_messages = self.collect_agent_messages(cx);
+        let has_agent_messages = !agent_messages.is_empty();
 
         let awaiting_permission = self
             .render_main_agent_awaiting_permission(window, cx)
@@ -4850,6 +4868,7 @@ impl ThreadView {
             && !has_awaiting_permission
             && !has_running_subagents
             && !has_background_tasks
+            && !has_agent_messages
         {
             return None;
         }
@@ -4863,6 +4882,7 @@ impl ThreadView {
 
         let running_subagents_expanded = self.running_subagents_expanded;
         let background_tasks_expanded = self.background_tasks_expanded;
+        let agent_messages_expanded = self.agent_messages_expanded;
         let plan_expanded = self.plan_expanded;
         let edits_expanded = self.edits_expanded;
         let queue_expanded = self.queue_expanded;
@@ -4900,6 +4920,7 @@ impl ThreadView {
                         has_awaiting_permission
                             && (has_running_subagents
                                 || has_background_tasks
+                                || has_agent_messages
                                 || has_plan
                                 || has_visible_edits
                                 || !queue_is_empty),
@@ -4913,7 +4934,10 @@ impl ThreadView {
                                 )
                             })
                             .when(
-                                has_background_tasks || has_plan || has_visible_edits,
+                                has_background_tasks
+                                    || has_agent_messages
+                                    || has_plan
+                                    || has_visible_edits,
                                 |this| {
                                     this.child(Divider::horizontal().color(DividerColor::Border))
                                 },
@@ -4925,6 +4949,19 @@ impl ThreadView {
                                 parent.child(
                                     self.render_background_tasks_entries(&background_tasks, cx),
                                 )
+                            })
+                            .when(
+                                has_agent_messages || has_plan || has_visible_edits,
+                                |this| {
+                                    this.child(Divider::horizontal().color(DividerColor::Border))
+                                },
+                            )
+                    })
+                    .when(has_agent_messages, |this| {
+                        this.child(self.render_agent_messages_summary(&agent_messages, cx))
+                            .when(agent_messages_expanded, |parent| {
+                                parent
+                                    .child(self.render_agent_messages_entries(&agent_messages, cx))
                             })
                             .when(has_plan || has_visible_edits, |this| {
                                 this.child(Divider::horizontal().color(DividerColor::Border))
@@ -4960,6 +4997,7 @@ impl ThreadView {
                         this.when(
                             has_running_subagents
                                 || has_background_tasks
+                                || has_agent_messages
                                 || has_plan
                                 || has_visible_edits,
                             |this| this.child(Divider::horizontal().color(DividerColor::Border)),
@@ -5585,6 +5623,9 @@ impl ThreadView {
                         continue;
                     };
                     let session_id = info.session_id.clone();
+                    if info.is_steer && by_session.contains_key(&session_id) {
+                        continue;
+                    }
                     let subagent_view = connected_threads
                         .and_then(|threads| threads.get(&session_id))
                         .cloned();
@@ -5603,7 +5644,12 @@ impl ThreadView {
                     let thread_title = subagent_thread
                         .as_ref()
                         .and_then(|subagent| subagent.read(cx).title())
-                        .filter(|title| !title.is_empty());
+                        .filter(|title| !title.is_empty())
+                        .or_else(|| {
+                            info.is_steer
+                                .then(|| self.resolve_subagent_label(&session_id, cx))
+                                .flatten()
+                        });
                     let title = state.title(thread_title);
                     let model_name = subagent_view
                         .as_ref()
@@ -5683,6 +5729,14 @@ impl ThreadView {
         }
 
         by_session.into_values().collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn running_subagent_titles(&self, cx: &App) -> Vec<SharedString> {
+        self.collect_running_subagents(cx)
+            .into_iter()
+            .map(|item| item.title)
+            .collect()
     }
 
     fn sync_background_tasks_timer(&mut self, cx: &mut Context<Self>) {
@@ -7005,6 +7059,943 @@ impl ThreadView {
                     )
             }))
             .into_any_element()
+    }
+
+    fn resolve_subagent_label(
+        &self,
+        session_id: &acp_v2::SessionId,
+        cx: &App,
+    ) -> Option<SharedString> {
+        let thread = self.thread.read(cx);
+        if let Some(subagent) = self
+            .server_view
+            .upgrade()
+            .and_then(|server| server.read(cx).thread_view(session_id))
+            && let Some(title) = subagent
+                .read(cx)
+                .thread
+                .read(cx)
+                .title()
+                .filter(|title| !title.trim().is_empty())
+        {
+            return Some(title);
+        }
+        if let Some(subagent) = thread.subagent(session_id)
+            && let Some(title) = subagent
+                .read(cx)
+                .title()
+                .filter(|title| !title.trim().is_empty())
+        {
+            return Some(title);
+        }
+        for entry in thread.entries() {
+            if let AgentThreadEntry::ToolCall(call) = entry
+                && let Some(info) = &call.subagent_session_info
+                && &info.session_id == session_id
+                && !info.is_steer
+            {
+                let label = call.label.read(cx).source().trim().to_string();
+                if !label.is_empty() {
+                    return Some(SharedString::from(label));
+                }
+            }
+        }
+        None
+    }
+
+    fn parent_thread_title(&self, cx: &App) -> Option<String> {
+        let parent_session_id = self.parent_session_id.as_ref()?;
+        let server_view = self.server_view.upgrade()?;
+        let parent_view = server_view.read(cx).thread_view(parent_session_id)?;
+        parent_view
+            .read(cx)
+            .thread
+            .read(cx)
+            .title()
+            .map(|title| title.to_string())
+            .filter(|title| !title.trim().is_empty())
+    }
+
+    fn open_agent_message_counterpart(
+        &mut self,
+        counterpart: &AgentMessageCounterpart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match counterpart {
+            AgentMessageCounterpart::Subagent {
+                session_id: Some(session_id),
+                ..
+            }
+            | AgentMessageCounterpart::ParentThread {
+                session_id: Some(session_id),
+                ..
+            } => {
+                if let Some(server_view) = self.server_view.upgrade() {
+                    server_view.update(cx, |view, cx| {
+                        view.navigate_to_thread(session_id.clone(), window, cx);
+                    });
+                }
+            }
+            AgentMessageCounterpart::PeerThread {
+                thread_id: Some(thread_id),
+                label,
+            } => {
+                let fallback_workspace = self.workspace.upgrade();
+                crate::thread_control_plane::open_thread_by_identifier(
+                    thread_id,
+                    Some(label.clone()),
+                    fallback_workspace,
+                    window,
+                    cx,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn session_message_card_model(
+        &self,
+        message: &acp_thread::SessionMessage,
+        cx: &App,
+    ) -> AgentMessageCardModel {
+        let own_session_id = self.thread.read(cx).session_id();
+        let body = message.content.to_markdown(cx).trim().to_string();
+        match message.side(own_session_id) {
+            SessionMessageSide::Outgoing { recipient } => {
+                let label = recipient
+                    .and_then(|sid| self.session_participant_label(sid, cx))
+                    .unwrap_or_else(|| SharedString::from("Session"));
+                AgentMessageCardModel {
+                    kind: AgentMessageKind::SubagentSteer,
+                    direction: AgentMessageDirection::Outgoing,
+                    accent: AgentMessageAccent::Subagent,
+                    verb: "To",
+                    counterpart: AgentMessageCounterpart::Subagent {
+                        session_id: recipient.cloned(),
+                        label,
+                    },
+                    agent_label: None,
+                    workspace_label: None,
+                    badges: vec![AgentMessageBadge::new(
+                        "Session",
+                        AgentMessageBadgeTone::Muted,
+                    )],
+                    default_expanded: true,
+                    body,
+                }
+            }
+            SessionMessageSide::Incoming { sender } => {
+                let is_parent = sender.is_some() && sender == self.parent_session_id.as_ref();
+                let label = sender
+                    .and_then(|sid| self.session_participant_label(sid, cx))
+                    .unwrap_or_else(|| SharedString::from("Session"));
+                AgentMessageCardModel {
+                    kind: AgentMessageKind::SubagentPrompt,
+                    direction: AgentMessageDirection::Incoming,
+                    accent: if is_parent {
+                        AgentMessageAccent::Parent
+                    } else {
+                        AgentMessageAccent::Subagent
+                    },
+                    verb: "From",
+                    counterpart: if is_parent {
+                        AgentMessageCounterpart::ParentThread {
+                            session_id: sender.cloned(),
+                            label,
+                        }
+                    } else {
+                        AgentMessageCounterpart::Subagent {
+                            session_id: sender.cloned(),
+                            label,
+                        }
+                    },
+                    agent_label: None,
+                    workspace_label: None,
+                    badges: vec![AgentMessageBadge::new(
+                        "Session",
+                        AgentMessageBadgeTone::Muted,
+                    )],
+                    default_expanded: true,
+                    body,
+                }
+            }
+            SessionMessageSide::Unknown => AgentMessageCardModel {
+                kind: AgentMessageKind::ThreadMessage,
+                direction: AgentMessageDirection::Incoming,
+                accent: AgentMessageAccent::Peer,
+                verb: "From",
+                counterpart: AgentMessageCounterpart::PeerThread {
+                    thread_id: None,
+                    label: SharedString::from("Session"),
+                },
+                agent_label: None,
+                workspace_label: None,
+                badges: Vec::new(),
+                default_expanded: true,
+                body,
+            },
+        }
+    }
+
+    fn collect_agent_messages(&self, cx: &App) -> Vec<AgentMessageFeedItem> {
+        let is_subagent = self.is_subagent();
+        let parent_title = is_subagent.then(|| self.parent_thread_title(cx)).flatten();
+        let thread = self.thread.read(cx);
+        let mut items = Vec::new();
+
+        for (entry_index, entry) in thread.entries().iter().enumerate() {
+            match entry {
+                AgentThreadEntry::UserMessage(message) => {
+                    if let Some(card) = AgentMessageCardModel::from_user_message(
+                        message,
+                        is_subagent,
+                        self.parent_session_id.as_ref(),
+                        parent_title.as_deref(),
+                        cx,
+                    ) {
+                        items.push(AgentMessageFeedItem {
+                            key: SharedString::from(format!("user-{entry_index}")),
+                            entry_index: Some(entry_index),
+                            is_queued: false,
+                            card,
+                        });
+                    }
+                }
+                AgentThreadEntry::ToolCall(tool_call) => {
+                    if let Some(card) = AgentMessageCardModel::from_tool_call(
+                        tool_call,
+                        |sid| self.resolve_subagent_label(sid, cx),
+                        |tid| crate::thread_control_plane::lookup_thread_title(tid, cx),
+                        cx,
+                    ) {
+                        items.push(AgentMessageFeedItem {
+                            key: SharedString::from(format!("tool-{}", tool_call.id.0)),
+                            entry_index: Some(entry_index),
+                            is_queued: false,
+                            card,
+                        });
+                    }
+                }
+                AgentThreadEntry::SessionMessage(message) => {
+                    if super::subagent_card::acp_subagent_card(thread, entry_index, message, cx)
+                        .is_none()
+                    {
+                        items.push(AgentMessageFeedItem {
+                            key: SharedString::from(format!("session-{entry_index}")),
+                            entry_index: Some(entry_index),
+                            is_queued: false,
+                            card: self.session_message_card_model(message, cx),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some((dispatch_id, pending_entry, _)) = &self.pending_queued_dispatch
+            && let Some(delivery) = &pending_entry.cross_thread
+        {
+            items.push(AgentMessageFeedItem {
+                key: SharedString::from(format!("queued-sending-{dispatch_id}")),
+                entry_index: None,
+                is_queued: true,
+                card: AgentMessageCardModel::from_queued_cross_thread(
+                    delivery,
+                    true,
+                    pending_entry.steer,
+                ),
+            });
+        }
+
+        for queued in self.message_queue.iter() {
+            if let Some(delivery) = &queued.cross_thread {
+                items.push(AgentMessageFeedItem {
+                    key: SharedString::from(format!("queued-{:?}", queued.id)),
+                    entry_index: None,
+                    is_queued: true,
+                    card: AgentMessageCardModel::from_queued_cross_thread(
+                        delivery,
+                        false,
+                        queued.steer,
+                    ),
+                });
+            }
+        }
+
+        // Avoid cluttering a subagent thread with a redundant 1-item shelf when
+        // it only holds its single initial task prompt and no steers/peer messages.
+        if is_subagent
+            && items.len() == 1
+            && items[0].card.kind == AgentMessageKind::SubagentPrompt
+            && !items[0].is_queued
+        {
+            return Vec::new();
+        }
+
+        items.reverse();
+        items
+    }
+
+    fn agent_message_icon(card: &AgentMessageCardModel) -> IconName {
+        if card.counterpart == AgentMessageCounterpart::HumanUser {
+            return IconName::Person;
+        }
+        match card.kind {
+            AgentMessageKind::ThreadReply => IconName::ReplyArrowRight,
+            AgentMessageKind::SubagentResult => IconName::Sparkle,
+            _ if card.direction == AgentMessageDirection::Outgoing => IconName::Send,
+            _ => IconName::Envelope,
+        }
+    }
+
+    fn agent_message_accent_color(&self, accent: AgentMessageAccent, cx: &App) -> Hsla {
+        match accent {
+            AgentMessageAccent::Parent => cx.theme().status().info,
+            AgentMessageAccent::Subagent => cx.theme().status().created,
+            AgentMessageAccent::Peer => cx.theme().colors().text_accent,
+            AgentMessageAccent::UserSteer => cx.theme().status().modified,
+            AgentMessageAccent::Error => cx.theme().status().error,
+        }
+    }
+
+    fn agent_message_icon_color(accent: AgentMessageAccent) -> Color {
+        match accent {
+            AgentMessageAccent::Parent => Color::Info,
+            AgentMessageAccent::Subagent => Color::Success,
+            AgentMessageAccent::Peer => Color::Accent,
+            AgentMessageAccent::UserSteer => Color::Warning,
+            AgentMessageAccent::Error => Color::Error,
+        }
+    }
+
+    fn render_agent_message_badge(badge: &AgentMessageBadge, cx: &App) -> impl IntoElement {
+        let (text_color, bg_color, border_color) = match badge.tone {
+            AgentMessageBadgeTone::Muted => (
+                Color::Muted,
+                cx.theme().colors().element_background.opacity(0.6),
+                cx.theme().colors().border_variant,
+            ),
+            AgentMessageBadgeTone::Accent => (
+                Color::Accent,
+                cx.theme().colors().text_accent.opacity(0.12),
+                cx.theme().colors().text_accent.opacity(0.35),
+            ),
+            AgentMessageBadgeTone::Success => (
+                Color::Success,
+                cx.theme().status().created_background.opacity(0.65),
+                cx.theme().status().created_border.opacity(0.55),
+            ),
+            AgentMessageBadgeTone::Warning => (
+                Color::Warning,
+                cx.theme().status().modified_background.opacity(0.65),
+                cx.theme().status().modified_border.opacity(0.55),
+            ),
+            AgentMessageBadgeTone::Error => (
+                Color::Error,
+                cx.theme().status().error_background.opacity(0.65),
+                cx.theme().status().error_border.opacity(0.55),
+            ),
+        };
+
+        div()
+            .flex_none()
+            .px_1p5()
+            .py_px()
+            .rounded_sm()
+            .bg(bg_color)
+            .border_1()
+            .border_color(border_color)
+            .child(
+                Label::new(badge.label.clone())
+                    .size(LabelSize::XSmall)
+                    .color(text_color),
+            )
+    }
+
+    fn render_agent_messages_summary(
+        &self,
+        items: &[AgentMessageFeedItem],
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let count = items.len();
+        let expanded = self.agent_messages_expanded;
+        let queued_count = items.iter().filter(|item| item.is_queued).count();
+        let latest = items.first();
+
+        let heading = if count == 1 {
+            SharedString::from("1 Agent Message")
+        } else {
+            SharedString::from(format!("{count} Agent Messages"))
+        };
+
+        h_flex()
+            .p_1()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .justify_between()
+            .when(expanded, |this| {
+                this.border_b_1().border_color(cx.theme().colors().border)
+            })
+            .child(
+                h_flex()
+                    .id("agent-messages-summary")
+                    .debug_selector(|| "agent-messages-summary".into())
+                    .cursor_pointer()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(Disclosure::new("agent-messages-disclosure", expanded))
+                    .child(Icon::new(IconName::Chat).size(IconSize::Small).color(
+                        if queued_count > 0 {
+                            Color::Accent
+                        } else {
+                            Color::Muted
+                        },
+                    ))
+                    .child(
+                        Label::new(heading)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .when(queued_count > 0, |row| {
+                        row.child(Self::render_agent_message_badge(
+                            &AgentMessageBadge::new(
+                                format!("{queued_count} queued"),
+                                AgentMessageBadgeTone::Accent,
+                            ),
+                            cx,
+                        ))
+                    })
+                    .when_some(latest, |row, latest| {
+                        let summary =
+                            format!("{} {}", latest.card.verb, latest.card.counterpart.label());
+                        row.child(
+                            Label::new("•")
+                                .size(LabelSize::XSmall)
+                                .color(Color::Disabled),
+                        )
+                        .child(Label::new(summary).size(LabelSize::Small).truncate())
+                        .when_some(
+                            (count == 1).then(|| latest.card.preview_line()).flatten(),
+                            |row, preview| {
+                                row.child(
+                                    Label::new("—")
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Disabled),
+                                )
+                                .child(
+                                    Label::new(preview)
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                )
+                            },
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.agent_messages_expanded = !this.agent_messages_expanded;
+                        cx.notify();
+                    })),
+            )
+            .when(!expanded, |this| {
+                this.when_some(latest, |this, latest| {
+                    let entry_index = latest.entry_index;
+                    let counterpart = latest.card.counterpart.clone();
+                    let can_open = counterpart.is_navigable();
+                    let open_tooltip = match &counterpart {
+                        AgentMessageCounterpart::Subagent { .. } => "Open Subagent",
+                        AgentMessageCounterpart::ParentThread { .. } => "Open Parent Thread",
+                        AgentMessageCounterpart::PeerThread { .. } => "Open Thread",
+                        AgentMessageCounterpart::HumanUser => "",
+                    };
+                    this.child(
+                        h_flex()
+                            .gap_1()
+                            .flex_none()
+                            .when_some(entry_index, |actions, entry_ix| {
+                                let scroll_icon = self.scroll_icon_for_entry(entry_ix);
+                                actions.child(
+                                    div()
+                                        .debug_selector(|| "agent-messages-summary-scroll".into())
+                                        .child(
+                                            IconButton::new(
+                                                "agent-messages-summary-scroll",
+                                                scroll_icon,
+                                            )
+                                            .icon_size(IconSize::Small)
+                                            .tooltip(Tooltip::text("Scroll to Agent Message"))
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.list_state.scroll_to(ListOffset {
+                                                        item_ix: entry_ix,
+                                                        offset_in_item: px(0.0),
+                                                    });
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        ),
+                                )
+                            })
+                            .when(can_open, |actions| {
+                                actions.child(
+                                    div()
+                                        .debug_selector(|| "agent-messages-summary-open".into())
+                                        .child(
+                                            IconButton::new(
+                                                "agent-messages-summary-open",
+                                                IconName::ArrowUpRight,
+                                            )
+                                            .icon_size(IconSize::Small)
+                                            .tooltip(Tooltip::text(open_tooltip))
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.open_agent_message_counterpart(
+                                                        &counterpart,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        ),
+                                )
+                            }),
+                    )
+                })
+            })
+            .into_any_element()
+    }
+
+    fn render_agent_messages_entries(
+        &self,
+        items: &[AgentMessageFeedItem],
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let total = items.len();
+        let editor_bg_color = cx.theme().colors().editor_background;
+
+        v_flex()
+            .id("agent_messages_list")
+            .max_h_56()
+            .overflow_y_scroll()
+            .children(items.iter().enumerate().map(|(index, item)| {
+                let is_last = index + 1 == total;
+                let entry_index = item.entry_index;
+                let counterpart = item.card.counterpart.clone();
+                let can_open = counterpart.is_navigable();
+                let open_tooltip = match &counterpart {
+                    AgentMessageCounterpart::Subagent { .. } => "Open Subagent",
+                    AgentMessageCounterpart::ParentThread { .. } => "Open Parent Thread",
+                    AgentMessageCounterpart::PeerThread { .. } => "Open Thread",
+                    AgentMessageCounterpart::HumanUser => "",
+                };
+                let row_selector = format!("agent-message-row-{}", item.key);
+                let scroll_selector = format!("drawer-scroll-agent-message-{}", item.key);
+                let open_selector = format!("drawer-open-agent-message-{}", item.key);
+                let accent_color = self.agent_message_accent_color(item.card.accent, cx);
+                let icon_name = Self::agent_message_icon(&item.card);
+                let icon_color = Self::agent_message_icon_color(item.card.accent);
+                let preview = item.card.preview_line();
+
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .bg(editor_bg_color)
+                    .border_l_2()
+                    .border_color(accent_color)
+                    .when(!is_last, |container| {
+                        container
+                            .border_b_1()
+                            .border_color(cx.theme().colors().border)
+                    })
+                    .child(
+                        h_flex()
+                            .id(("agent-message-row", index))
+                            .debug_selector(move || row_selector)
+                            .p_1p5()
+                            .pl_2()
+                            .w_full()
+                            .min_w_0()
+                            .gap_1p5()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                v_flex()
+                                    .id(("agent-message-jump", index))
+                                    .cursor_pointer()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .rounded_xs()
+                                    .hover(|style| style.bg(cx.theme().colors().element_hover))
+                                    .tooltip(Tooltip::text(if entry_index.is_some() {
+                                        "Scroll to Message in Transcript"
+                                    } else {
+                                        "Show Queued Message"
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                Icon::new(icon_name)
+                                                    .size(IconSize::Small)
+                                                    .color(icon_color),
+                                            )
+                                            .child(
+                                                Label::new(item.card.verb)
+                                                    .size(LabelSize::XSmall)
+                                                    .color(Color::Muted),
+                                            )
+                                            .child(
+                                                Label::new(item.card.counterpart.label())
+                                                    .size(LabelSize::Small)
+                                                    .weight(gpui::FontWeight::MEDIUM)
+                                                    .truncate(),
+                                            )
+                                            .children(item.card.badges.iter().take(2).map(
+                                                |badge| Self::render_agent_message_badge(badge, cx),
+                                            ))
+                                            .when_some(
+                                                item.card.agent_label.clone(),
+                                                |row, agent_label| {
+                                                    row.child(
+                                                        Label::new(agent_label)
+                                                            .size(LabelSize::XSmall)
+                                                            .color(Color::Muted)
+                                                            .truncate(),
+                                                    )
+                                                },
+                                            ),
+                                    )
+                                    .when_some(preview, |col, preview| {
+                                        col.child(
+                                            div().pl_5().min_w_0().child(
+                                                Label::new(preview)
+                                                    .size(LabelSize::XSmall)
+                                                    .color(Color::Muted)
+                                                    .truncate(),
+                                            ),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(entry_ix) = entry_index {
+                                            this.list_state.scroll_to(ListOffset {
+                                                item_ix: entry_ix,
+                                                offset_in_item: px(0.0),
+                                            });
+                                        } else {
+                                            this.queue_expanded = true;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_0p5()
+                                    .flex_none()
+                                    .items_center()
+                                    .when_some(entry_index, |actions, entry_ix| {
+                                        let scroll_icon = self.scroll_icon_for_entry(entry_ix);
+                                        actions.child(
+                                            div().debug_selector(move || scroll_selector).child(
+                                                IconButton::new(
+                                                    ("drawer-scroll-agent-message", index),
+                                                    scroll_icon,
+                                                )
+                                                .icon_size(IconSize::Small)
+                                                .tooltip(Tooltip::text("Scroll to Message"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.list_state.scroll_to(ListOffset {
+                                                        item_ix: entry_ix,
+                                                        offset_in_item: px(0.0),
+                                                    });
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                        )
+                                    })
+                                    .when(can_open, |actions| {
+                                        actions.child(
+                                            div().debug_selector(move || open_selector).child(
+                                                IconButton::new(
+                                                    ("drawer-open-agent-message", index),
+                                                    IconName::ArrowUpRight,
+                                                )
+                                                .icon_size(IconSize::Small)
+                                                .tooltip(Tooltip::text(open_tooltip))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.open_agent_message_counterpart(
+                                                            &counterpart,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                            ),
+                                        )
+                                    }),
+                            ),
+                    )
+            }))
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_agent_message_card(
+        &self,
+        card_key: String,
+        debug_name: String,
+        card: &AgentMessageCardModel,
+        markdown: Option<&Entity<Markdown>>,
+        focus_handle: Option<&FocusHandle>,
+        is_focused: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let accent_color = self.agent_message_accent_color(card.accent, cx);
+        let icon_name = Self::agent_message_icon(card);
+        let icon_color = Self::agent_message_icon_color(card.accent);
+        let is_expanded = self
+            .agent_message_body_overrides
+            .get(&card_key)
+            .copied()
+            .unwrap_or(card.default_expanded);
+        let can_collapse = card.can_collapse();
+        let line_count = card.body_line_count();
+        let counterpart = card.counterpart.clone();
+        let can_open = counterpart.is_navigable();
+        let open_tooltip = match &counterpart {
+            AgentMessageCounterpart::Subagent { .. } => "Open Subagent",
+            AgentMessageCounterpart::ParentThread { .. } => "Open Parent Thread",
+            AgentMessageCounterpart::PeerThread { .. } => "Open Thread",
+            AgentMessageCounterpart::HumanUser => "",
+        };
+
+        let header_meta = match (&card.agent_label, &card.workspace_label) {
+            (Some(agent), Some(ws)) => Some(SharedString::from(format!("{agent} · {ws}"))),
+            (Some(agent), None) => Some(agent.clone()),
+            (None, Some(ws)) => Some(ws.clone()),
+            (None, None) => None,
+        };
+
+        let border_color = if is_focused {
+            cx.theme().colors().border_focused
+        } else {
+            cx.theme().colors().border
+        };
+
+        let toggle_key_header = card_key.clone();
+        let toggle_key_preview = card_key.clone();
+        let copy_id = SharedString::from(format!("copy-agent-message-{card_key}"));
+        let toggle_id = SharedString::from(format!("toggle-agent-message-{card_key}"));
+        let counterpart_btn_id = SharedString::from(format!("open-agent-counterpart-{card_key}"));
+        let preview_id = SharedString::from(format!("preview-agent-message-{card_key}"));
+
+        let body_element = if card.body.trim().is_empty() {
+            None
+        } else if is_expanded || !can_collapse {
+            let content = if let Some(markdown) = markdown {
+                let style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
+                self.render_markdown(markdown.clone(), style, cx)
+                    .into_any_element()
+            } else {
+                Label::new(card.body.clone())
+                    .size(LabelSize::Small)
+                    .into_any_element()
+            };
+            Some(
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .bg(cx.theme().colors().editor_background)
+                    .text_ui(cx)
+                    .child(content)
+                    .into_any_element(),
+            )
+        } else {
+            let preview = card.preview_line().unwrap_or_default();
+            Some(
+                h_flex()
+                    .id(preview_id)
+                    .cursor_pointer()
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .bg(cx.theme().colors().editor_background)
+                    .hover(|style| style.bg(cx.theme().colors().element_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.agent_message_body_overrides
+                            .insert(toggle_key_preview.clone(), true);
+                        cx.notify();
+                    }))
+                    .child(
+                        Label::new(preview)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate()
+                            .flex_1(),
+                    )
+                    .child(
+                        Label::new(format!("Show ({line_count} lines)"))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Accent)
+                            .flex_none(),
+                    )
+                    .into_any_element(),
+            )
+        };
+
+        v_flex()
+            .w_full()
+            .px_2()
+            .py_1p5()
+            .debug_selector(move || debug_name)
+            .when_some(focus_handle, |this, handle| this.track_focus(handle))
+            .child(
+                v_flex()
+                    .w_full()
+                    .rounded_md()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(border_color)
+                    .bg(cx.theme().colors().editor_background)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .border_l_2()
+                            .border_color(accent_color)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .px_2p5()
+                                            .py_1()
+                                            .gap_1p5()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .bg(self.tool_card_header_bg(cx))
+                                            .when(body_element.is_some(), |header| {
+                                                header.border_b_1().border_color(
+                                                    cx.theme().colors().border_variant,
+                                                )
+                                            })
+                                            .child(
+                                                Icon::new(icon_name)
+                                                    .size(IconSize::Small)
+                                                    .color(icon_color),
+                                            )
+                                            .child(
+                                                Label::new(card.verb)
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Muted),
+                                            )
+                                            .child(if can_open {
+                                                let counterpart_for_click = counterpart.clone();
+                                                Button::new(
+                                                    counterpart_btn_id,
+                                                    counterpart.label(),
+                                                )
+                                                .style(ButtonStyle::Transparent)
+                                                .label_size(LabelSize::Small)
+                                                .end_icon(
+                                                    Icon::new(IconName::ArrowUpRight)
+                                                        .size(IconSize::XSmall)
+                                                        .color(Color::Muted),
+                                                )
+                                                .tooltip(Tooltip::text(open_tooltip))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.open_agent_message_counterpart(
+                                                            &counterpart_for_click,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .into_any_element()
+                                            } else {
+                                                Label::new(counterpart.label())
+                                                    .size(LabelSize::Small)
+                                                    .weight(gpui::FontWeight::SEMIBOLD)
+                                                    .into_any_element()
+                                            })
+                                            .children(card.badges.iter().map(|badge| {
+                                                Self::render_agent_message_badge(badge, cx)
+                                            }))
+                                            .when_some(header_meta, |header, meta| {
+                                                header.child(
+                                                    Label::new(meta)
+                                                        .size(LabelSize::XSmall)
+                                                        .color(Color::Muted)
+                                                        .truncate(),
+                                                )
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .ml_auto()
+                                                    .flex_none()
+                                                    .gap_0p5()
+                                                    .items_center()
+                                                    .when(!card.body.trim().is_empty(), |actions| {
+                                                        actions.child(
+                                                            CopyButton::new(
+                                                                copy_id,
+                                                                card.body.clone(),
+                                                            )
+                                                            .tooltip_label("Copy Message"),
+                                                        )
+                                                    })
+                                                    .when(can_collapse, |actions| {
+                                                        let next_expanded = !is_expanded;
+                                                        actions.child(
+                                                            IconButton::new(
+                                                                toggle_id,
+                                                                if is_expanded {
+                                                                    IconName::ChevronUp
+                                                                } else {
+                                                                    IconName::ChevronDown
+                                                                },
+                                                            )
+                                                            .icon_size(IconSize::Small)
+                                                            .tooltip(Tooltip::text(if is_expanded {
+                                                                "Collapse Message"
+                                                            } else {
+                                                                "Expand Message"
+                                                            }))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.agent_message_body_overrides
+                                                                        .insert(
+                                                                            toggle_key_header
+                                                                                .clone(),
+                                                                            next_expanded,
+                                                                        );
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .children(body_element),
+                            ),
+                    ),
+            )
     }
 
     pub(crate) fn render_main_agent_awaiting_permission(
@@ -8341,6 +9332,77 @@ impl ThreadView {
             .when_some(
                 self.pending_queued_dispatch.as_ref(),
                 |this, (_, pending_entry, _)| {
+                    let pending_content =
+                        if let Some(delivery) = &pending_entry.cross_thread {
+                            let card = AgentMessageCardModel::from_queued_cross_thread(
+                                delivery,
+                                true,
+                                pending_entry.steer,
+                            );
+                            let counterpart = card.counterpart.clone();
+                            let preview = card.preview_line().unwrap_or_default();
+                            v_flex()
+                                .flex_1()
+                                .min_w(rems_from_px(120_f32))
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(Self::agent_message_icon(&card))
+                                                .size(IconSize::XSmall)
+                                                .color(Color::Accent),
+                                        )
+                                        .child(
+                                            Label::new(card.verb)
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Muted),
+                                        )
+                                        .child(if counterpart.is_navigable() {
+                                            let counterpart_for_click = counterpart.clone();
+                                            Button::new(
+                                                "pending-cross-thread-sender",
+                                                counterpart.label(),
+                                            )
+                                            .style(ButtonStyle::Transparent)
+                                            .label_size(LabelSize::XSmall)
+                                            .end_icon(
+                                                Icon::new(IconName::ArrowUpRight)
+                                                    .size(IconSize::XSmall)
+                                                    .color(Color::Muted),
+                                            )
+                                            .tooltip(Tooltip::text("Open Sender Thread"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_agent_message_counterpart(
+                                                    &counterpart_for_click,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .into_any_element()
+                                        } else {
+                                            Label::new(counterpart.label())
+                                                .size(LabelSize::XSmall)
+                                                .weight(gpui::FontWeight::MEDIUM)
+                                                .into_any_element()
+                                        })
+                                        .children(card.badges.iter().take(2).map(|badge| {
+                                            Self::render_agent_message_badge(badge, cx)
+                                        })),
+                                )
+                                .when(!preview.is_empty(), |col| {
+                                    col.child(Label::new(preview).size(LabelSize::Small).truncate())
+                                })
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex_1()
+                                .min_w(rems_from_px(120_f32))
+                                .child(pending_entry.editor.clone())
+                                .into_any_element()
+                        };
                     this.child(
                         h_flex()
                             .id("pending_queue_entry")
@@ -8361,12 +9423,7 @@ impl ThreadView {
                                     .child(SpinnerLabel::new().size(LabelSize::Small))
                                     .tooltip(Tooltip::text("Sending…")),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(rems_from_px(120_f32))
-                                    .child(pending_entry.editor.clone()),
-                            )
+                            .child(pending_content)
                             .child(
                                 Label::new("Sending…")
                                     .size(LabelSize::Small)
@@ -8394,6 +9451,77 @@ impl ThreadView {
                         let keybinding_size = rems_from_px(12_f32);
                         let steer_on = entry.steer;
 
+                        let queue_body = if !editor_focused
+                            && let Some(delivery) = &entry.cross_thread
+                        {
+                            let card = AgentMessageCardModel::from_queued_cross_thread(
+                                delivery, false, steer_on,
+                            );
+                            let counterpart = card.counterpart.clone();
+                            let preview = card.preview_line().unwrap_or_default();
+                            v_flex()
+                                .flex_1()
+                                .min_w(rems_from_px(120_f32))
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(Self::agent_message_icon(&card))
+                                                .size(IconSize::XSmall)
+                                                .color(Color::Accent),
+                                        )
+                                        .child(
+                                            Label::new(card.verb)
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Muted),
+                                        )
+                                        .child(if counterpart.is_navigable() {
+                                            let counterpart_for_click = counterpart.clone();
+                                            Button::new(
+                                                ("queued-cross-thread-sender", index),
+                                                counterpart.label(),
+                                            )
+                                            .style(ButtonStyle::Transparent)
+                                            .label_size(LabelSize::XSmall)
+                                            .end_icon(
+                                                Icon::new(IconName::ArrowUpRight)
+                                                    .size(IconSize::XSmall)
+                                                    .color(Color::Muted),
+                                            )
+                                            .tooltip(Tooltip::text("Open Sender Thread"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_agent_message_counterpart(
+                                                    &counterpart_for_click,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .into_any_element()
+                                        } else {
+                                            Label::new(counterpart.label())
+                                                .size(LabelSize::XSmall)
+                                                .weight(gpui::FontWeight::MEDIUM)
+                                                .into_any_element()
+                                        })
+                                        .children(card.badges.iter().take(2).map(|badge| {
+                                            Self::render_agent_message_badge(badge, cx)
+                                        })),
+                                )
+                                .when(!preview.is_empty(), |col| {
+                                    col.child(Label::new(preview).size(LabelSize::Small).truncate())
+                                })
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex_1()
+                                .min_w(rems_from_px(120_f32))
+                                .child(editor.clone())
+                                .into_any_element()
+                        };
+
                         h_flex()
                             .group("queue_entry")
                             .w_full()
@@ -8416,12 +9544,7 @@ impl ThreadView {
                                     )
                                     .tooltip(Tooltip::text(tooltip_text)),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(rems_from_px(120_f32))
-                                    .child(editor.clone()),
-                            )
+                            .child(queue_body)
                             .child(if editor_focused {
                                 h_flex()
                                     .gap_1()
@@ -10412,41 +11535,71 @@ impl ThreadView {
                 if message.content.source_blocks().is_empty() {
                     return Empty.into_any_element();
                 }
-                let Some(editor) = self
-                    .entry_view_state
-                    .read(cx)
-                    .entry(entry_ix)
-                    .and_then(|entry| entry.message_editor())
-                    .cloned()
-                else {
-                    return Empty.into_any_element();
-                };
-
-                let editing = self.editing_message == Some(entry_ix);
-                let editor_focus = editor.focus_handle(cx).is_focused(window);
-                let focus_border = cx.theme().colors().border_focused;
-                // Drop shadows render as a dark halo on transparent windows.
-                let opaque_window = cx.theme().window_background_appearance()
-                    == gpui::WindowBackgroundAppearance::Opaque;
-
                 let is_subagent = self.is_subagent();
-                let can_rewind = self
-                    .thread
-                    .read(cx)
-                    .can_rewind_to(message.client_id.as_ref(), cx);
-                let source_is_representable = message
-                    .content
-                    .source_blocks()
-                    .iter()
-                    .all(acp_thread::content::can_convert_to_v1);
-                let is_editable = can_rewind && source_is_representable;
-                let agent_name = if is_subagent {
-                    "subagents".into()
-                } else {
-                    self.agent_id.clone()
-                };
+                let parent_title = is_subagent.then(|| self.parent_thread_title(cx)).flatten();
+                if let Some(card) = AgentMessageCardModel::from_user_message(
+                    message,
+                    is_subagent,
+                    self.parent_session_id.as_ref(),
+                    parent_title.as_deref(),
+                    cx,
+                ) {
+                    let entry_state = self.entry_view_state.read(cx);
+                    let entry_view = entry_state.entry(entry_ix);
+                    let markdown = entry_view.and_then(|entry| entry.agent_message_markdown());
+                    let focus_handle = entry_view.and_then(|entry| entry.focus_handle(cx));
+                    let is_focused = focus_handle
+                        .as_ref()
+                        .is_some_and(|handle| handle.is_focused(window))
+                        || self.selected_transcript_entry == Some(entry_ix);
 
-                v_flex()
+                    self.render_agent_message_card(
+                        format!("user-{entry_ix}"),
+                        format!("agent-message-user-{entry_ix}"),
+                        &card,
+                        markdown,
+                        focus_handle.as_ref(),
+                        is_focused,
+                        window,
+                        cx,
+                    )
+                    .id(("user_message", entry_ix))
+                    .into_any()
+                } else {
+                    let Some(editor) = self
+                        .entry_view_state
+                        .read(cx)
+                        .entry(entry_ix)
+                        .and_then(|entry| entry.message_editor())
+                        .cloned()
+                    else {
+                        return Empty.into_any_element();
+                    };
+
+                    let editing = self.editing_message == Some(entry_ix);
+                    let editor_focus = editor.focus_handle(cx).is_focused(window);
+                    let focus_border = cx.theme().colors().border_focused;
+                    // Drop shadows render as a dark halo on transparent windows.
+                    let opaque_window = cx.theme().window_background_appearance()
+                        == gpui::WindowBackgroundAppearance::Opaque;
+
+                    let can_rewind = self
+                        .thread
+                        .read(cx)
+                        .can_rewind_to(message.client_id.as_ref(), cx);
+                    let source_is_representable = message
+                        .content
+                        .source_blocks()
+                        .iter()
+                        .all(acp_thread::content::can_convert_to_v1);
+                    let is_editable = can_rewind && source_is_representable;
+                    let agent_name = if is_subagent {
+                        "subagents".into()
+                    } else {
+                        self.agent_id.clone()
+                    };
+
+                    v_flex()
                     .id(("user_message", entry_ix))
                     .key_context("TranscriptMessageEditor")
                     .map(|this| {
@@ -10581,6 +11734,7 @@ impl ThreadView {
                             }),
                     )
                     .into_any()
+                }
             }
             AgentThreadEntry::AssistantMessage(AssistantMessage {
                 chunks,
@@ -11622,7 +12776,9 @@ impl ThreadView {
 
     fn is_navigable_transcript_entry(entry: &AgentThreadEntry, cx: &App) -> bool {
         match entry {
-            AgentThreadEntry::UserMessage(_) | AgentThreadEntry::AssistantMessage(_) => true,
+            AgentThreadEntry::UserMessage(_)
+            | AgentThreadEntry::AssistantMessage(_)
+            | AgentThreadEntry::SessionMessage(_) => true,
             AgentThreadEntry::ToolCall(tool_call) => Self::should_render_tool_call(tool_call, cx),
             _ => false,
         }
@@ -11637,6 +12793,10 @@ impl ThreadView {
                     AssistantMessageChunk::Message { block, .. } if block.visible_content(cx)
                 )
             }),
+            AgentThreadEntry::SessionMessage(_) => true,
+            AgentThreadEntry::ToolCall(tool_call) => {
+                tool_call.is_subagent_steer() || tool_call.is_message_thread()
+            }
             _ => false,
         }
     }
@@ -13889,7 +15049,34 @@ impl ThreadView {
             .id(container_id)
             .debug_selector(|| format!("tool-call-{}-{}", tool_call.id.0, layout.id_str()))
             .map(|this| {
-                if tool_call.is_subagent() {
+                if let Some(card) = AgentMessageCardModel::from_tool_call(
+                    tool_call,
+                    |sid| self.resolve_subagent_label(sid, cx),
+                    |tid| crate::thread_control_plane::lookup_thread_title(tid, cx),
+                    cx,
+                ) {
+                    let entry_state = self.entry_view_state.read(cx);
+                    let markdown = entry_state
+                        .entry(entry_ix)
+                        .and_then(|entry| entry.agent_message_markdown());
+                    let is_focused = focus_handle.is_focused(window)
+                        || self.selected_transcript_entry == Some(entry_ix);
+                    this.child(self.render_agent_message_card(
+                        format!("tool-{}", tool_call.id.0),
+                        format!("agent-message-tool-{}", tool_call.id.0),
+                        &card,
+                        markdown,
+                        Some(focus_handle),
+                        is_focused,
+                        window,
+                        cx,
+                    ))
+                    .children(self.render_generic_tool_permissions(
+                        active_session_id,
+                        tool_call,
+                        cx,
+                    ))
+                } else if tool_call.is_subagent() {
                     this.child(
                         self.render_subagent_tool_call(
                             active_session_id,
