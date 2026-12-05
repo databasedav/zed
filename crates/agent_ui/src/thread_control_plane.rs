@@ -173,13 +173,48 @@ struct OpenWorkspaceTarget {
     workspace_path_bufs: Vec<PathBuf>,
 }
 
+struct OpenThreadLocation {
+    window_handle: WindowHandle<MultiWorkspace>,
+    workspace: Entity<Workspace>,
+    panel: Entity<AgentPanel>,
+    conversation_view: Entity<ConversationView>,
+    root_thread_view: Option<Entity<ThreadView>>,
+    thread_id: ThreadId,
+    session_id: Option<acp_v2::SessionId>,
+    child_session_ids: Vec<acp_v2::SessionId>,
+    title: String,
+    workspace_paths: Vec<String>,
+}
+
+impl OpenThreadLocation {
+    fn matches_identifier(&self, identifier: &str) -> bool {
+        let trimmed = identifier.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.thread_id.to_key_string().eq_ignore_ascii_case(trimmed) {
+            return true;
+        }
+        self.session_id
+            .as_ref()
+            .is_some_and(|session_id| session_id.0.as_ref() == trimmed)
+    }
+
+    fn matches_caller_session(&self, caller_session_id: &acp_v2::SessionId) -> bool {
+        if self.matches_identifier(caller_session_id.0.as_ref()) {
+            return true;
+        }
+        self.child_session_ids
+            .iter()
+            .any(|child| child == caller_session_id)
+    }
+}
+
 struct OpenThreadRecord {
     window_index: usize,
     is_active_window: bool,
     is_active_in_panel: bool,
     window_handle: WindowHandle<MultiWorkspace>,
-    workspace: Entity<Workspace>,
-    panel: Entity<AgentPanel>,
     conversation_view: Entity<ConversationView>,
     root_thread_view: Option<Entity<ThreadView>>,
     thread_id: ThreadId,
@@ -330,6 +365,114 @@ pub(crate) fn parse_thread_link_url(raw_url: &str) -> Option<(String, Option<Str
     }
 }
 
+/// Lightweight open-thread snapshot that intentionally never calls
+/// `Entity<ThreadView>::read(cx)`. Safe to call from `ThreadView::render`,
+/// `ThreadView` click/toggle listeners, and any other context where a
+/// `ThreadView` entity may currently be mutably leased.
+fn snapshot_open_thread_locations(cx: &App) -> (Vec<OpenWorkspaceTarget>, Vec<OpenThreadLocation>) {
+    let active_window: Option<AnyWindowHandle> = cx.active_window();
+    let metadata_store = ThreadMetadataStore::try_global(cx);
+    let mut workspace_targets = Vec::new();
+    let mut thread_locations = Vec::new();
+    let mut seen_conversation_entities = HashSet::new();
+    let mut window_index = 0usize;
+
+    for any_window in cx.windows() {
+        let Some(window_handle) = any_window.downcast::<MultiWorkspace>() else {
+            continue;
+        };
+        let Ok(multi_workspace) = window_handle.read(cx) else {
+            continue;
+        };
+
+        let current_window_index = window_index;
+        window_index += 1;
+        let is_active_window = active_window == Some(any_window);
+        let active_workspace_id = multi_workspace.workspace().entity_id();
+        let workspaces: Vec<Entity<Workspace>> = multi_workspace.workspaces().cloned().collect();
+
+        for workspace in workspaces {
+            let is_active_workspace = workspace.entity_id() == active_workspace_id;
+            let project = workspace.read(cx).project().clone();
+            let workspace_path_bufs: Vec<PathBuf> = project
+                .read(cx)
+                .visible_worktrees(cx)
+                .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+                .collect();
+            let workspace_paths: Vec<String> = workspace_path_bufs
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+
+            let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) else {
+                continue;
+            };
+
+            workspace_targets.push(OpenWorkspaceTarget {
+                window_index: current_window_index,
+                is_active_window,
+                is_active_workspace,
+                window_handle,
+                workspace: workspace.clone(),
+                panel: panel.clone(),
+                workspace_paths: workspace_paths.clone(),
+                workspace_path_bufs,
+            });
+
+            let conversation_views = panel.read(cx).conversation_views();
+            for conversation_view in conversation_views {
+                if !seen_conversation_entities.insert(conversation_view.entity_id()) {
+                    continue;
+                }
+
+                let cv = conversation_view.read(cx);
+                let thread_id = cv.thread_id;
+                let root_thread_view = cv.root_thread_view();
+                let root_thread = cv.root_thread(cx);
+                let session_id = root_thread
+                    .as_ref()
+                    .map(|thread| thread.read(cx).session_id().clone())
+                    .or_else(|| cv.root_session_id.clone());
+
+                let mut child_session_ids = Vec::new();
+                if let Some(connected) = cv.as_connected() {
+                    for sid in connected.threads.keys() {
+                        if session_id.as_ref() != Some(sid) {
+                            child_session_ids.push(sid.clone());
+                        }
+                    }
+                }
+
+                let metadata_entry = metadata_store
+                    .as_ref()
+                    .and_then(|store| store.read(cx).entry(thread_id).cloned());
+
+                let title = metadata_entry
+                    .as_ref()
+                    .and_then(|meta| meta.title())
+                    .map(|title| title.to_string())
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or_else(|| cv.title(cx).to_string());
+
+                thread_locations.push(OpenThreadLocation {
+                    window_handle,
+                    workspace: workspace.clone(),
+                    panel: panel.clone(),
+                    conversation_view,
+                    root_thread_view,
+                    thread_id,
+                    session_id,
+                    child_session_ids,
+                    title,
+                    workspace_paths: workspace_paths.clone(),
+                });
+            }
+        }
+    }
+
+    (workspace_targets, thread_locations)
+}
+
 fn snapshot_open_state(
     cx: &App,
 ) -> (
@@ -398,7 +541,7 @@ fn snapshot_open_state(
                 is_active_window,
                 is_active_workspace,
                 window_handle,
-                workspace: workspace.clone(),
+                workspace,
                 panel: panel.clone(),
                 workspace_paths: workspace_paths.clone(),
                 workspace_path_bufs,
@@ -593,8 +736,6 @@ fn snapshot_open_state(
                     is_active_window,
                     is_active_in_panel,
                     window_handle,
-                    workspace: workspace.clone(),
-                    panel: panel.clone(),
                     conversation_view,
                     root_thread_view,
                     thread_id,
@@ -817,7 +958,7 @@ pub(crate) fn list_available_agents_with_fallback(
     let mut seen_ids: HashSet<String> = HashSet::new();
     seen_ids.insert(agent::ZED_AGENT_ID.to_string());
 
-    let (_windows, workspace_targets, _open_records) = snapshot_open_state(cx);
+    let (workspace_targets, _open_locations) = snapshot_open_thread_locations(cx);
     let mut panels: Vec<Entity<AgentPanel>> = workspace_targets
         .into_iter()
         .map(|target| target.panel)
@@ -965,7 +1106,7 @@ pub(crate) fn create_thread(
         return Task::ready(Err(anyhow!("prompt must not be empty")));
     }
 
-    let (_windows, workspace_targets, open_records) = snapshot_open_state(cx);
+    let (workspace_targets, open_records) = snapshot_open_thread_locations(cx);
 
     let resolved_target: Result<(
         AnyWindowHandle,
@@ -2004,7 +2145,7 @@ fn deliver_reply_to_sender(
     reply_hop: u8,
     cx: &mut App,
 ) -> Result<()> {
-    let (_windows, _targets, open_records) = snapshot_open_state(cx);
+    let (_targets, open_records) = snapshot_open_thread_locations(cx);
     let sender = open_records.into_iter().find(|record| {
         record.thread_id == reply_to.sender_thread_id
             || reply_to
@@ -2060,17 +2201,26 @@ pub(crate) fn lookup_thread_title(identifier: &str, cx: &App) -> Option<SharedSt
         return None;
     }
 
-    let (_windows, _targets, open_records) = snapshot_open_state(cx);
-    if let Some(open_record) = open_records
+    if let Some(title) = find_metadata_by_identifier(trimmed, cx)
+        .and_then(|metadata| metadata.title())
+        .filter(|title| !title.trim().is_empty())
+    {
+        return Some(title);
+    }
+
+    // Fall back to open ConversationViews without calling Entity<ThreadView>::read(cx),
+    // because lookup_thread_title is called from ThreadView::render and click/toggle handlers.
+    let (_targets, open_locations) = snapshot_open_thread_locations(cx);
+    if let Some(open_location) = open_locations
         .into_iter()
         .find(|record| record.matches_identifier(trimmed))
     {
-        if !open_record.title.trim().is_empty() {
-            return Some(SharedString::from(open_record.title));
+        if !open_location.title.trim().is_empty() {
+            return Some(SharedString::from(open_location.title));
         }
     }
 
-    find_metadata_by_identifier(trimmed, cx).and_then(|metadata| metadata.title())
+    None
 }
 
 fn activate_and_load_in_window(
@@ -2081,38 +2231,45 @@ fn activate_and_load_in_window(
     fallback_window: &mut Window,
     cx: &mut App,
 ) {
-    if target_window_handle.window_id() == fallback_window.window_handle().window_id() {
-        if let Some(multi_workspace) = fallback_window.root::<MultiWorkspace>().flatten() {
-            let needs_activate =
-                multi_workspace.read(cx).workspace().entity_id() != target_workspace.entity_id();
-            if needs_activate {
-                multi_workspace.update(cx, |mw, cx| {
-                    mw.activate(target_workspace.clone(), None, fallback_window, cx);
-                });
-            }
-        }
-        target_workspace.update(cx, |workspace, cx| {
-            workspace.focus_panel::<AgentPanel>(fallback_window, cx);
-        });
-        target_panel.update(cx, |panel, cx| {
-            load_action(panel, fallback_window, cx);
-        });
-    } else {
-        target_window_handle
-            .update(cx, |multi_workspace, window, cx| {
-                if multi_workspace.workspace().entity_id() != target_workspace.entity_id() {
-                    multi_workspace.activate(target_workspace.clone(), None, window, cx);
+    let is_same_window =
+        target_window_handle.window_id() == fallback_window.window_handle().window_id();
+    // Defer activation and thread loading so any caller currently holding an
+    // entity lease (e.g. a ThreadView click listener or MultiWorkspace update)
+    // releases it before AgentPanel switches or focuses views.
+    fallback_window.defer(cx, move |fallback_window, cx| {
+        if is_same_window {
+            if let Some(multi_workspace) = fallback_window.root::<MultiWorkspace>().flatten() {
+                let needs_activate = multi_workspace.read(cx).workspace().entity_id()
+                    != target_workspace.entity_id();
+                if needs_activate {
+                    multi_workspace.update(cx, |mw, cx| {
+                        mw.activate(target_workspace.clone(), None, fallback_window, cx);
+                    });
                 }
-                window.activate_window();
-                target_workspace.update(cx, |workspace, cx| {
-                    workspace.focus_panel::<AgentPanel>(window, cx);
-                });
-                target_panel.update(cx, |panel, cx| {
-                    load_action(panel, window, cx);
-                });
-            })
-            .log_err();
-    }
+            }
+            target_workspace.update(cx, |workspace, cx| {
+                workspace.focus_panel::<AgentPanel>(fallback_window, cx);
+            });
+            target_panel.update(cx, |panel, cx| {
+                load_action(panel, fallback_window, cx);
+            });
+        } else {
+            target_window_handle
+                .update(cx, |multi_workspace, window, cx| {
+                    if multi_workspace.workspace().entity_id() != target_workspace.entity_id() {
+                        multi_workspace.activate(target_workspace.clone(), None, window, cx);
+                    }
+                    window.activate_window();
+                    target_workspace.update(cx, |workspace, cx| {
+                        workspace.focus_panel::<AgentPanel>(window, cx);
+                    });
+                    target_panel.update(cx, |panel, cx| {
+                        load_action(panel, window, cx);
+                    });
+                })
+                .log_err();
+        }
+    });
 }
 
 /// Opens or jumps to any thread across all open Zed windows, workspaces, and agent
@@ -2136,7 +2293,7 @@ pub(crate) fn open_thread_by_identifier(
         return false;
     }
 
-    let (_windows, workspace_targets, open_records) = snapshot_open_state(cx);
+    let (workspace_targets, open_records) = snapshot_open_thread_locations(cx);
 
     if let Some(open_record) = open_records
         .into_iter()
@@ -2203,17 +2360,14 @@ pub(crate) fn open_thread_by_identifier(
     if let Some(workspace) = fallback_workspace
         && let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx)
     {
-        workspace.update(cx, |workspace, cx| {
-            workspace.focus_panel::<AgentPanel>(fallback_window, cx);
-        });
-        panel.update(cx, |panel, cx| {
-            panel.open_thread(
-                acp_v2::SessionId::new(trimmed),
-                None,
-                title,
-                fallback_window,
-                cx,
-            );
+        let session_id = acp_v2::SessionId::new(trimmed);
+        fallback_window.defer(cx, move |window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.focus_panel::<AgentPanel>(window, cx);
+            });
+            panel.update(cx, |panel, cx| {
+                panel.open_thread(session_id, None, title, window, cx);
+            });
         });
         return true;
     }
@@ -3459,5 +3613,128 @@ mod tests {
                 "expected delivered message in transcript after replay finished, got: {md}"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_lookup_and_open_thread_while_thread_view_is_leased_does_not_panic(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            ThreadMetadataStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs_a = FakeFs::new(cx.executor());
+        fs_a.insert_tree(path!("/alpha"), serde_json::json!({ "a.rs": "" }))
+            .await;
+        let project_a = Project::test(fs_a, [path!("/alpha").as_ref()], cx).await;
+
+        let fs_b = FakeFs::new(cx.executor());
+        fs_b.insert_tree(path!("/beta"), serde_json::json!({ "b.rs": "" }))
+            .await;
+        let project_b = Project::test(fs_b, [path!("/beta").as_ref()], cx).await;
+
+        let window_a =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+        let workspace_a = window_a
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let mut cx_a = VisualTestContext::from_window(window_a.into(), cx);
+        let conn_a = StubAgentConnection::new();
+        let panel_a = workspace_a.update_in(&mut cx_a, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<AgentPanel>(window, cx);
+            panel
+        });
+        open_thread_with_connection(&panel_a, conn_a.clone(), &mut cx_a);
+
+        let window_b =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project_b.clone(), window, cx));
+        let workspace_b = window_b
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let mut cx_b = VisualTestContext::from_window(window_b.into(), cx);
+        let conn_b = StubAgentConnection::new();
+        let panel_b = workspace_b.update_in(&mut cx_b, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<AgentPanel>(window, cx);
+            panel
+        });
+        open_thread_with_connection(&panel_b, conn_b.clone(), &mut cx_b);
+
+        let (thread_a_id, thread_view_a, acp_thread_a) = panel_a.read_with(cx, |panel, cx| {
+            let cv = panel.active_conversation_view().unwrap().read(cx);
+            (
+                cv.thread_id.to_key_string(),
+                cv.root_thread_view().unwrap(),
+                cv.root_thread(cx).unwrap(),
+            )
+        });
+        let (thread_b_id, acp_thread_b) = panel_b.read_with(cx, |panel, cx| {
+            let cv = panel.active_conversation_view().unwrap().read(cx);
+            (cv.thread_id.to_key_string(), cv.root_thread(cx).unwrap())
+        });
+
+        let set_title_a = acp_thread_a.update(cx, |thread, cx| {
+            thread.set_title("Coordinator Thread".into(), cx)
+        });
+        let set_title_b = acp_thread_b.update(cx, |thread, cx| {
+            thread.set_title("Peer Target Thread".into(), cx)
+        });
+        set_title_a.await.unwrap();
+        set_title_b.await.unwrap();
+        cx.run_until_parked();
+
+        // Push an in-progress `message_thread` tool call targeting thread B without
+        // `target_title` in its output, matching the exact render-time path that calls
+        // `lookup_thread_title` from `ThreadView::render` / `collect_agent_messages`.
+        acp_thread_a.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new("msg-in-flight", "message_thread")
+                            .status(acp_v1::ToolCallStatus::InProgress)
+                            .raw_input(serde_json::json!({
+                                "target_thread_id": thread_b_id,
+                                "message": "Check status",
+                                "delivery_mode": "queue",
+                            })),
+                    ),
+                    cx,
+                )
+                .unwrap();
+        });
+        cx_a.run_until_parked();
+
+        // 1. Drawing thread_view_a with an in-progress `message_thread` tool call must not
+        //    re-entrantly read `ThreadView`.
+        cx_a.refresh().unwrap();
+        cx_a.run_until_parked();
+
+        // 2. Calling `lookup_thread_title` and `open_thread_by_identifier` while `thread_view_a`
+        //    is mutably leased (matching `ThreadView::render`, `toggle_tool_call_entry`, and
+        //    `cx.listener`) must succeed without panicking.
+        let (looked_up_b, looked_up_a, jumped) =
+            thread_view_a.update_in(&mut cx_a, |_view, window, cx| {
+                let title_b = lookup_thread_title(&thread_b_id, cx);
+                let title_a = lookup_thread_title(&thread_a_id, cx);
+                let jumped = open_thread_by_identifier(
+                    &thread_b_id,
+                    None,
+                    Some(workspace_a.clone()),
+                    window,
+                    cx,
+                );
+                (title_b, title_a, jumped)
+            });
+        cx.run_until_parked();
+
+        assert_eq!(looked_up_b.as_deref(), Some("Peer Target Thread"));
+        assert_eq!(looked_up_a.as_deref(), Some("Coordinator Thread"));
+        assert!(jumped);
     }
 }

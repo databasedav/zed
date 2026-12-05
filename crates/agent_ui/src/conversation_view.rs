@@ -919,8 +919,13 @@ impl ConversationView {
     }
 
     pub(crate) fn root_thread(&self, cx: &App) -> Option<Entity<AcpThread>> {
-        self.root_thread_view()
-            .map(|view| view.read(cx).thread.clone())
+        let root_session_id = self.root_session_id.as_ref()?;
+        let connected = self.as_connected()?;
+        connected
+            .conversation
+            .read(cx)
+            .thread(root_session_id)
+            .cloned()
     }
 
     pub fn root_thread_view(&self) -> Option<Entity<ThreadView>> {
@@ -2231,8 +2236,10 @@ impl ConversationView {
     pub fn title(&self, cx: &App) -> SharedString {
         match &self.server_state {
             ServerState::Connected(view) => view
-                .active_view()
-                .and_then(|v| v.read(cx).thread.read(cx).title())
+                .active_id
+                .as_ref()
+                .and_then(|id| view.conversation.read(cx).thread(id))
+                .and_then(|thread| thread.read(cx).title())
                 .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into()),
             ServerState::Loading { .. } => self
                 .loading_status
@@ -3017,8 +3024,9 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) {
         let Some(parent_thread) = self
-            .thread_view(parent_session_id)
-            .map(|view| view.read(cx).thread.clone())
+            .as_connected()
+            .and_then(|connected| connected.conversation.read(cx).thread(parent_session_id))
+            .cloned()
         else {
             return;
         };
@@ -3111,9 +3119,10 @@ impl ConversationView {
             return;
         }
         let Some(parent_thread) = connected
-            .threads
-            .get(&parent_session_id)
-            .map(|view| view.read(cx).thread.clone())
+            .conversation
+            .read(cx)
+            .thread(&parent_session_id)
+            .cloned()
         else {
             return;
         };

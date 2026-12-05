@@ -7258,13 +7258,8 @@ impl ThreadView {
         cx: &App,
     ) -> Option<SharedString> {
         let thread = self.thread.read(cx);
-        if let Some(subagent) = self
-            .server_view
-            .upgrade()
-            .and_then(|server| server.read(cx).thread_view(session_id))
+        if let Some(subagent) = self.conversation.read(cx).thread(session_id)
             && let Some(title) = subagent
-                .read(cx)
-                .thread
                 .read(cx)
                 .title()
                 .filter(|title| !title.trim().is_empty())
@@ -7296,11 +7291,8 @@ impl ThreadView {
 
     fn parent_thread_title(&self, cx: &App) -> Option<String> {
         let parent_session_id = self.parent_session_id.as_ref()?;
-        let server_view = self.server_view.upgrade()?;
-        let parent_view = server_view.read(cx).thread_view(parent_session_id)?;
-        parent_view
-            .read(cx)
-            .thread
+        let parent_thread = self.conversation.read(cx).thread(parent_session_id)?;
+        parent_thread
             .read(cx)
             .title()
             .map(|title| title.to_string())
@@ -7323,8 +7315,13 @@ impl ThreadView {
                 ..
             } => {
                 if let Some(server_view) = self.server_view.upgrade() {
-                    server_view.update(cx, |view, cx| {
-                        view.navigate_to_thread(session_id.clone(), window, cx);
+                    let session_id = session_id.clone();
+                    // Defer so this ThreadView's mutable lease is released before
+                    // navigate_to_thread focuses or updates the active ThreadView.
+                    window.defer(cx, move |window, cx| {
+                        server_view.update(cx, |view, cx| {
+                            view.navigate_to_thread(session_id, window, cx);
+                        });
                     });
                 }
             }
@@ -7333,13 +7330,17 @@ impl ThreadView {
                 label,
             } => {
                 let fallback_workspace = self.workspace.upgrade();
-                crate::thread_control_plane::open_thread_by_identifier(
-                    thread_id,
-                    Some(label.clone()),
-                    fallback_workspace,
-                    window,
-                    cx,
-                );
+                let thread_id = thread_id.clone();
+                let label = label.clone();
+                window.defer(cx, move |window, cx| {
+                    crate::thread_control_plane::open_thread_by_identifier(
+                        &thread_id,
+                        Some(label),
+                        fallback_workspace,
+                        window,
+                        cx,
+                    );
+                });
             }
             _ => {}
         }
@@ -13383,18 +13384,17 @@ impl ThreadView {
                         default_expanded: card.default_expanded,
                     })
             } else if tool_call.is_subagent() {
-                let subagent_thread_view =
-                    tool_call.subagent_session_info.as_ref().and_then(|info| {
-                        self.server_view
-                            .upgrade()
-                            .and_then(|server_view| server_view.read(cx).as_connected())
-                            .and_then(|connected| connected.threads.get(&info.session_id))
-                    });
-                let has_expandable_content = subagent_thread_view
-                    .is_some_and(|view| !view.read(cx).thread.read(cx).entries().is_empty());
-                let is_pending_tool_call = subagent_thread_view
-                    .and_then(|view| {
-                        let session_id = view.read(cx).thread.read(cx).session_id();
+                let subagent_thread = tool_call
+                    .subagent_session_info
+                    .as_ref()
+                    .and_then(|info| self.conversation.read(cx).thread(&info.session_id).cloned());
+                let has_expandable_content = subagent_thread
+                    .as_ref()
+                    .is_some_and(|thread| !thread.read(cx).entries().is_empty());
+                let is_pending_tool_call = subagent_thread
+                    .as_ref()
+                    .and_then(|thread| {
+                        let session_id = thread.read(cx).session_id();
                         self.conversation.read(cx).pending_tool_call(session_id, cx)
                     })
                     .is_some();

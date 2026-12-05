@@ -1462,7 +1462,13 @@ fn parse_xml_attributes(input: &str) -> Vec<(String, String)> {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if i >= bytes.len() || bytes[i] != b'=' {
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] != b'=' {
+            if i == name_start {
+                i += 1;
+            }
             continue;
         }
         i += 1;
@@ -1475,6 +1481,9 @@ fn parse_xml_attributes(input: &str) -> Vec<(String, String)> {
 
         let quote = bytes[i];
         if quote != b'"' && quote != b'\'' {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
             continue;
         }
         i += 1;
@@ -1779,5 +1788,13 @@ mod tests {
             "result": serde_json::to_string(&direct).unwrap()
         });
         assert_eq!(unwrap_json_output_value(&wrapped), Some(direct));
+    }
+
+    #[test]
+    fn parse_xml_attributes_terminates_on_malformed_delimiters() {
+        let attrs =
+            parse_xml_attributes(r#"from_thread_id="abc" / bare=unquoted / utf8=— / status="ok""#);
+        assert_eq!(attr_value(&attrs, "from_thread_id").as_deref(), Some("abc"));
+        assert_eq!(attr_value(&attrs, "status").as_deref(), Some("ok"));
     }
 }
