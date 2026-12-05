@@ -2098,6 +2098,7 @@ mod tests {
             worktree_paths: Default::default(),
             remote_connection: None,
             archived: false,
+            parent_session_id: None,
         };
         cx.update(|cx| {
             ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(metadata, cx))

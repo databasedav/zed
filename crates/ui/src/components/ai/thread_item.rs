@@ -60,8 +60,10 @@ pub struct ThreadItem {
     project_name: Option<SharedString>,
     worktrees: Vec<ThreadItemWorktreeInfo>,
     archived: bool,
+    indent_level: usize,
     on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
     on_hover: Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>,
+    badge_slot: Option<AnyElement>,
     action_slot: Option<AnyElement>,
     base_bg: Option<Hsla>,
 }
@@ -94,8 +96,10 @@ impl ThreadItem {
             project_name: None,
             worktrees: Vec::new(),
             archived: false,
+            indent_level: 0,
             on_click: None,
             on_hover: Box::new(|_, _, _| {}),
+            badge_slot: None,
             action_slot: None,
             base_bg: None,
         }
@@ -228,6 +232,16 @@ impl ThreadItem {
 
     pub fn on_hover(mut self, on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
         self.on_hover = Box::new(on_hover);
+        self
+    }
+
+    pub fn indent_level(mut self, indent_level: usize) -> Self {
+        self.indent_level = indent_level;
+        self
+    }
+
+    pub fn badge_slot(mut self, element: impl IntoElement) -> Self {
+        self.badge_slot = Some(element.into_any_element());
         self
     }
 
@@ -420,6 +434,9 @@ impl RenderOnce for ThreadItem {
             || has_diff_stats
             || has_timestamp;
 
+        let indent_level = self.indent_level;
+        let guide_color = color.border_variant.opacity(0.6);
+
         v_flex()
             .id(self.id.clone())
             .cursor_pointer()
@@ -430,6 +447,9 @@ impl RenderOnce for ThreadItem {
             .w_full()
             .py_1()
             .px_1p5()
+            .when(indent_level > 0, |s| {
+                s.pl(px(6.0 + 14.0 * indent_level as f32))
+            })
             .when(self.selected, |s| s.bg(color.ghost_element_selected))
             .border_1()
             .border_r_2()
@@ -439,24 +459,48 @@ impl RenderOnce for ThreadItem {
             .hover(|s| s.bg(color.ghost_element_hover))
             .active(|s| s.bg(color.ghost_element_active))
             .on_hover(self.on_hover)
+            .children((0..indent_level).map(|level| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(12.0 + 14.0 * level as f32))
+                    .w(px(1.0))
+                    .bg(guide_color)
+            }))
             .child(
                 h_flex()
                     .min_w_0()
                     .w_full()
                     .h_6()
-                    .gap_2()
+                    .gap_1p5()
                     .justify_between()
                     .child(
                         h_flex()
-                            .id("content")
+                            .relative()
                             .min_w_0()
                             .flex_1()
-                            .gap_1p5()
-                            .child(icon)
-                            .child(title_label),
+                            .overflow_hidden()
+                            .child(
+                                h_flex()
+                                    .id("content")
+                                    .min_w_0()
+                                    .flex_1()
+                                    .gap_1p5()
+                                    .child(icon)
+                                    .child(title_label),
+                            )
+                            .when(self.is_truncated && opaque_window, |this| {
+                                this.child(gradient_overlay)
+                            }),
                     )
-                    .when(self.is_truncated && opaque_window, |this| {
-                        this.child(gradient_overlay)
+                    .when_some(self.badge_slot, |this, slot| {
+                        this.child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .child(slot)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                        )
                     })
                     .when(self.hovered, |this| {
                         this.when_some(self.action_slot, |this, slot| {

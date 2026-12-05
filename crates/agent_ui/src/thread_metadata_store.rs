@@ -89,10 +89,16 @@ pub(crate) fn list_thread_metadata_from_connection(
 ) -> anyhow::Result<Vec<ThreadMetadata>> {
     match connection.select::<ThreadMetadata>(ThreadMetadataDb::LIST_QUERY) {
         Ok(mut list_thread_metadata) => list_thread_metadata(),
-        // Thread import reads the database of another release channel, whose migrations may not have added `delta_clones` yet.
-        Err(_) => connection
-            .select::<ThreadMetadata>(ThreadMetadataDb::LIST_QUERY_WITHOUT_DELTA_CLONES)?(
-        ),
+        // Thread import reads the database of another release channel, whose migrations may not
+        // have added `parent_session_id` or `delta_clones` yet.
+        Err(_) => match connection
+            .select::<ThreadMetadata>(ThreadMetadataDb::LIST_QUERY_WITHOUT_PARENT_SESSION_ID)
+        {
+            Ok(mut list_thread_metadata) => list_thread_metadata(),
+            Err(_) => connection
+                .select::<ThreadMetadata>(ThreadMetadataDb::LIST_QUERY_WITHOUT_DELTA_CLONES)?(
+            ),
+        },
     }
 }
 
@@ -153,6 +159,7 @@ fn migrate_thread_metadata(cx: &mut App) -> Task<anyhow::Result<()>> {
                     Some(ThreadMetadata {
                         thread_id: ThreadId::new(),
                         session_id: Some(entry.id),
+                        parent_session_id: entry.parent_session_id,
                         agent_id: ZED_AGENT_ID.clone(),
                         title: if entry.title.is_empty()
                             || entry.title.as_ref() == DEFAULT_THREAD_TITLE
@@ -178,24 +185,32 @@ fn migrate_thread_metadata(cx: &mut App) -> Task<anyhow::Result<()>> {
         }
 
         // For each batch of newly-migrated threads, keep the 5 most recent
-        // per project unarchived. Previously this was gated on
-        // `is_first_migration` (an empty `sidebar_threads`), which meant any
-        // subsequent batch of newly-discovered legacy threads got migrated as
-        // fully archived. Running the rescue per-batch keeps the behavior
-        // idempotent across partial migrations and re-runs.
-        let mut per_project: HashMap<PathList, Vec<&mut ThreadMetadata>> = HashMap::default();
-        for entry in &mut to_migrate {
-            if entry.worktree_paths.is_empty() {
+        // root threads per project unarchived, plus any migrated children
+        // belonging to those unarchived parents.
+        let mut per_project: HashMap<PathList, Vec<usize>> = HashMap::default();
+        for (ix, entry) in to_migrate.iter().enumerate() {
+            if entry.worktree_paths.is_empty() || entry.parent_session_id.is_some() {
                 continue;
             }
             per_project
                 .entry(entry.worktree_paths.folder_path_list().clone())
                 .or_default()
-                .push(entry);
+                .push(ix);
         }
-        for entries in per_project.values_mut() {
-            entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
-            for entry in entries.iter_mut().take(5) {
+        let mut rescued_parent_sessions: HashSet<acp::SessionId> = HashSet::default();
+        for indices in per_project.values_mut() {
+            indices.sort_by_key(|&ix| std::cmp::Reverse(to_migrate[ix].updated_at));
+            for &ix in indices.iter().take(5) {
+                to_migrate[ix].archived = false;
+                if let Some(session_id) = to_migrate[ix].session_id.clone() {
+                    rescued_parent_sessions.insert(session_id);
+                }
+            }
+        }
+        for entry in &mut to_migrate {
+            if let Some(parent_session_id) = &entry.parent_session_id
+                && rescued_parent_sessions.contains(parent_session_id)
+            {
                 entry.archived = false;
             }
         }
@@ -370,6 +385,9 @@ impl Global for GlobalThreadMetadataStore {}
 pub struct ThreadMetadata {
     pub thread_id: ThreadId,
     pub session_id: Option<acp::SessionId>,
+    /// Optional parent session ID establishing a mutable parent -> child
+    /// hierarchy in the sidebar and control plane (including subagents).
+    pub parent_session_id: Option<acp::SessionId>,
     pub agent_id: AgentId,
     pub title: Option<SharedString>,
     /// Local rename that takes precedence until an external agent confirms the stored title.
@@ -1111,12 +1129,107 @@ impl ThreadMetadataStore {
         };
     }
 
+    pub fn children_of<'a>(
+        &'a self,
+        parent_session_id: &'a acp::SessionId,
+    ) -> impl Iterator<Item = &'a ThreadMetadata> + 'a {
+        self.threads
+            .values()
+            .filter(move |thread| thread.parent_session_id.as_ref() == Some(parent_session_id))
+    }
+
+    pub fn would_create_cycle(
+        &self,
+        thread_id: ThreadId,
+        candidate_parent_session_id: &acp::SessionId,
+    ) -> bool {
+        if self
+            .threads
+            .get(&thread_id)
+            .and_then(|thread| thread.session_id.as_ref())
+            == Some(candidate_parent_session_id)
+        {
+            return true;
+        }
+        let mut visited: HashSet<ThreadId> = HashSet::default();
+        let mut current = Some(candidate_parent_session_id.clone());
+        while let Some(session_id) = current {
+            let Some(entry) = self.entry_by_session(&session_id) else {
+                break;
+            };
+            if entry.thread_id == thread_id {
+                return true;
+            }
+            if !visited.insert(entry.thread_id) {
+                break;
+            }
+            current = entry.parent_session_id.clone();
+        }
+        false
+    }
+
+    pub fn reparent_thread(
+        &mut self,
+        thread_id: ThreadId,
+        new_parent_session_id: Option<acp::SessionId>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let Some(existing) = self.threads.get(&thread_id).cloned() else {
+            anyhow::bail!("Thread {thread_id:?} not found");
+        };
+        if let Some(parent_session_id) = new_parent_session_id.as_ref()
+            && self.would_create_cycle(thread_id, parent_session_id)
+        {
+            anyhow::bail!(
+                "Cannot reparent thread {} under itself or one of its descendants",
+                existing.copyable_id()
+            );
+        }
+        if existing.parent_session_id == new_parent_session_id {
+            return Ok(());
+        }
+        self.save_internal(ThreadMetadata {
+            parent_session_id: new_parent_session_id,
+            ..existing
+        });
+        cx.notify();
+        Ok(())
+    }
+
     pub fn archive(
         &mut self,
         thread_id: ThreadId,
         archive_job: Option<(Task<()>, async_channel::Sender<()>)>,
         cx: &mut Context<Self>,
     ) {
+        let mut descendant_ids: Vec<ThreadId> = Vec::new();
+        let mut seen: HashSet<ThreadId> = HashSet::default();
+        seen.insert(thread_id);
+        let mut queue: std::collections::VecDeque<acp::SessionId> =
+            std::collections::VecDeque::new();
+        if let Some(session_id) = self
+            .threads
+            .get(&thread_id)
+            .and_then(|thread| thread.session_id.clone())
+        {
+            queue.push_back(session_id);
+        }
+        while let Some(parent_session_id) = queue.pop_front() {
+            let children: Vec<(ThreadId, Option<acp::SessionId>)> = self
+                .children_of(&parent_session_id)
+                .filter(|child| !child.archived)
+                .map(|child| (child.thread_id, child.session_id.clone()))
+                .collect();
+            for (child_id, child_session_id) in children {
+                if seen.insert(child_id) {
+                    descendant_ids.push(child_id);
+                    if let Some(child_session_id) = child_session_id {
+                        queue.push_back(child_session_id);
+                    }
+                }
+            }
+        }
+
         self.update_archived(thread_id, true, cx);
 
         if let Some(job) = archive_job {
@@ -1124,6 +1237,11 @@ impl ThreadMetadataStore {
         }
 
         cx.emit(ThreadMetadataStoreEvent::ThreadArchived(thread_id));
+
+        for descendant_id in descendant_ids {
+            self.update_archived(descendant_id, true, cx);
+            cx.emit(ThreadMetadataStoreEvent::ThreadArchived(descendant_id));
+        }
     }
 
     pub fn unarchive(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
@@ -1598,21 +1716,103 @@ impl ThreadMetadataStore {
             crate::draft_prompt_store::delete(thread_id, cx).detach_and_log_err(cx);
         }
 
+        let parent_session_id = existing_thread.and_then(|t| t.parent_session_id.clone());
+        let root_session_id = session_id.clone();
+
         let metadata = ThreadMetadata {
             thread_id,
             session_id,
+            parent_session_id,
             agent_id,
             title,
             title_override,
             created_at: Some(created_at),
             interacted_at,
             updated_at,
-            worktree_paths,
-            remote_connection,
+            worktree_paths: worktree_paths.clone(),
+            remote_connection: remote_connection.clone(),
             archived,
         };
 
-        self.save(metadata, cx);
+        self.save_internal(metadata);
+
+        if let Some(root_session_id) = root_session_id {
+            let subagent_snapshots: Vec<(
+                acp::SessionId,
+                acp::SessionId,
+                AgentId,
+                Option<SharedString>,
+            )> = conversation_view
+                .read(cx)
+                .all_thread_views()
+                .into_iter()
+                .filter_map(|thread_view| {
+                    let subagent = thread_view.read(cx).thread.read(cx);
+                    let subagent_session_id = subagent.session_id().clone();
+                    if subagent_session_id == root_session_id {
+                        return None;
+                    }
+                    let default_parent = subagent
+                        .parent_session_id()
+                        .cloned()
+                        .unwrap_or_else(|| root_session_id.clone());
+                    Some((
+                        subagent_session_id,
+                        default_parent,
+                        subagent.connection().agent_id(),
+                        subagent.title(),
+                    ))
+                })
+                .collect();
+
+            for (subagent_session_id, default_parent, subagent_agent_id, subagent_title) in
+                subagent_snapshots
+            {
+                if let Some(existing) = self.entry_by_session(&subagent_session_id).cloned() {
+                    let paths_changed = !existing.archived
+                        && (existing.worktree_paths != worktree_paths
+                            || existing.remote_connection != remote_connection);
+                    if existing.title != subagent_title
+                        || existing.agent_id != subagent_agent_id
+                        || paths_changed
+                    {
+                        let (next_paths, next_remote) = if existing.archived {
+                            (
+                                existing.worktree_paths.clone(),
+                                existing.remote_connection.clone(),
+                            )
+                        } else {
+                            (worktree_paths.clone(), remote_connection.clone())
+                        };
+                        self.save_internal(ThreadMetadata {
+                            agent_id: subagent_agent_id,
+                            title: subagent_title,
+                            updated_at,
+                            worktree_paths: next_paths,
+                            remote_connection: next_remote,
+                            ..existing
+                        });
+                    }
+                } else {
+                    self.save_internal(ThreadMetadata {
+                        thread_id: ThreadId::new(),
+                        session_id: Some(subagent_session_id),
+                        parent_session_id: Some(default_parent),
+                        agent_id: subagent_agent_id,
+                        title: subagent_title,
+                        title_override: None,
+                        created_at: Some(updated_at),
+                        interacted_at: None,
+                        updated_at,
+                        worktree_paths: worktree_paths.clone(),
+                        remote_connection: remote_connection.clone(),
+                        archived,
+                    });
+                }
+            }
+        }
+
+        cx.notify();
     }
 }
 
@@ -1732,6 +1932,9 @@ impl Domain for ThreadMetadataDb {
         sql!(
             ALTER TABLE sidebar_threads ADD COLUMN delta_clones TEXT;
         ),
+        sql!(
+            ALTER TABLE sidebar_threads ADD COLUMN parent_session_id TEXT;
+        ),
     ];
 }
 
@@ -1748,13 +1951,19 @@ impl ThreadMetadataDb {
 
     const LIST_QUERY: &str = "SELECT thread_id, session_id, agent_id, title, updated_at, \
         created_at, interacted_at, folder_paths, folder_paths_order, archived, main_worktree_paths, \
-        main_worktree_paths_order, remote_connection, title_override, delta_clones \
+        main_worktree_paths_order, remote_connection, title_override, delta_clones, parent_session_id \
+        FROM sidebar_threads \
+        ORDER BY updated_at DESC";
+
+    const LIST_QUERY_WITHOUT_PARENT_SESSION_ID: &str = "SELECT thread_id, session_id, agent_id, \
+        title, updated_at, created_at, interacted_at, folder_paths, folder_paths_order, archived, \
+        main_worktree_paths, main_worktree_paths_order, remote_connection, title_override, delta_clones, NULL \
         FROM sidebar_threads \
         ORDER BY updated_at DESC";
 
     const LIST_QUERY_WITHOUT_DELTA_CLONES: &str = "SELECT thread_id, session_id, agent_id, \
         title, updated_at, created_at, interacted_at, folder_paths, folder_paths_order, archived, \
-        main_worktree_paths, main_worktree_paths_order, remote_connection, title_override, NULL \
+        main_worktree_paths, main_worktree_paths_order, remote_connection, title_override, NULL, NULL \
         FROM sidebar_threads \
         ORDER BY updated_at DESC";
 
@@ -1806,12 +2015,13 @@ impl ThreadMetadataDb {
             .context("serialize thread metadata remote connection")?;
         let title_override = row.title_override.as_ref().map(|t| t.to_string());
         let delta_clones = row.worktree_paths.serialized_delta_clones();
+        let parent_session_id = row.parent_session_id.as_ref().map(|s| s.0.clone());
         let thread_id = row.thread_id;
         let archived = row.archived;
 
         self.write(move |conn| {
-            let sql = "INSERT INTO sidebar_threads(thread_id, session_id, agent_id, title, updated_at, created_at, interacted_at, folder_paths, folder_paths_order, archived, main_worktree_paths, main_worktree_paths_order, remote_connection, title_override, delta_clones) \
-                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
+            let sql = "INSERT INTO sidebar_threads(thread_id, session_id, agent_id, title, updated_at, created_at, interacted_at, folder_paths, folder_paths_order, archived, main_worktree_paths, main_worktree_paths_order, remote_connection, title_override, delta_clones, parent_session_id) \
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
                        ON CONFLICT(thread_id) DO UPDATE SET \
                            session_id = excluded.session_id, \
                            agent_id = excluded.agent_id, \
@@ -1826,7 +2036,8 @@ impl ThreadMetadataDb {
                            main_worktree_paths_order = excluded.main_worktree_paths_order, \
                            remote_connection = excluded.remote_connection, \
                            title_override = excluded.title_override, \
-                           delta_clones = excluded.delta_clones";
+                           delta_clones = excluded.delta_clones, \
+                           parent_session_id = excluded.parent_session_id";
             let mut stmt = Statement::prepare(conn, sql)?;
             let mut i = stmt.bind(&thread_id, 1)?;
             i = stmt.bind(&session_id, i)?;
@@ -1842,7 +2053,8 @@ impl ThreadMetadataDb {
             i = stmt.bind(&main_worktree_paths_order, i)?;
             i = stmt.bind(&remote_connection, i)?;
             i = stmt.bind(&title_override, i)?;
-            stmt.bind(&delta_clones, i)?;
+            i = stmt.bind(&delta_clones, i)?;
+            stmt.bind(&parent_session_id, i)?;
             stmt.exec()
         })
         .await
@@ -2001,6 +2213,7 @@ impl Column for ThreadMetadata {
             Column::column(statement, next)?;
         let (title_override, next): (Option<String>, i32) = Column::column(statement, next)?;
         let (delta_clones, next): (Option<String>, i32) = Column::column(statement, next)?;
+        let (parent_session_id, next): (Option<Arc<str>>, i32) = Column::column(statement, next)?;
 
         let agent_id = agent_id
             .map(|id| AgentId::new(id))
@@ -2039,6 +2252,9 @@ impl Column for ThreadMetadata {
             ThreadMetadata {
                 thread_id,
                 session_id: id.map(acp::SessionId::new),
+                parent_session_id: parent_session_id
+                    .filter(|s| !s.is_empty())
+                    .map(acp::SessionId::new),
                 agent_id,
                 title: if title.is_empty() || title == DEFAULT_THREAD_TITLE {
                     None
@@ -2137,6 +2353,7 @@ mod tests {
             thread_id: ThreadId::new(),
             archived: false,
             session_id: Some(acp::SessionId::new(session_id)),
+            parent_session_id: None,
             agent_id: agent::ZED_AGENT_ID.clone(),
             title: if title.is_empty() {
                 None
@@ -2515,6 +2732,7 @@ mod tests {
         let moved_metadata = ThreadMetadata {
             thread_id: session1_thread_id,
             session_id: Some(acp::SessionId::new("session-1")),
+            parent_session_id: None,
             agent_id: agent::ZED_AGENT_ID.clone(),
             title: Some("First Thread".into()),
             title_override: None,
@@ -2600,6 +2818,7 @@ mod tests {
         let existing_metadata = ThreadMetadata {
             thread_id: ThreadId::new(),
             session_id: Some(acp::SessionId::new("a-session-0")),
+            parent_session_id: None,
             agent_id: agent::ZED_AGENT_ID.clone(),
             title: Some("Existing Metadata".into()),
             title_override: None,
@@ -2726,6 +2945,7 @@ mod tests {
         let existing_metadata = ThreadMetadata {
             thread_id: ThreadId::new(),
             session_id: Some(acp::SessionId::new("existing-session")),
+            parent_session_id: None,
             agent_id: agent::ZED_AGENT_ID.clone(),
             title: Some("Existing Metadata".into()),
             title_override: None,
@@ -3471,6 +3691,7 @@ mod tests {
             thread_id: ThreadId::new(),
             archived: false,
             session_id: Some(acp::SessionId::new("local-linked")),
+            parent_session_id: None,
             agent_id: agent::ZED_AGENT_ID.clone(),
             title: Some("Local Linked".into()),
             title_override: None,
@@ -3485,6 +3706,7 @@ mod tests {
             thread_id: ThreadId::new(),
             archived: false,
             session_id: Some(acp::SessionId::new("remote-linked")),
+            parent_session_id: None,
             agent_id: agent::ZED_AGENT_ID.clone(),
             title: Some("Remote Linked".into()),
             title_override: None,
@@ -4033,7 +4255,7 @@ mod tests {
         connection
             .migrate(
                 ThreadMetadataDb::NAME,
-                &ThreadMetadataDb::MIGRATIONS[..ThreadMetadataDb::MIGRATIONS.len() - 1],
+                &ThreadMetadataDb::MIGRATIONS[..ThreadMetadataDb::MIGRATIONS.len() - 2],
                 &mut |_, _, _| false,
             )
             .unwrap();
@@ -4757,5 +4979,143 @@ mod tests {
             copyable_thread_id(thread_id, None),
             thread_id.to_key_string()
         );
+    }
+
+    #[test]
+    fn test_list_reads_database_saved_before_parent_session_id() {
+        let connection = db::sqlez::connection::Connection::open_memory(Some(
+            "test_list_reads_database_saved_before_parent_session_id",
+        ));
+        connection
+            .migrate(
+                ThreadMetadataDb::NAME,
+                &ThreadMetadataDb::MIGRATIONS[..ThreadMetadataDb::MIGRATIONS.len() - 1],
+                &mut |_, _, _| false,
+            )
+            .unwrap();
+        connection
+            .exec_bound::<(uuid::Uuid, &str, &str, &str)>(
+                "INSERT INTO sidebar_threads (thread_id, session_id, title, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .unwrap()((
+            uuid::Uuid::new_v4(),
+            "session",
+            "Saved before parent_session_id",
+            "2024-01-01T00:00:00Z",
+        ))
+        .unwrap();
+
+        let entries = list_thread_metadata_from_connection(&connection).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].title(),
+            Some("Saved before parent_session_id".into())
+        );
+        assert_eq!(entries[0].parent_session_id, None);
+    }
+
+    #[gpui::test]
+    async fn test_reparent_cycle_detection_and_cascade_archive(cx: &mut TestAppContext) {
+        init_test(cx);
+        let paths = PathList::new(&[Path::new("/project-a")]);
+        let now = Utc::now();
+
+        let parent = make_metadata("parent-session", "Parent", now, paths.clone());
+        let parent_id = parent.thread_id;
+        let mut child = make_metadata("child-session", "Child", now, paths.clone());
+        let child_id = child.thread_id;
+        child.parent_session_id = Some(acp::SessionId::new("parent-session"));
+        let mut grandchild = make_metadata("grandchild-session", "Grandchild", now, paths.clone());
+        let grandchild_id = grandchild.thread_id;
+        grandchild.parent_session_id = Some(acp::SessionId::new("child-session"));
+        let other = make_metadata("other-session", "Other", now, paths);
+        let other_id = other.thread_id;
+
+        let store = cx.update(|cx| ThreadMetadataStore::global(cx));
+        store.update(cx, |store, cx| {
+            store.save(parent, cx);
+            store.save(child, cx);
+            store.save(grandchild, cx);
+            store.save(other, cx);
+        });
+        cx.run_until_parked();
+
+        // Reload from SQLite to prove `parent_session_id` round-trips cleanly.
+        let reload = store.update(cx, |store, cx| store.reload(cx));
+        reload.await;
+        cx.run_until_parked();
+
+        store.read_with(cx, |store, _| {
+            assert_eq!(
+                store
+                    .entry(child_id)
+                    .unwrap()
+                    .parent_session_id
+                    .as_ref()
+                    .map(|s| s.0.as_ref()),
+                Some("parent-session")
+            );
+            assert_eq!(
+                store
+                    .entry(grandchild_id)
+                    .unwrap()
+                    .parent_session_id
+                    .as_ref()
+                    .map(|s| s.0.as_ref()),
+                Some("child-session")
+            );
+            assert!(store.would_create_cycle(parent_id, &acp::SessionId::new("parent-session")));
+            assert!(store.would_create_cycle(parent_id, &acp::SessionId::new("child-session")));
+            assert!(
+                store.would_create_cycle(parent_id, &acp::SessionId::new("grandchild-session"))
+            );
+            assert!(!store.would_create_cycle(parent_id, &acp::SessionId::new("other-session")));
+        });
+
+        // Self-parenting and ancestor->descendant cycles are rejected.
+        store.update(cx, |store, cx| {
+            assert!(
+                store
+                    .reparent_thread(
+                        parent_id,
+                        Some(acp::SessionId::new("grandchild-session")),
+                        cx
+                    )
+                    .is_err()
+            );
+            // Valid reparenting and unparenting succeed.
+            store
+                .reparent_thread(child_id, Some(acp::SessionId::new("other-session")), cx)
+                .unwrap();
+            store.reparent_thread(grandchild_id, None, cx).unwrap();
+        });
+        cx.run_until_parked();
+
+        store.read_with(cx, |store, _| {
+            assert_eq!(
+                store
+                    .entry(child_id)
+                    .unwrap()
+                    .parent_session_id
+                    .as_ref()
+                    .map(|s| s.0.as_ref()),
+                Some("other-session")
+            );
+            assert_eq!(store.entry(grandchild_id).unwrap().parent_session_id, None);
+        });
+
+        // Archiving `other` cascades to its child (`child`) but not unparented `grandchild`.
+        store.update(cx, |store, cx| {
+            store.archive(other_id, None, cx);
+        });
+        cx.run_until_parked();
+
+        store.read_with(cx, |store, _| {
+            assert!(store.entry(other_id).unwrap().archived);
+            assert!(store.entry(child_id).unwrap().archived);
+            assert!(!store.entry(grandchild_id).unwrap().archived);
+            assert!(!store.entry(parent_id).unwrap().archived);
+        });
     }
 }

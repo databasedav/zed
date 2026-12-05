@@ -2172,7 +2172,7 @@ impl ThreadView {
         }
     }
 
-    pub(crate) fn is_effectively_generating(&self, cx: &App) -> bool {
+    pub fn is_effectively_generating(&self, cx: &App) -> bool {
         let thread = self.thread.read(cx);
         thread.status() == ThreadStatus::Generating
             || self.pending_queued_dispatch.is_some()

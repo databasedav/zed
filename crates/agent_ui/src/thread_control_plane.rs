@@ -3013,6 +3013,7 @@ mod tests {
                     ThreadMetadata {
                         thread_id: open_thread_id,
                         session_id: Some(open_session_id.clone()),
+                        parent_session_id: None,
                         agent_id: project::AgentId::new("stub-agent"),
                         title: Some("Raw first prompt".into()),
                         title_override: None,
@@ -3109,6 +3110,7 @@ mod tests {
                     ThreadMetadata {
                         thread_id: closed_thread_id,
                         session_id: Some(closed_session_id.clone()),
+                        parent_session_id: None,
                         agent_id: project::AgentId::new("stub-agent"),
                         title: Some("Old Closed Prompt".into()),
                         title_override: None,

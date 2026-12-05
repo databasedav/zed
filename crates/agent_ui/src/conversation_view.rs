@@ -909,13 +909,26 @@ impl ConversationView {
             return false;
         };
         let root_session_id = root_thread.read(cx).thread.read(cx).session_id().clone();
+        self.thread_is_waiting_for_input(&root_session_id, cx)
+    }
+
+    pub fn thread_is_waiting_for_input(&self, session_id: &acp_v2::SessionId, cx: &App) -> bool {
+        let is_root = self.root_session_id.as_ref() == Some(session_id);
         self.as_connected().is_some_and(|connected| {
             let conversation = connected.conversation.read(cx);
-            conversation
-                .pending_tool_call(&root_session_id, cx)
-                .is_some()
-                || !conversation.elicitation_requests.is_empty()
+            conversation.pending_tool_call(session_id, cx).is_some()
+                || (is_root && !conversation.elicitation_requests.is_empty())
         })
+    }
+
+    pub fn all_thread_views(&self) -> Vec<Entity<ThreadView>> {
+        self.as_connected()
+            .map(|connected| connected.threads.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn root_session_id(&self) -> Option<&acp_v2::SessionId> {
+        self.root_session_id.as_ref()
     }
 
     pub(crate) fn root_thread(&self, cx: &App) -> Option<Entity<AcpThread>> {
@@ -2339,7 +2352,9 @@ impl ConversationView {
             || (is_subagent
                 && matches!(
                     event,
-                    AcpThreadEvent::StatusChanged | AcpThreadEvent::Stopped { .. }
+                    AcpThreadEvent::StatusChanged
+                        | AcpThreadEvent::TitleUpdated
+                        | AcpThreadEvent::Stopped { .. }
                 ))
         {
             cx.emit(RootThreadUpdated);
@@ -3068,6 +3083,7 @@ impl ConversationView {
         if let Some(connected) = self.as_connected_mut() {
             connected.threads.insert(subagent_session_id, view);
         }
+        cx.emit(RootThreadUpdated);
     }
 
     /// Restores a child session that a tool call references but its parent does not
@@ -9725,6 +9741,7 @@ pub(crate) mod tests {
                         ThreadMetadata {
                             thread_id,
                             session_id: Some(session_id.clone()),
+                            parent_session_id: None,
                             agent_id: AgentId::new("Test"),
                             title: Some("Old cached title".into()),
                             title_override: title_override.map(SharedString::from),
@@ -10241,6 +10258,7 @@ pub(crate) mod tests {
                     ThreadMetadata {
                         thread_id: ThreadId::new(),
                         session_id: Some(resume_session_id.clone()),
+                        parent_session_id: None,
                         agent_id: ProjectAgentId::new("Flaky"),
                         title: Some(stored_title.clone()),
                         title_override: None,

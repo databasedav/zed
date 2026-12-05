@@ -371,6 +371,11 @@ struct ThreadEntry {
     highlight_positions: Vec<usize>,
     worktrees: Vec<ThreadItemWorktreeInfo>,
     diff_stats: DiffStats,
+    depth: usize,
+    total_subagent_count: usize,
+    active_subagent_count: usize,
+    is_expanded_parent: bool,
+    has_child_attention: bool,
 }
 
 #[derive(Clone)]
@@ -967,6 +972,9 @@ pub struct Sidebar {
     thread_switcher: Option<Entity<ThreadSwitcher>>,
     _thread_switcher_subscriptions: Vec<gpui::Subscription>,
     pending_thread_activation: Option<agent_ui::ThreadId>,
+    /// Parent thread session IDs manually expanded by the user in the sidebar.
+    /// Parents start collapsed by default and display a compact subagent badge.
+    expanded_parent_threads: HashSet<acp::SessionId>,
     /// Persists live thread statuses across rebuilds so that Running→Completed
     /// transitions can be detected even when the group is collapsed (and
     /// thread entries are not present in the list).
@@ -1149,6 +1157,7 @@ impl Sidebar {
             thread_switcher: None,
             _thread_switcher_subscriptions: Vec::new(),
             pending_thread_activation: None,
+            expanded_parent_threads: HashSet::new(),
             live_thread_statuses: HashMap::new(),
             draft_kinds: HashMap::new(),
             view: SidebarView::default(),
@@ -1167,6 +1176,94 @@ impl Sidebar {
 
     fn serialize(&mut self, cx: &mut Context<Self>) {
         cx.emit(workspace::SidebarEvent::SerializeNeeded);
+    }
+
+    fn toggle_parent_thread_expanded(
+        &mut self,
+        session_id: acp::SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.expanded_parent_threads.remove(&session_id) {
+            self.expanded_parent_threads.insert(session_id);
+        }
+        self.update_entries(cx);
+    }
+
+    fn set_parent_thread_expanded(
+        &mut self,
+        session_id: acp::SessionId,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = if expanded {
+            self.expanded_parent_threads.insert(session_id)
+        } else {
+            self.expanded_parent_threads.remove(&session_id)
+        };
+        if changed {
+            self.update_entries(cx);
+        }
+    }
+
+    fn reparent_thread(
+        &mut self,
+        thread_id: ThreadId,
+        new_parent_session_id: Option<acp::SessionId>,
+        cx: &mut Context<Self>,
+    ) {
+        let store = ThreadMetadataStore::global(cx);
+        let result = store.update(cx, |store, cx| {
+            store.reparent_thread(thread_id, new_parent_session_id.clone(), cx)
+        });
+        if result.log_err().is_some() {
+            if let Some(parent_session_id) = new_parent_session_id {
+                self.expanded_parent_threads.insert(parent_session_id);
+            }
+            self.update_entries(cx);
+        }
+    }
+
+    fn reparent_candidates_for_thread(
+        &self,
+        thread_id: ThreadId,
+        current_parent_session_id: Option<&acp::SessionId>,
+        folder_paths: &PathList,
+        main_worktree_paths: &PathList,
+        remote_connection: Option<&RemoteConnectionOptions>,
+        cx: &App,
+    ) -> Vec<(acp::SessionId, SharedString)> {
+        let store = ThreadMetadataStore::global(cx).read(cx);
+        let mut seen: HashSet<ThreadId> = HashSet::new();
+        let mut candidates: Vec<&ThreadMetadata> = Vec::new();
+        for candidate in store
+            .entries_for_main_worktree_path(main_worktree_paths, remote_connection)
+            .chain(store.entries_for_path(folder_paths, remote_connection))
+        {
+            if !seen.insert(candidate.thread_id) {
+                continue;
+            }
+            if candidate.thread_id == thread_id || candidate.archived {
+                continue;
+            }
+            let Some(candidate_session_id) = candidate.session_id.as_ref() else {
+                continue;
+            };
+            if current_parent_session_id == Some(candidate_session_id) {
+                continue;
+            }
+            if store.would_create_cycle(thread_id, candidate_session_id) {
+                continue;
+            }
+            candidates.push(candidate);
+        }
+        candidates.sort_by(|a, b| Self::thread_display_time(b).cmp(&Self::thread_display_time(a)));
+        candidates
+            .into_iter()
+            .take(20)
+            .filter_map(|candidate| {
+                Some((candidate.session_id.clone()?, candidate.display_title()))
+            })
+            .collect()
     }
 
     fn is_group_collapsed(&self, key: &ProjectGroupKey, cx: &App) -> bool {
@@ -1441,16 +1538,30 @@ impl Sidebar {
         }
 
         let panel = agent_panel.read(cx);
+        let displayed_session_id = panel.displayed_session_id(cx);
+        let displayed_thread_id = displayed_session_id
+            .as_ref()
+            .and_then(|session_id| {
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry_by_session(session_id)
+                    .map(|metadata| metadata.thread_id)
+            })
+            .or_else(|| panel.active_thread_id(cx));
 
         if let Some(pending_thread_id) = self.pending_thread_activation {
             let panel_thread_id = panel
                 .active_conversation_view()
                 .map(|cv| cv.read(cx).parent_id());
 
-            if panel_thread_id == Some(pending_thread_id) {
-                let session_id = panel
-                    .active_agent_thread(cx)
-                    .map(|thread| thread.read(cx).session_id().clone());
+            if displayed_thread_id == Some(pending_thread_id)
+                || panel_thread_id == Some(pending_thread_id)
+            {
+                let session_id = displayed_session_id.or_else(|| {
+                    panel
+                        .active_agent_thread(cx)
+                        .map(|thread| thread.read(cx).session_id().clone())
+                });
                 self.active_entry = Some(ActiveEntry::Thread {
                     thread_id: pending_thread_id,
                     session_id,
@@ -1468,15 +1579,17 @@ impl Sidebar {
                 terminal_id,
                 workspace: active_workspace,
             });
-        } else if let Some(thread_id) = panel.active_thread_id(cx) {
+        } else if let Some(thread_id) = displayed_thread_id {
             let is_archived = ThreadMetadataStore::global(cx)
                 .read(cx)
                 .entry(thread_id)
                 .is_some_and(|m| m.archived);
             if !is_archived {
-                let session_id = panel
-                    .active_agent_thread(cx)
-                    .map(|thread| thread.read(cx).session_id().clone());
+                let session_id = displayed_session_id.or_else(|| {
+                    panel
+                        .active_agent_thread(cx)
+                        .map(|thread| thread.read(cx).session_id().clone())
+                });
                 self.active_entry = Some(ActiveEntry::Thread {
                     thread_id,
                     session_id,
@@ -1850,6 +1963,11 @@ impl Sidebar {
                             highlight_positions: Vec::new(),
                             worktrees,
                             diff_stats: DiffStats::default(),
+                            depth: 0,
+                            total_subagent_count: 0,
+                            active_subagent_count: 0,
+                            is_expanded_parent: false,
+                            has_child_attention: false,
                         })
                     };
 
@@ -2085,11 +2203,28 @@ impl Sidebar {
                     fuzzy_match_positions(&query, &label).unwrap_or_default();
                 let workspace_matched = !workspace_highlight_positions.is_empty();
 
-                let mut matched_threads: Vec<Arc<ThreadEntry>> = Vec::new();
-                for mut thread in threads {
+                let session_to_index: HashMap<acp::SessionId, usize> = threads
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, thread)| {
+                        thread
+                            .metadata
+                            .session_id
+                            .clone()
+                            .map(|session_id| (session_id, idx))
+                    })
+                    .collect();
+                let mut included_indices: Vec<bool> = vec![false; threads.len()];
+                let mut force_expand_parents: HashSet<acp::SessionId> = HashSet::new();
+                let parent_session_ids: Vec<Option<acp::SessionId>> = threads
+                    .iter()
+                    .map(|thread| thread.metadata.parent_session_id.clone())
+                    .collect();
+
+                for (idx, thread) in threads.iter_mut().enumerate() {
                     let mut worktree_matched = false;
                     {
-                        let thread = Arc::make_mut(&mut thread);
+                        let thread = Arc::make_mut(thread);
                         let title = thread.metadata.display_title();
                         if let Some(positions) = fuzzy_match_positions(&query, title.as_ref()) {
                             thread.highlight_positions = positions;
@@ -2108,9 +2243,29 @@ impl Sidebar {
                         || !thread.highlight_positions.is_empty()
                         || worktree_matched
                     {
-                        matched_threads.push(thread);
+                        included_indices[idx] = true;
+                        let mut ancestor = parent_session_ids[idx].clone();
+                        let mut visited = HashSet::new();
+                        visited.insert(idx);
+                        while let Some(parent_session_id) = ancestor {
+                            let Some(&parent_idx) = session_to_index.get(&parent_session_id) else {
+                                break;
+                            };
+                            if !visited.insert(parent_idx) {
+                                break;
+                            }
+                            included_indices[parent_idx] = true;
+                            force_expand_parents.insert(parent_session_id);
+                            ancestor = parent_session_ids[parent_idx].clone();
+                        }
                     }
                 }
+
+                let matched_threads: Vec<Arc<ThreadEntry>> = threads
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(idx, thread)| included_indices[idx].then_some(thread))
+                    .collect();
 
                 let mut matched_terminals: Vec<TerminalEntry> = Vec::new();
                 for mut terminal in terminals {
@@ -2165,6 +2320,9 @@ impl Sidebar {
                     &mut entries,
                     matched_terminals,
                     matched_threads,
+                    &self.expanded_parent_threads,
+                    &force_expand_parents,
+                    &notified_threads,
                     &mut current_session_ids,
                     &mut current_thread_ids,
                 );
@@ -2211,10 +2369,14 @@ impl Sidebar {
                     continue;
                 }
 
+                let no_forced_expansions = HashSet::new();
                 Self::push_entries_by_display_time(
                     &mut entries,
                     terminals,
                     threads,
+                    &self.expanded_parent_threads,
+                    &no_forced_expansions,
+                    &notified_threads,
                     &mut current_session_ids,
                     &mut current_thread_ids,
                 );
@@ -4265,6 +4427,7 @@ impl Sidebar {
                             ThreadMetadata {
                                 thread_id: ThreadId::new(),
                                 session_id: Some(fork_session_id),
+                                parent_session_id: None,
                                 title_override: Some(title_override),
                                 interacted_at: Some(display_time),
                                 ..source
@@ -4727,6 +4890,17 @@ impl Sidebar {
                     cx.notify();
                 }
             }
+            Some(ListEntry::Thread(thread)) if thread.total_subagent_count > 0 => {
+                if !thread.is_expanded_parent {
+                    if let Some(session_id) = thread.metadata.session_id.clone() {
+                        self.set_parent_thread_expanded(session_id, true, cx);
+                    }
+                } else if ix + 1 < self.contents.entries.len() {
+                    self.selection = Some(ix + 1);
+                    self.list_state.scroll_to_reveal_item(ix + 1);
+                    cx.notify();
+                }
+            }
             _ => {}
         }
     }
@@ -4745,6 +4919,26 @@ impl Sidebar {
                 if !self.is_group_collapsed(&key, cx) {
                     self.set_group_expanded(&key, false, cx);
                     self.update_entries(cx);
+                }
+            }
+            Some(ListEntry::Thread(thread))
+                if thread.total_subagent_count > 0 && thread.is_expanded_parent =>
+            {
+                if let Some(session_id) = thread.metadata.session_id.clone() {
+                    self.set_parent_thread_expanded(session_id, false, cx);
+                }
+            }
+            Some(ListEntry::Thread(thread)) if thread.depth > 0 => {
+                let target_depth = thread.depth - 1;
+                for i in (0..ix).rev() {
+                    if let Some(ListEntry::Thread(candidate)) = self.contents.entries.get(i)
+                        && candidate.depth == target_depth
+                    {
+                        self.selection = Some(i);
+                        self.list_state.scroll_to_reveal_item(i);
+                        cx.notify();
+                        break;
+                    }
                 }
             }
             Some(ListEntry::Thread(_) | ListEntry::Terminal(_)) => {
@@ -4770,6 +4964,14 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         let Some(ix) = self.selection else { return };
+
+        if let Some(ListEntry::Thread(thread)) = self.contents.entries.get(ix)
+            && thread.total_subagent_count > 0
+            && let Some(session_id) = thread.metadata.session_id.clone()
+        {
+            self.toggle_parent_thread_expanded(session_id, cx);
+            return;
+        }
 
         // Find the group header for the current selection.
         let header_ix = match self.contents.entries.get(ix) {
@@ -6268,35 +6470,203 @@ impl Sidebar {
     fn push_entries_by_display_time(
         entries: &mut Vec<ListEntry>,
         terminals: Vec<TerminalEntry>,
-        threads: Vec<Arc<ThreadEntry>>,
+        mut threads: Vec<Arc<ThreadEntry>>,
+        expanded_parent_threads: &HashSet<acp::SessionId>,
+        force_expand_parents: &HashSet<acp::SessionId>,
+        notified_threads: &HashSet<agent_ui::ThreadId>,
         current_session_ids: &mut HashSet<acp::SessionId>,
         current_thread_ids: &mut HashSet<agent_ui::ThreadId>,
     ) {
-        fn display_time(entry: &ListEntry) -> DateTime<Utc> {
-            match entry {
-                ListEntry::Thread(thread) if thread.draft == Some(DraftKind::Empty) => {
-                    DateTime::<Utc>::MAX_UTC
+        // Record every thread (including collapsed children) so notifications
+        // and thread-switcher recency survive while a parent is collapsed.
+        for thread in &threads {
+            if let Some(session_id) = &thread.metadata.session_id {
+                current_session_ids.insert(session_id.clone());
+            }
+            current_thread_ids.insert(thread.metadata.thread_id);
+        }
+
+        let session_to_index: HashMap<acp::SessionId, usize> = threads
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, thread)| {
+                thread
+                    .metadata
+                    .session_id
+                    .clone()
+                    .map(|session_id| (session_id, idx))
+            })
+            .collect();
+
+        let mut parent_index_by_child: Vec<Option<usize>> = vec![None; threads.len()];
+        let mut children_by_parent: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (idx, thread) in threads.iter().enumerate() {
+            let Some(parent_session_id) = thread.metadata.parent_session_id.as_ref() else {
+                continue;
+            };
+            let Some(&parent_idx) = session_to_index.get(parent_session_id) else {
+                continue;
+            };
+            if parent_idx == idx {
+                continue;
+            }
+            // Guard against cycles if stale external data contains one.
+            let mut ancestor = Some(parent_idx);
+            let mut creates_cycle = false;
+            let mut hops = 0;
+            while let Some(curr) = ancestor {
+                if curr == idx || hops > threads.len() {
+                    creates_cycle = true;
+                    break;
                 }
-                ListEntry::Thread(thread) => Sidebar::thread_display_time(&thread.metadata),
-                ListEntry::Terminal(terminal) => terminal.metadata.created_at,
-                ListEntry::ProjectHeader { .. } => unreachable!(),
+                hops += 1;
+                ancestor = threads[curr]
+                    .metadata
+                    .parent_session_id
+                    .as_ref()
+                    .and_then(|sid| session_to_index.get(sid).copied());
+            }
+            if creates_cycle {
+                continue;
+            }
+            parent_index_by_child[idx] = Some(parent_idx);
+            children_by_parent.entry(parent_idx).or_default().push(idx);
+        }
+
+        for children in children_by_parent.values_mut() {
+            children.sort_by(|&a, &b| {
+                let a_time = Sidebar::thread_display_time(&threads[a].metadata);
+                let b_time = Sidebar::thread_display_time(&threads[b].metadata);
+                b_time.cmp(&a_time)
+            });
+        }
+
+        #[derive(Clone, Copy, Default)]
+        struct SubtreeStats {
+            total_descendants: usize,
+            active_descendants: usize,
+            has_attention: bool,
+        }
+
+        fn compute_stats(
+            idx: usize,
+            threads: &[Arc<ThreadEntry>],
+            children_by_parent: &HashMap<usize, Vec<usize>>,
+            notified_threads: &HashSet<agent_ui::ThreadId>,
+            memo: &mut Vec<Option<SubtreeStats>>,
+        ) -> SubtreeStats {
+            if let Some(cached) = memo[idx] {
+                return cached;
+            }
+            let mut stats = SubtreeStats::default();
+            if let Some(children) = children_by_parent.get(&idx) {
+                for &child_idx in children {
+                    let child = &threads[child_idx];
+                    let child_is_active = matches!(
+                        child.status,
+                        AgentThreadStatus::Running
+                            | AgentThreadStatus::WaitingForConfirmation
+                            | AgentThreadStatus::Unconfirmed
+                    );
+                    let child_attention = child.status == AgentThreadStatus::WaitingForConfirmation
+                        || notified_threads.contains(&child.metadata.thread_id);
+                    let sub = compute_stats(
+                        child_idx,
+                        threads,
+                        children_by_parent,
+                        notified_threads,
+                        memo,
+                    );
+                    stats.total_descendants += 1 + sub.total_descendants;
+                    stats.active_descendants +=
+                        usize::from(child_is_active) + sub.active_descendants;
+                    stats.has_attention |= child_attention || sub.has_attention;
+                }
+            }
+            memo[idx] = Some(stats);
+            stats
+        }
+
+        let mut stats_memo: Vec<Option<SubtreeStats>> = vec![None; threads.len()];
+        for idx in 0..threads.len() {
+            let stats = compute_stats(
+                idx,
+                &threads,
+                &children_by_parent,
+                notified_threads,
+                &mut stats_memo,
+            );
+            let is_expanded = stats.total_descendants > 0
+                && threads[idx]
+                    .metadata
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|sid| {
+                        expanded_parent_threads.contains(sid) || force_expand_parents.contains(sid)
+                    });
+            let entry = Arc::make_mut(&mut threads[idx]);
+            entry.total_subagent_count = stats.total_descendants;
+            entry.active_subagent_count = stats.active_descendants;
+            entry.is_expanded_parent = is_expanded;
+            entry.has_child_attention = stats.has_attention;
+        }
+
+        enum RootItem {
+            Terminal(TerminalEntry),
+            ThreadIndex(usize),
+        }
+
+        let root_display_time = |item: &RootItem| -> DateTime<Utc> {
+            match item {
+                RootItem::ThreadIndex(idx) => {
+                    if threads[*idx].draft == Some(DraftKind::Empty) {
+                        DateTime::<Utc>::MAX_UTC
+                    } else {
+                        Sidebar::thread_display_time(&threads[*idx].metadata)
+                    }
+                }
+                RootItem::Terminal(terminal) => terminal.metadata.created_at,
+            }
+        };
+
+        let mut root_items: Vec<RootItem> = terminals
+            .into_iter()
+            .map(RootItem::Terminal)
+            .chain(
+                (0..threads.len())
+                    .filter(|&idx| parent_index_by_child[idx].is_none())
+                    .map(RootItem::ThreadIndex),
+            )
+            .collect();
+        root_items.sort_by_key(|item| std::cmp::Reverse(root_display_time(item)));
+
+        fn push_thread_subtree(
+            idx: usize,
+            depth: usize,
+            threads: &[Arc<ThreadEntry>],
+            children_by_parent: &HashMap<usize, Vec<usize>>,
+            entries: &mut Vec<ListEntry>,
+        ) {
+            let mut thread = threads[idx].clone();
+            if thread.depth != depth {
+                Arc::make_mut(&mut thread).depth = depth;
+            }
+            let is_expanded = thread.is_expanded_parent;
+            entries.push(ListEntry::Thread(thread));
+            if is_expanded && let Some(children) = children_by_parent.get(&idx) {
+                for &child_idx in children {
+                    push_thread_subtree(child_idx, depth + 1, threads, children_by_parent, entries);
+                }
             }
         }
 
-        let row_entries = terminals
-            .into_iter()
-            .map(ListEntry::Terminal)
-            .chain(threads.into_iter().map(ListEntry::Thread))
-            .sorted_by_key(|right| std::cmp::Reverse(display_time(right)));
-
-        for entry in row_entries {
-            if let ListEntry::Thread(thread) = &entry {
-                if let Some(session_id) = &thread.metadata.session_id {
-                    current_session_ids.insert(session_id.clone());
+        for item in root_items {
+            match item {
+                RootItem::Terminal(terminal) => entries.push(ListEntry::Terminal(terminal)),
+                RootItem::ThreadIndex(idx) => {
+                    push_thread_subtree(idx, 0, &threads, &children_by_parent, entries);
                 }
-                current_thread_ids.insert(thread.metadata.thread_id);
             }
-            entries.push(entry);
         }
     }
 
@@ -6759,8 +7129,78 @@ impl Sidebar {
                 .regenerating_titles
                 .contains_key(&thread.metadata.thread_id);
 
+        let subagent_badge: Option<AnyElement> = if thread.total_subagent_count > 0 && !is_renaming
+        {
+            thread.metadata.session_id.clone().map(|parent_session_id| {
+                let is_expanded = thread.is_expanded_parent;
+                let total = thread.total_subagent_count;
+                let active = thread.active_subagent_count;
+                let attention = thread.has_child_attention;
+                let badge_label = if active > 0 && active == total {
+                    format!("{active} active")
+                } else if active > 0 {
+                    format!("{active}/{total} active")
+                } else {
+                    format!("{total}")
+                };
+                let tooltip_text = if active > 0 {
+                    format!(
+                        "{active} active of {total} subagent{} — click to {}",
+                        if total == 1 { "" } else { "s" },
+                        if is_expanded { "collapse" } else { "expand" }
+                    )
+                } else {
+                    format!(
+                        "{total} subagent{} — click to {}",
+                        if total == 1 { "" } else { "s" },
+                        if is_expanded { "collapse" } else { "expand" }
+                    )
+                };
+                let (text_color, bg_color) = if attention {
+                    (
+                        Color::Warning,
+                        cx.theme().status().warning_background.opacity(0.45),
+                    )
+                } else if active > 0 {
+                    (Color::Accent, color.text_accent.opacity(0.14))
+                } else {
+                    (Color::Muted, color.element_background.opacity(0.7))
+                };
+                let chevron = if is_expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                };
+
+                h_flex()
+                    .id(("subagent-badge", ix))
+                    .cursor_pointer()
+                    .gap_0p5()
+                    .px_1()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(bg_color)
+                    .hover(|s| s.bg(color.element_hover))
+                    .child(Icon::new(chevron).size(IconSize::XSmall).color(text_color))
+                    .child(
+                        Label::new(badge_label)
+                            .size(LabelSize::XSmall)
+                            .color(text_color),
+                    )
+                    .tooltip(Tooltip::text(tooltip_text))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        cx.stop_propagation();
+                        this.toggle_parent_thread_expanded(parent_session_id.clone(), cx);
+                    }))
+                    .into_any_element()
+            })
+        } else {
+            None
+        };
+
         let thread_item = ThreadItem::new(id, title.clone())
             .base_bg(sidebar_bg)
+            .indent_level(thread.depth)
             .icon(icon)
             .when(is_draft, |this| {
                 this.icon_color(Color::Custom(cx.theme().colors().icon_muted.opacity(0.2)))
@@ -6783,6 +7223,7 @@ impl Sidebar {
             .selected(is_selected)
             .focused(is_focused)
             .hovered(is_hovered)
+            .when_some(subagent_badge, |this, badge| this.badge_slot(badge))
             .on_hover(cx.listener(move |this, is_hovered: &bool, _window, cx| {
                 if *is_hovered {
                     this.hovered_thread_index = Some(ix);
@@ -6949,6 +7390,9 @@ impl Sidebar {
         // their original workspace's panel, while native forks are global.
         let can_fork = !is_remote && (is_zed_thread || !is_closed);
         let folder_paths = thread.metadata.folder_paths().clone();
+        let main_worktree_paths = thread.metadata.main_worktree_paths().clone();
+        let remote_connection = thread.metadata.remote_connection.clone();
+        let parent_session_id = thread.metadata.parent_session_id.clone();
 
         right_click_menu(context_menu_id)
             .trigger(move |_, _, _| thread_item)
@@ -6967,6 +7411,21 @@ impl Sidebar {
                     let markdown_title = markdown_title.clone();
                     let rename_title = rename_title.clone();
                     let folder_paths = folder_paths.clone();
+                    let main_worktree_paths = main_worktree_paths.clone();
+                    let remote_connection = remote_connection.clone();
+                    let parent_session_id = parent_session_id.clone();
+                    let reparent_candidates = sidebar
+                        .read_with(cx, |sidebar, cx| {
+                            sidebar.reparent_candidates_for_thread(
+                                thread_id,
+                                parent_session_id.as_ref(),
+                                &folder_paths,
+                                &main_worktree_paths,
+                                remote_connection.as_ref(),
+                                cx,
+                            )
+                        })
+                        .unwrap_or_default();
                     let menu_focus_handle = menu_focus_handle.clone();
                     ContextMenu::build(_window, cx, move |mut menu, _window, _cx| {
                         menu = menu.context(menu_focus_handle.clone());
@@ -7079,6 +7538,53 @@ impl Sidebar {
                                         .ok();
                                 }
                             });
+                        }
+
+                        if parent_session_id.is_some() || !reparent_candidates.is_empty() {
+                            menu = menu.separator();
+                            if parent_session_id.is_some() {
+                                menu = menu.entry("Unparent Thread", None, {
+                                    let sidebar = sidebar.clone();
+                                    move |_window, cx| {
+                                        sidebar
+                                            .update(cx, |sidebar, cx| {
+                                                sidebar.reparent_thread(thread_id, None, cx);
+                                            })
+                                            .ok();
+                                    }
+                                });
+                            }
+                            if !reparent_candidates.is_empty() {
+                                let sidebar = sidebar.clone();
+                                let reparent_candidates = reparent_candidates.clone();
+                                menu = menu.submenu(
+                                    "Move Under Thread",
+                                    move |mut submenu, _window, _cx| {
+                                        for (candidate_session_id, candidate_title) in
+                                            &reparent_candidates
+                                        {
+                                            let sidebar = sidebar.clone();
+                                            let candidate_session_id = candidate_session_id.clone();
+                                            submenu = submenu.entry(
+                                                candidate_title.clone(),
+                                                None,
+                                                move |_window, cx| {
+                                                    sidebar
+                                                        .update(cx, |sidebar, cx| {
+                                                            sidebar.reparent_thread(
+                                                                thread_id,
+                                                                Some(candidate_session_id.clone()),
+                                                                cx,
+                                                            );
+                                                        })
+                                                        .ok();
+                                                },
+                                            );
+                                        }
+                                        submenu
+                                    },
+                                );
+                            }
                         }
 
                         menu.separator().entry("Archive Thread", None, {
@@ -8677,60 +9183,69 @@ fn all_thread_infos_for_workspace(
         return None.into_iter().flatten();
     };
     let agent_panel = agent_panel.read(cx);
-    let threads = agent_panel
+    let threads: Vec<ActiveThreadInfo> = agent_panel
         .conversation_views()
         .into_iter()
-        .filter_map(|conversation_view| {
-            let is_waiting_for_input = conversation_view
-                .read(cx)
-                .root_thread_is_waiting_for_input(cx);
-            let conversation_thread_id = conversation_view.read(cx).parent_id();
-            let thread_view = conversation_view.read(cx).root_thread_view()?;
-            let thread_view_ref = thread_view.read(cx);
-            let thread = thread_view_ref.thread.read(cx);
-
-            let icon = thread_view_ref.agent_icon;
-            let icon_from_external_svg = thread_view_ref.agent_icon_from_external_svg.clone();
-            let title = thread
-                .title()
-                .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into());
-            let is_title_generating = thread_view_ref
-                .as_native_thread(cx)
-                .is_some_and(|native_thread| native_thread.read(cx).is_generating_title());
-            let session_id = thread.session_id().clone();
+        .flat_map(|conversation_view| {
+            let cv = conversation_view.read(cx);
+            let conversation_thread_id = cv.parent_id();
+            let root_session_id = cv.root_session_id().cloned();
             let is_background = agent_panel.is_retained_thread(&conversation_thread_id);
+            cv.all_thread_views()
+                .into_iter()
+                .map(|thread_view| {
+                    let thread_view_ref = thread_view.read(cx);
+                    let thread = thread_view_ref.thread.read(cx);
+                    let session_id = thread.session_id().clone();
+                    let is_root = root_session_id.as_ref() == Some(&session_id);
+                    let is_waiting_for_input = cv.thread_is_waiting_for_input(&session_id, cx);
 
-            let status = if is_waiting_for_input {
-                AgentThreadStatus::WaitingForConfirmation
-            } else if thread.had_error() {
-                AgentThreadStatus::Error
-            } else {
-                match thread.status() {
-                    ThreadStatus::Unconfirmed => AgentThreadStatus::Unconfirmed,
-                    ThreadStatus::Generating => AgentThreadStatus::Running,
-                    ThreadStatus::Idle => {
-                        if thread.has_running_subagents(cx) {
-                            AgentThreadStatus::Running
-                        } else {
-                            AgentThreadStatus::Completed
+                    let icon = thread_view_ref.agent_icon;
+                    let icon_from_external_svg =
+                        thread_view_ref.agent_icon_from_external_svg.clone();
+                    let title = thread
+                        .title()
+                        .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into());
+                    let is_title_generating = thread_view_ref
+                        .as_native_thread(cx)
+                        .is_some_and(|native_thread| native_thread.read(cx).is_generating_title());
+
+                    let status = if is_waiting_for_input {
+                        AgentThreadStatus::WaitingForConfirmation
+                    } else if thread.had_error() {
+                        AgentThreadStatus::Error
+                    } else {
+                        match thread.status() {
+                            ThreadStatus::Unconfirmed => AgentThreadStatus::Unconfirmed,
+                            ThreadStatus::Generating => AgentThreadStatus::Running,
+                            ThreadStatus::Idle => {
+                                if (is_root && thread.has_running_subagents(cx))
+                                    || (!is_root && thread_view_ref.is_effectively_generating(cx))
+                                {
+                                    AgentThreadStatus::Running
+                                } else {
+                                    AgentThreadStatus::Completed
+                                }
+                            }
                         }
+                    };
+
+                    let diff_stats = thread.action_log().read(cx).diff_stats(cx);
+
+                    ActiveThreadInfo {
+                        session_id,
+                        title,
+                        status,
+                        icon,
+                        icon_from_external_svg,
+                        is_background,
+                        is_title_generating,
+                        diff_stats,
                     }
-                }
-            };
-
-            let diff_stats = thread.action_log().read(cx).diff_stats(cx);
-
-            Some(ActiveThreadInfo {
-                session_id,
-                title,
-                status,
-                icon,
-                icon_from_external_svg,
-                is_background,
-                is_title_generating,
-                diff_stats,
-            })
-        });
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
 
     Some(threads).into_iter().flatten()
 }

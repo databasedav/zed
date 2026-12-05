@@ -873,6 +873,7 @@ fn collect_importable_threads(
             to_insert.push(ThreadMetadata {
                 thread_id: ThreadId::new(),
                 session_id: Some(session.session_id),
+                parent_session_id: None,
                 agent_id: agent_id.clone(),
                 title: session.title,
                 title_override: None,

@@ -1255,6 +1255,7 @@ fn save_thread_metadata(
         let metadata = ThreadMetadata {
             thread_id,
             session_id: Some(session_id),
+            parent_session_id: None,
             agent_id: agent::ZED_AGENT_ID.clone(),
             title,
             title_override: None,
@@ -1307,6 +1308,7 @@ fn save_thread_metadata_with_worktree_paths(
     let metadata = ThreadMetadata {
         thread_id,
         session_id: Some(session_id),
+        parent_session_id: None,
         agent_id: agent::ZED_AGENT_ID.clone(),
         title: Some(title),
         title_override: None,
@@ -1334,6 +1336,7 @@ fn save_draft_metadata_with_main_paths(
     let metadata = ThreadMetadata {
         thread_id,
         session_id: None,
+        parent_session_id: None,
         agent_id: agent::ZED_AGENT_ID.clone(),
         title,
         title_override: None,
@@ -2398,6 +2401,7 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
             metadata: ThreadMetadata {
                 thread_id: ThreadId::new(),
                 session_id: Some(acp::SessionId::new(Arc::from(name))),
+                parent_session_id: None,
                 agent_id: AgentId::new("zed-agent"),
                 worktree_paths: WorktreePaths::default(),
                 title: Some(name.to_string().into()),
@@ -2419,6 +2423,11 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
             highlight_positions: Vec::new(),
             worktrees: Vec::new(),
             diff_stats: DiffStats::default(),
+            depth: 0,
+            total_subagent_count: 0,
+            active_subagent_count: 0,
+            is_expanded_parent: false,
+            has_child_attention: false,
         }))
     };
 
@@ -2490,6 +2499,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 metadata: ThreadMetadata {
                     thread_id: ThreadId::new(),
                     session_id: Some(acp::SessionId::new(Arc::from("t-1"))),
+                    parent_session_id: None,
                     agent_id: AgentId::new("zed-agent"),
                     worktree_paths: WorktreePaths::default(),
                     title: Some("Completed thread".into()),
@@ -2511,12 +2521,18 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                depth: 0,
+                total_subagent_count: 0,
+                active_subagent_count: 0,
+                is_expanded_parent: false,
+                has_child_attention: false,
             })),
             // Active thread with Running status
             ListEntry::Thread(Arc::new(ThreadEntry {
                 metadata: ThreadMetadata {
                     thread_id: ThreadId::new(),
                     session_id: Some(acp::SessionId::new(Arc::from("t-2"))),
+                    parent_session_id: None,
                     agent_id: AgentId::new("zed-agent"),
                     worktree_paths: WorktreePaths::default(),
                     title: Some("Running thread".into()),
@@ -2538,12 +2554,18 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                depth: 0,
+                total_subagent_count: 0,
+                active_subagent_count: 0,
+                is_expanded_parent: false,
+                has_child_attention: false,
             })),
             // Active thread with Error status
             ListEntry::Thread(Arc::new(ThreadEntry {
                 metadata: ThreadMetadata {
                     thread_id: ThreadId::new(),
                     session_id: Some(acp::SessionId::new(Arc::from("t-3"))),
+                    parent_session_id: None,
                     agent_id: AgentId::new("zed-agent"),
                     worktree_paths: WorktreePaths::default(),
                     title: Some("Error thread".into()),
@@ -2565,6 +2587,11 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                depth: 0,
+                total_subagent_count: 0,
+                active_subagent_count: 0,
+                is_expanded_parent: false,
+                has_child_attention: false,
             })),
             // Thread with WaitingForConfirmation status, not active
             // remote_connection: None,
@@ -2572,6 +2599,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 metadata: ThreadMetadata {
                     thread_id: ThreadId::new(),
                     session_id: Some(acp::SessionId::new(Arc::from("t-4"))),
+                    parent_session_id: None,
                     agent_id: AgentId::new("zed-agent"),
                     worktree_paths: WorktreePaths::default(),
                     title: Some("Waiting thread".into()),
@@ -2593,6 +2621,11 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                depth: 0,
+                total_subagent_count: 0,
+                active_subagent_count: 0,
+                is_expanded_parent: false,
+                has_child_attention: false,
             })),
             // Background thread that completed (should show notification)
             // remote_connection: None,
@@ -2600,6 +2633,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 metadata: ThreadMetadata {
                     thread_id: notified_thread_id,
                     session_id: Some(acp::SessionId::new(Arc::from("t-5"))),
+                    parent_session_id: None,
                     agent_id: AgentId::new("zed-agent"),
                     worktree_paths: WorktreePaths::default(),
                     title: Some("Notified thread".into()),
@@ -2621,6 +2655,11 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                depth: 0,
+                total_subagent_count: 0,
+                active_subagent_count: 0,
+                is_expanded_parent: false,
+                has_child_attention: false,
             })),
             // Collapsed project header
             ListEntry::ProjectHeader {
@@ -10044,6 +10083,7 @@ async fn test_sidebar_keeps_multi_root_thread_with_stale_main_paths(cx: &mut Tes
                 ThreadMetadata {
                     thread_id,
                     session_id: Some(session_id.clone()),
+                    parent_session_id: None,
                     agent_id: agent::ZED_AGENT_ID.clone(),
                     title: Some("Stale Multi-Root Thread".into()),
                     title_override: None,
@@ -10125,6 +10165,7 @@ async fn test_activate_archived_thread_with_saved_paths_activates_matching_works
             ThreadMetadata {
                 thread_id: ThreadId::new(),
                 session_id: Some(session_id.clone()),
+                parent_session_id: None,
                 agent_id: agent::ZED_AGENT_ID.clone(),
                 title: Some("Archived Thread".into()),
                 title_override: None,
@@ -10195,6 +10236,7 @@ async fn test_activate_archived_thread_cwd_fallback_with_matching_workspace(
             ThreadMetadata {
                 thread_id: ThreadId::new(),
                 session_id: Some(acp::SessionId::new(Arc::from("unknown-session"))),
+                parent_session_id: None,
                 agent_id: agent::ZED_AGENT_ID.clone(),
                 title: Some("CWD Thread".into()),
                 title_override: None,
@@ -10263,6 +10305,7 @@ async fn test_activate_archived_thread_no_paths_no_cwd_uses_active_workspace(
             ThreadMetadata {
                 thread_id: ThreadId::new(),
                 session_id: Some(acp::SessionId::new(Arc::from("no-context-session"))),
+                parent_session_id: None,
                 agent_id: agent::ZED_AGENT_ID.clone(),
                 title: Some("Contextless Thread".into()),
                 title_override: None,
@@ -10321,6 +10364,7 @@ async fn test_activate_archived_thread_saved_paths_opens_new_workspace(cx: &mut 
             ThreadMetadata {
                 thread_id: ThreadId::new(),
                 session_id: Some(session_id.clone()),
+                parent_session_id: None,
                 agent_id: agent::ZED_AGENT_ID.clone(),
                 title: Some("New WS Thread".into()),
                 title_override: None,
@@ -10378,6 +10422,7 @@ async fn test_activate_archived_thread_reuses_workspace_in_another_window(cx: &m
             ThreadMetadata {
                 thread_id: ThreadId::new(),
                 session_id: Some(session_id.clone()),
+                parent_session_id: None,
                 agent_id: agent::ZED_AGENT_ID.clone(),
                 title: Some("Cross Window Thread".into()),
                 title_override: None,
@@ -10457,6 +10502,7 @@ async fn test_activate_archived_thread_reuses_workspace_in_another_window_with_t
     let metadata = ThreadMetadata {
         thread_id: ThreadId::new(),
         session_id: Some(session_id.clone()),
+        parent_session_id: None,
         agent_id: agent::ZED_AGENT_ID.clone(),
         title: Some("Cross Window Thread".into()),
         title_override: None,
@@ -10540,6 +10586,7 @@ async fn test_activate_archived_thread_prefers_current_window_for_matching_paths
     let metadata = ThreadMetadata {
         thread_id: ThreadId::new(),
         session_id: Some(session_id.clone()),
+        parent_session_id: None,
         agent_id: agent::ZED_AGENT_ID.clone(),
         title: Some("Current Window Thread".into()),
         title_override: None,
@@ -10872,6 +10919,7 @@ async fn test_archive_last_worktree_thread_removes_workspace(cx: &mut TestAppCon
         let metadata = ThreadMetadata {
             thread_id: ThreadId::new(),
             session_id: Some(acp::SessionId::new(Arc::from("remote-thread"))),
+            parent_session_id: None,
             agent_id: agent::ZED_AGENT_ID.clone(),
             title: Some("Remote Thread".into()),
             title_override: None,
@@ -11526,6 +11574,7 @@ async fn test_archive_last_worktree_thread_not_blocked_by_remote_thread_at_same_
         let metadata = ThreadMetadata {
             thread_id: ThreadId::new(),
             session_id: Some(acp::SessionId::new(Arc::from("remote-wt-thread"))),
+            parent_session_id: None,
             agent_id: agent::ZED_AGENT_ID.clone(),
             title: Some("Remote Worktree Thread".into()),
             title_override: None,
@@ -12453,6 +12502,7 @@ async fn test_unarchive_first_thread_in_group_does_not_create_spurious_draft(
                 ThreadMetadata {
                     thread_id,
                     session_id: Some(session_id.clone()),
+                    parent_session_id: None,
                     agent_id: agent::ZED_AGENT_ID.clone(),
                     title: Some("Unarchived Thread".into()),
                     title_override: None,
@@ -12547,6 +12597,7 @@ async fn test_unarchive_into_new_workspace_does_not_create_duplicate_real_thread
                 ThreadMetadata {
                     thread_id: original_thread_id,
                     session_id: Some(session_id.clone()),
+                    parent_session_id: None,
                     agent_id: agent::ZED_AGENT_ID.clone(),
                     title: Some("Unarchived Thread".into()),
                     title_override: None,
@@ -12774,6 +12825,7 @@ async fn test_unarchive_into_inactive_existing_workspace_does_not_leave_active_d
                 ThreadMetadata {
                     thread_id,
                     session_id: Some(session_id.clone()),
+                    parent_session_id: None,
                     agent_id: agent::ZED_AGENT_ID.clone(),
                     title: Some("Restored In Inactive Workspace".into()),
                     title_override: None,
@@ -13795,6 +13847,7 @@ async fn test_unarchive_linked_worktree_thread_into_project_group_shows_only_res
                 ThreadMetadata {
                     thread_id: original_thread_id,
                     session_id: Some(session_id.clone()),
+                    parent_session_id: None,
                     agent_id: agent::ZED_AGENT_ID.clone(),
                     title: Some("Unarchived Linked Thread".into()),
                     title_override: None,
@@ -14346,6 +14399,7 @@ async fn test_legacy_thread_with_canonical_path_opens_main_repo_workspace(cx: &m
         let metadata = ThreadMetadata {
             thread_id: ThreadId::new(),
             session_id: Some(legacy_session.clone()),
+            parent_session_id: None,
             agent_id: agent::ZED_AGENT_ID.clone(),
             title: Some("Legacy Main Thread".into()),
             title_override: None,
@@ -15737,6 +15791,7 @@ mod property_test {
         let metadata = ThreadMetadata {
             thread_id: ThreadId::new(),
             session_id: Some(session_id),
+            parent_session_id: None,
             agent_id: agent::ZED_AGENT_ID.clone(),
             title: Some(title),
             title_override: None,
@@ -15809,6 +15864,7 @@ mod property_test {
                     let metadata = cx.update(|_, cx| ThreadMetadata {
                         thread_id,
                         session_id: Some(session_id),
+                        parent_session_id: None,
                         agent_id,
                         title: Some(title),
                         title_override: None,
@@ -16676,6 +16732,7 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
         let metadata = ThreadMetadata {
             thread_id: ThreadId::new(),
             session_id: Some(remote_thread_id.clone()),
+            parent_session_id: None,
             agent_id: agent::ZED_AGENT_ID.clone(),
             title: Some("Worktree Thread".into()),
             title_override: None,
@@ -17761,6 +17818,7 @@ async fn test_remote_archive_thread_with_active_connection(
         let metadata = ThreadMetadata {
             thread_id: ThreadId::new(),
             session_id: Some(wt_thread_id.clone()),
+            parent_session_id: None,
             agent_id: agent::ZED_AGENT_ID.clone(),
             title: Some("Worktree Thread".into()),
             title_override: None,
@@ -17903,6 +17961,7 @@ async fn test_remote_linked_worktree_workspace_to_remove_uses_remote_connection(
         let metadata = ThreadMetadata {
             thread_id: worktree_thread_id,
             session_id: Some(worktree_session_id.clone()),
+            parent_session_id: None,
             agent_id: agent::ZED_AGENT_ID.clone(),
             title: Some("Remote Worktree Thread".into()),
             title_override: None,
@@ -18774,4 +18833,201 @@ fn updated_entries(sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext) 
     sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
     cx.run_until_parked();
     visible_entries_as_strings(sidebar, cx)
+}
+
+#[gpui::test]
+async fn test_parented_threads_collapse_by_default_expand_search_unparent_and_reparent(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let paths = PathList::new(&[std::path::PathBuf::from("/my-project")]);
+
+    let now = Utc::now();
+    let parent_sid = acp::SessionId::new(Arc::from("parent-sid"));
+    let other_sid = acp::SessionId::new(Arc::from("other-sid"));
+    let child_sid = acp::SessionId::new(Arc::from("child-sid"));
+    let grandchild_sid = acp::SessionId::new(Arc::from("grandchild-sid"));
+
+    let parent_id = ThreadId::new();
+    let other_id = ThreadId::new();
+    let child_id = ThreadId::new();
+    let grandchild_id = ThreadId::new();
+
+    cx.update(|_window, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            let make = |thread_id, session_id, parent_session_id, title: &str, secs_ago: i64| {
+                let ts = now - chrono::Duration::seconds(secs_ago);
+                ThreadMetadata {
+                    thread_id,
+                    session_id: Some(session_id),
+                    parent_session_id,
+                    agent_id: AgentId::new("zed-agent"),
+                    title: Some(title.to_string().into()),
+                    title_override: None,
+                    updated_at: ts,
+                    created_at: Some(ts),
+                    interacted_at: Some(ts),
+                    worktree_paths: WorktreePaths::from_folder_paths(&paths),
+                    remote_connection: None,
+                    archived: false,
+                }
+            };
+            store.save(
+                make(parent_id, parent_sid.clone(), None, "Parent Thread", 1),
+                cx,
+            );
+            store.save(
+                make(other_id, other_sid.clone(), None, "Other Thread", 2),
+                cx,
+            );
+            store.save(
+                make(
+                    child_id,
+                    child_sid.clone(),
+                    Some(parent_sid.clone()),
+                    "Child Subagent",
+                    3,
+                ),
+                cx,
+            );
+            store.save(
+                make(
+                    grandchild_id,
+                    grandchild_sid.clone(),
+                    Some(child_sid.clone()),
+                    "Grandchild Subagent",
+                    4,
+                ),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    let snapshot = |sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, _| {
+            sidebar
+                .contents
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    ListEntry::Thread(thread) => Some((
+                        thread.metadata.display_title().to_string(),
+                        thread.depth,
+                        thread.total_subagent_count,
+                        thread.is_expanded_parent,
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // 1. Collapsed by default: only root threads appear, with descendant count rolled up.
+    assert_eq!(
+        snapshot(&sidebar, cx),
+        vec![
+            ("Parent Thread".to_string(), 0, 2, false),
+            ("Other Thread".to_string(), 0, 0, false),
+        ]
+    );
+
+    // 2. Keyboard Right expands parent -> reveals Child at depth 1 (still collapsed with 1 child).
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.selection = Some(1);
+        sidebar.expand_selected_entry(&SelectChild, window, cx);
+    });
+    assert_eq!(
+        snapshot(&sidebar, cx),
+        vec![
+            ("Parent Thread".to_string(), 0, 2, true),
+            ("Child Subagent".to_string(), 1, 1, false),
+            ("Other Thread".to_string(), 0, 0, false),
+        ]
+    );
+
+    // Keyboard Right again moves selection to Child; Right on Child expands Grandchild at depth 2.
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.expand_selected_entry(&SelectChild, window, cx);
+        assert_eq!(sidebar.selection, Some(2));
+        sidebar.expand_selected_entry(&SelectChild, window, cx);
+    });
+    assert_eq!(
+        snapshot(&sidebar, cx),
+        vec![
+            ("Parent Thread".to_string(), 0, 2, true),
+            ("Child Subagent".to_string(), 1, 1, true),
+            ("Grandchild Subagent".to_string(), 2, 0, false),
+            ("Other Thread".to_string(), 0, 0, false),
+        ]
+    );
+
+    // Keyboard Left on Grandchild selects Child; Left on Child collapses Child; Left on Parent collapses Parent.
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.selection = Some(3);
+        sidebar.collapse_selected_entry(&SelectParent, window, cx);
+        assert_eq!(sidebar.selection, Some(2));
+        sidebar.collapse_selected_entry(&SelectParent, window, cx);
+        sidebar.selection = Some(1);
+        sidebar.collapse_selected_entry(&SelectParent, window, cx);
+    });
+    assert_eq!(
+        snapshot(&sidebar, cx),
+        vec![
+            ("Parent Thread".to_string(), 0, 2, false),
+            ("Other Thread".to_string(), 0, 0, false),
+        ]
+    );
+
+    // 3. Filtering for a collapsed descendant auto-expands its ancestor chain.
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.filter_editor.update(cx, |editor, cx| {
+            editor.set_text("Grandchild", window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        snapshot(&sidebar, cx),
+        vec![
+            ("Parent Thread".to_string(), 0, 2, true),
+            ("Child Subagent".to_string(), 1, 1, true),
+            ("Grandchild Subagent".to_string(), 2, 0, false),
+        ]
+    );
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.filter_editor.update(cx, |editor, cx| {
+            editor.set_text("", window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // 4. Unparenting promotes Child (with its subtree) to top-level; reparenting moves it under Other and expands Other.
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.reparent_thread(child_id, None, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        snapshot(&sidebar, cx),
+        vec![
+            ("Parent Thread".to_string(), 0, 0, false),
+            ("Other Thread".to_string(), 0, 0, false),
+            ("Child Subagent".to_string(), 0, 1, false),
+        ]
+    );
+
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.reparent_thread(child_id, Some(other_sid.clone()), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        snapshot(&sidebar, cx),
+        vec![
+            ("Parent Thread".to_string(), 0, 0, false),
+            ("Other Thread".to_string(), 0, 2, true),
+            ("Child Subagent".to_string(), 1, 1, false),
+        ]
+    );
 }

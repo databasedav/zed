@@ -3476,22 +3476,34 @@ impl AgentPanel {
         }
     }
 
+    pub fn displayed_session_id(&self, cx: &App) -> Option<acp_v2::SessionId> {
+        match &self.base_view {
+            BaseView::AgentThread { conversation_view } => {
+                let view = conversation_view.read(cx);
+                view.active_thread()
+                    .map(|thread_view| thread_view.read(cx).thread.read(cx).session_id().clone())
+                    .or_else(|| {
+                        view.root_thread(cx)
+                            .map(|thread| thread.read(cx).session_id().clone())
+                    })
+                    .or_else(|| view.root_session_id.clone())
+            }
+            _ => None,
+        }
+    }
+
     pub fn active_copyable_thread_id(&self, cx: &App) -> Option<String> {
         match &self.base_view {
             BaseView::AgentThread { conversation_view } => {
                 let view = conversation_view.read(cx);
-                let session_id = view
-                    .root_thread(cx)
-                    .map(|thread| thread.read(cx).session_id().clone())
-                    .or_else(|| view.root_session_id.clone())
-                    .or_else(|| {
-                        ThreadMetadataStore::try_global(cx).and_then(|store| {
-                            store
-                                .read(cx)
-                                .entry(view.thread_id)
-                                .and_then(|meta| meta.session_id.clone())
-                        })
-                    });
+                let session_id = self.displayed_session_id(cx).or_else(|| {
+                    ThreadMetadataStore::try_global(cx).and_then(|store| {
+                        store
+                            .read(cx)
+                            .entry(view.thread_id)
+                            .and_then(|meta| meta.session_id.clone())
+                    })
+                });
                 Some(copyable_thread_id(view.thread_id, session_id.as_ref()))
             }
             _ => None,
@@ -4375,17 +4387,30 @@ impl AgentPanel {
     }
 
     pub fn cancel_thread(&self, thread_id: &ThreadId, cx: &mut Context<Self>) -> bool {
+        let target_session_id = ThreadMetadataStore::try_global(cx).and_then(|store| {
+            store
+                .read(cx)
+                .entry(*thread_id)
+                .and_then(|meta| meta.session_id.clone())
+        });
         let conversation_views = self
             .active_conversation_view()
             .into_iter()
             .chain(self.retained_threads.values());
 
         for conversation_view in conversation_views {
-            if *thread_id == conversation_view.read(cx).thread_id {
-                if let Some(thread_view) = conversation_view.read(cx).root_thread_view() {
+            let view = conversation_view.read(cx);
+            if *thread_id == view.thread_id {
+                if let Some(thread_view) = view.root_thread_view() {
                     thread_view.update(cx, |view, cx| view.cancel_generation(cx));
                     return true;
                 }
+            }
+            if let Some(session_id) = target_session_id.as_ref()
+                && let Some(thread_view) = view.thread_view(session_id)
+            {
+                thread_view.update(cx, |view, cx| view.cancel_generation(cx));
+                return true;
             }
         }
         false
@@ -4718,9 +4743,38 @@ impl AgentPanel {
             });
         }
 
-        // Check if the active view already holds this thread.
+        let target_session_id = ThreadMetadataStore::try_global(cx).and_then(|store| {
+            store
+                .read(cx)
+                .entry(thread_id)
+                .and_then(|metadata| metadata.session_id.clone())
+        });
+
+        // Check if the active view already holds this thread (as root or hosted subagent).
         if let BaseView::AgentThread { conversation_view } = &self.base_view {
+            let conversation_view = conversation_view.clone();
             if conversation_view.read(cx).thread_id == thread_id {
+                let root_session_id = conversation_view.read(cx).root_session_id.clone();
+                if let Some(root_session_id) = root_session_id {
+                    conversation_view.update(cx, |view, cx| {
+                        let already_root = view.active_thread().is_some_and(|tv| {
+                            tv.read(cx).thread.read(cx).session_id() == &root_session_id
+                        });
+                        if !already_root {
+                            view.navigate_to_thread(root_session_id, window, cx);
+                        }
+                    });
+                }
+                cx.emit(AgentPanelEvent::ActiveViewChanged);
+                return;
+            }
+            if let Some(session_id) = target_session_id.as_ref()
+                && conversation_view.read(cx).thread_view(session_id).is_some()
+            {
+                let session_id = session_id.clone();
+                conversation_view.update(cx, |view, cx| {
+                    view.navigate_to_thread(session_id, window, cx);
+                });
                 cx.emit(AgentPanelEvent::ActiveViewChanged);
                 return;
             }
@@ -4743,6 +4797,12 @@ impl AgentPanel {
             return;
         }
         if let Some(conversation_view) = self.remove_retained_thread(&thread_id) {
+            let root_session_id = conversation_view.read(cx).root_session_id.clone();
+            if let Some(root_session_id) = root_session_id {
+                conversation_view.update(cx, |view, cx| {
+                    view.navigate_to_thread(root_session_id, window, cx);
+                });
+            }
             self.try_make_empty_draft_ephemeral(conversation_view.clone(), cx);
             self.set_base_view(
                 BaseView::AgentThread { conversation_view },
@@ -4751,6 +4811,30 @@ impl AgentPanel {
                 cx,
             );
             return;
+        }
+        if let Some(session_id) = target_session_id.as_ref() {
+            let host_thread_id = self.retained_threads.iter().find_map(|(id, view)| {
+                view.read(cx)
+                    .thread_view(session_id)
+                    .is_some()
+                    .then_some(*id)
+            });
+            if let Some(host_thread_id) = host_thread_id
+                && let Some(conversation_view) = self.remove_retained_thread(&host_thread_id)
+            {
+                let session_id = session_id.clone();
+                conversation_view.update(cx, |view, cx| {
+                    view.navigate_to_thread(session_id, window, cx);
+                });
+                self.try_make_empty_draft_ephemeral(conversation_view.clone(), cx);
+                self.set_base_view(
+                    BaseView::AgentThread { conversation_view },
+                    focus,
+                    window,
+                    cx,
+                );
+                return;
+            }
         }
 
         // Not in memory. Build a fresh ConversationView. For drafts we
@@ -8413,6 +8497,7 @@ mod tests {
                     ThreadMetadata {
                         thread_id: ThreadId::new(),
                         session_id: Some(resume_session_id.clone()),
+                        parent_session_id: None,
                         agent_id: ProjectAgentId::new("Flaky"),
                         title: Some("Persistent chat".into()),
                         title_override: None,
@@ -13428,6 +13513,7 @@ mod tests {
                     crate::thread_metadata_store::ThreadMetadata {
                         thread_id,
                         session_id: Some(acp_v2::SessionId::new("saved-session")),
+                        parent_session_id: None,
                         agent_id: Agent::Stub.id(),
                         title: Some("Sidebar title".into()),
                         title_override: None,
@@ -13555,6 +13641,7 @@ mod tests {
                     crate::thread_metadata_store::ThreadMetadata {
                         thread_id: ThreadId::new(),
                         session_id: Some(source_session_id.clone()),
+                        parent_session_id: None,
                         agent_id: Agent::NativeAgent.id(),
                         title: Some("Sidebar title".into()),
                         title_override: None,
