@@ -10759,6 +10759,15 @@ mod tests {
         });
 
         let connection = StubAgentConnection::new();
+        let mut peer_message_call = acp::ToolCall::new("msg-peer-nav", "Message thread")
+            .kind(acp::ToolKind::Other)
+            .status(acp::ToolCallStatus::Completed)
+            .raw_input(serde_json::json!({
+                "target_thread_id": "peer-thread-1",
+                "message": "Ping peer thread",
+                "delivery_mode": "queue",
+            }));
+        peer_message_call.meta = Some(acp_thread::meta_with_tool_name("message_thread"));
         connection.set_next_prompt_updates(vec![
             acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(
                 "Thinking before tool".into(),
@@ -10768,6 +10777,7 @@ mod tests {
                     .kind(acp::ToolKind::Read)
                     .status(acp::ToolCallStatus::Completed),
             ),
+            acp::SessionUpdate::ToolCall(peer_message_call),
             acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
                 "First visible answer".into(),
             )),
@@ -10801,16 +10811,19 @@ mod tests {
         cx.focus(&message_editor);
         cx.simulate_keystrokes("ctrl-k o");
         cx.run_until_parked();
-        assert_transcript_selection(&thread_view, 7, &cx);
+        assert_transcript_selection(&thread_view, 8, &cx);
 
-        for expected_entry_index in [4, 3, 0, 0] {
-            cx.simulate_keystrokes("shift-up");
+        // Alt+Shift+Tab navigates up across assistant/user replies and agent message cards
+        // while skipping regular tool calls and thinking blocks.
+        for expected_entry_index in [5, 4, 3, 0, 0] {
+            cx.simulate_keystrokes("alt-shift-tab");
             cx.run_until_parked();
             assert_transcript_selection(&thread_view, expected_entry_index, &cx);
         }
 
-        for expected_entry_index in [3, 4, 7, 7] {
-            cx.simulate_keystrokes("shift-down");
+        // Alt+Tab navigates down symmetrically across the same chat messages.
+        for expected_entry_index in [3, 4, 5, 8, 8] {
+            cx.simulate_keystrokes("alt-tab");
             cx.run_until_parked();
             assert_transcript_selection(&thread_view, expected_entry_index, &cx);
         }
@@ -10818,28 +10831,134 @@ mod tests {
         // Interleave entry-level navigation onto a tool call and thinking-only block.
         cx.simulate_keystrokes("shift-pageup");
         cx.run_until_parked();
-        assert_transcript_selection(&thread_view, 6, &cx);
+        assert_transcript_selection(&thread_view, 7, &cx);
 
-        cx.simulate_keystrokes("shift-up");
+        cx.simulate_keystrokes("alt-shift-tab");
         cx.run_until_parked();
-        assert_transcript_selection(&thread_view, 4, &cx);
+        assert_transcript_selection(&thread_view, 5, &cx);
 
+        // Moving selection off the agent message card onto a regular tool call leaves
+        // focus cleanly on the thread view without sticky card focus.
         thread_view.update_in(&mut cx, |view, window, cx| {
             view.select_previous_transcript_entry_for_tests(window, cx);
             view.select_previous_transcript_entry_for_tests(window, cx);
             view.select_previous_transcript_entry_for_tests(window, cx);
+            view.select_previous_transcript_entry_for_tests(window, cx);
         });
+        cx.run_until_parked();
+        assert_transcript_selection(&thread_view, 1, &cx);
+        assert!(
+            cx.debug_bounds("transcript-selection-outline").is_some(),
+            "selection outline should track the currently selected entry",
+        );
+
+        cx.simulate_keystrokes("alt-tab");
+        cx.run_until_parked();
+        assert_transcript_selection(&thread_view, 3, &cx);
+
+        // Alt+Tab / Alt+Shift+Tab must remain inactive for transcript navigation while
+        // the message editor has focus, and leaving transcript focus clears the outline.
+        cx.focus(&message_editor);
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("transcript-selection-outline").is_none(),
+            "selection outline should disappear when focus leaves the transcript",
+        );
+        cx.simulate_keystrokes("alt-shift-tab");
+        cx.run_until_parked();
+        assert_transcript_selection(&thread_view, 3, &cx);
+        cx.simulate_keystrokes("alt-tab");
+        cx.run_until_parked();
+        assert_transcript_selection(&thread_view, 3, &cx);
+    }
+
+    #[gpui::test]
+    async fn test_transcript_selection_outline_clamps_to_viewport_for_tall_entries(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        cx.update(|_, cx| {
+            let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                "keymaps/default-linux.json",
+                cx,
+            )
+            .expect("default Linux keymap should load");
+            cx.bind_keys(bindings);
+        });
+
+        let tall_markdown = (0..120)
+            .map(|line| format!("Line {line}: tall output line to exceed the transcript viewport"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new(tall_markdown.into()),
+        )]);
+        open_thread_with_connection(&panel, connection, &mut cx);
+        send_message(&panel, &mut cx);
+
+        let thread_view = panel.read_with(&cx, |panel, cx| {
+            panel
+                .active_thread_view(cx)
+                .expect("thread should be active")
+        });
+        let message_editor = thread_view.read_with(&cx, |view, _cx| view.message_editor.clone());
+
+        cx.focus(&message_editor);
+        cx.simulate_keystrokes("ctrl-k o");
+        cx.run_until_parked();
         assert_transcript_selection(&thread_view, 1, &cx);
 
-        cx.simulate_keystrokes("shift-down");
-        cx.run_until_parked();
-        assert_transcript_selection(&thread_view, 3, &cx);
+        let viewport_bounds =
+            thread_view.read_with(&cx, |view, _cx| view.list_state.viewport_bounds());
+        let entry_bounds = cx
+            .debug_bounds("transcript-selection-outline")
+            .expect("selection outline wrapper should be present");
+        let painted_bounds = thread_view
+            .read_with(&cx, |view, _cx| {
+                view.last_painted_selection_outline_bounds_for_tests()
+            })
+            .expect("selection outline quad should be painted");
 
-        // Shift+Up/Down must remain inactive while the message editor has focus.
-        cx.focus(&message_editor);
-        cx.simulate_keystrokes("shift-up");
+        assert!(
+            entry_bounds.top() < viewport_bounds.top(),
+            "test setup expects tail-scrolled tall entry ({entry_bounds:?}) to overflow top of viewport ({viewport_bounds:?})",
+        );
+        assert!(
+            painted_bounds.top() >= viewport_bounds.top()
+                && painted_bounds.bottom() <= viewport_bounds.bottom(),
+            "painted selection outline ({painted_bounds:?}) must stay inside viewport ({viewport_bounds:?})",
+        );
+        assert!(painted_bounds.size.height > px(0.));
+
+        cx.simulate_keystrokes("alt-shift-tab");
         cx.run_until_parked();
-        assert_transcript_selection(&thread_view, 3, &cx);
+        assert_transcript_selection(&thread_view, 0, &cx);
+        cx.simulate_keystrokes("alt-tab");
+        cx.run_until_parked();
+        assert_transcript_selection(&thread_view, 1, &cx);
+
+        let viewport_bounds =
+            thread_view.read_with(&cx, |view, _cx| view.list_state.viewport_bounds());
+        let entry_bounds = cx
+            .debug_bounds("transcript-selection-outline")
+            .expect("selection outline wrapper should be present");
+        let painted_bounds = thread_view
+            .read_with(&cx, |view, _cx| {
+                view.last_painted_selection_outline_bounds_for_tests()
+            })
+            .expect("selection outline quad should be painted");
+
+        assert!(
+            entry_bounds.bottom() > viewport_bounds.bottom(),
+            "test setup expects top-aligned tall entry ({entry_bounds:?}) to overflow bottom of viewport ({viewport_bounds:?})",
+        );
+        assert!(
+            painted_bounds.top() >= viewport_bounds.top()
+                && painted_bounds.bottom() <= viewport_bounds.bottom(),
+            "painted selection outline ({painted_bounds:?}) must stay inside viewport ({viewport_bounds:?})",
+        );
+        assert!(painted_bounds.size.height > px(0.));
     }
 
     fn assert_transcript_selection(

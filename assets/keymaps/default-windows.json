@@ -293,8 +293,8 @@
     "use_key_equivalents": true,
     "bindings": {
       "enter": "agent::ToggleSelectedTranscriptEntry",
-      "shift-up": "agent::SelectPreviousChatMessage",
-      "shift-down": "agent::SelectNextChatMessage",
+      "alt-tab": "agent::SelectNextChatMessage",
+      "alt-shift-tab": "agent::SelectPreviousChatMessage",
     },
   },
   {

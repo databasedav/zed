@@ -44,7 +44,7 @@ use crate::unicode_confusables;
 use db::kvp::KeyValueStore;
 use gpui::Stateful;
 use gpui::TaskExt;
-use gpui::{EntityId, List};
+use gpui::{Bounds, EntityId, List};
 use heapless::Vec as ArrayVec;
 use itertools::Itertools;
 use language_model::{
@@ -821,6 +821,8 @@ pub struct ThreadView {
     thread_feedback: ThreadFeedbackState,
     pub list_state: ListState,
     selected_transcript_entry: Option<usize>,
+    #[cfg(test)]
+    last_painted_selection_outline_bounds: std::rc::Rc<Cell<Option<Bounds<Pixels>>>>,
     pub session_capabilities: SharedSessionCapabilities,
     pub expanded_tool_call_raw_inputs: HashSet<acp_v2::ToolCallId>,
     collapsed_sandbox_authorization_details: HashSet<acp_v2::ToolCallId>,
@@ -1580,6 +1582,8 @@ impl ThreadView {
             profile_selector,
             list_state,
             selected_transcript_entry: None,
+            #[cfg(test)]
+            last_painted_selection_outline_bounds: std::rc::Rc::new(Cell::new(None)),
             session_capabilities,
             resumed_without_history,
             _subscriptions: subscriptions,
@@ -7746,15 +7750,12 @@ impl ThreadView {
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_agent_message_card(
         &self,
         card_key: String,
         debug_name: String,
         card: &AgentMessageCardModel,
         markdown: Option<&Entity<Markdown>>,
-        focus_handle: Option<&FocusHandle>,
-        is_focused: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
@@ -7782,12 +7783,6 @@ impl ThreadView {
             (Some(agent), None) => Some(agent.clone()),
             (None, Some(ws)) => Some(ws.clone()),
             (None, None) => None,
-        };
-
-        let border_color = if is_focused {
-            cx.theme().colors().border_focused
-        } else {
-            cx.theme().colors().border
         };
 
         let toggle_key_header = card_key.clone();
@@ -7861,14 +7856,13 @@ impl ThreadView {
             .px_2()
             .py_1p5()
             .debug_selector(move || debug_name)
-            .when_some(focus_handle, |this, handle| this.track_focus(handle))
             .child(
                 v_flex()
                     .w_full()
                     .rounded_md()
                     .overflow_hidden()
                     .border_1()
-                    .border_color(border_color)
+                    .border_color(cx.theme().colors().border)
                     .bg(cx.theme().colors().editor_background)
                     .child(
                         h_flex()
@@ -11458,8 +11452,22 @@ fn sandbox_network_rows(network: &SandboxNetPolicy) -> Vec<SandboxRow> {
     }
 }
 
+fn clamped_transcript_selection_outline_bounds(
+    entry_bounds: Bounds<Pixels>,
+    viewport_bounds: Bounds<Pixels>,
+) -> Option<Bounds<Pixels>> {
+    let visible_bounds = if viewport_bounds.is_empty() {
+        entry_bounds
+    } else {
+        entry_bounds.intersect(&viewport_bounds)
+    };
+    (!visible_bounds.is_empty()).then_some(visible_bounds)
+}
+
 impl ThreadView {
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
+        #[cfg(test)]
+        self.last_painted_selection_outline_bounds.set(None);
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
         let centered_container = move |content: AnyElement| {
             h_flex().w_full().justify_center().child(
@@ -11479,21 +11487,56 @@ impl ThreadView {
                         && this.focus_handle.is_focused(window);
                     let rendered = this.render_entry(index, entries.len(), entry, window, cx);
                     let rendered =
-                        div()
+                        v_flex()
                             .relative()
                             .w_full()
                             .child(rendered)
-                            .when(selected, |this| {
-                                this.child(
+                            .when(selected, |container| {
+                                let border_color = cx.theme().colors().border_focused;
+                                #[cfg(test)]
+                                let recorded_bounds =
+                                    this.last_painted_selection_outline_bounds.clone();
+                                container.child(
                                     div()
                                         .debug_selector(|| {
                                             "transcript-selection-outline".to_string()
                                         })
                                         .absolute()
                                         .inset_0()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(cx.theme().colors().border_focused),
+                                        .child(
+                                            gpui::canvas(
+                                                |_, _, _| {},
+                                                move |bounds, _, window, _cx| {
+                                                    let Some(visible_bounds) =
+                                                        clamped_transcript_selection_outline_bounds(
+                                                            bounds,
+                                                            window.content_mask().bounds,
+                                                        )
+                                                    else {
+                                                        return;
+                                                    };
+                                                    #[cfg(test)]
+                                                    recorded_bounds.set(Some(visible_bounds));
+                                                    let radius =
+                                                        rems(0.375).to_pixels(window.rem_size());
+                                                    let corner_radii = gpui::Corners::all(radius)
+                                                        .clamp_radii_for_quad_size(
+                                                            visible_bounds.size,
+                                                        );
+                                                    let mut background = border_color;
+                                                    background.a = 0.;
+                                                    window.paint_quad(gpui::quad(
+                                                        visible_bounds,
+                                                        corner_radii,
+                                                        background,
+                                                        gpui::Edges::all(px(1.)),
+                                                        border_color,
+                                                        gpui::BorderStyle::Solid,
+                                                    ));
+                                                },
+                                            )
+                                            .size_full(),
+                                        ),
                                 )
                             });
                     centered_container(rendered.into_any_element()).into_any_element()
@@ -11549,22 +11592,17 @@ impl ThreadView {
                     let entry_view = entry_state.entry(entry_ix);
                     let markdown = entry_view.and_then(|entry| entry.agent_message_markdown());
                     let focus_handle = entry_view.and_then(|entry| entry.focus_handle(cx));
-                    let is_focused = focus_handle
-                        .as_ref()
-                        .is_some_and(|handle| handle.is_focused(window))
-                        || self.selected_transcript_entry == Some(entry_ix);
 
                     self.render_agent_message_card(
                         format!("user-{entry_ix}"),
                         format!("agent-message-user-{entry_ix}"),
                         &card,
                         markdown,
-                        focus_handle.as_ref(),
-                        is_focused,
                         window,
                         cx,
                     )
                     .id(("user_message", entry_ix))
+                    .when_some(focus_handle, |this, handle| this.track_focus(&handle))
                     .into_any()
                 } else {
                     let Some(editor) = self
@@ -13046,7 +13084,30 @@ impl ThreadView {
         };
 
         match entry {
-            AgentThreadEntry::UserMessage(_) => {
+            AgentThreadEntry::UserMessage(message) => {
+                let is_subagent = self.is_subagent();
+                let parent_title = is_subagent.then(|| self.parent_thread_title(cx)).flatten();
+                if let Some(card) = AgentMessageCardModel::from_user_message(
+                    message,
+                    is_subagent,
+                    self.parent_session_id.as_ref(),
+                    parent_title.as_deref(),
+                    cx,
+                ) {
+                    if card.can_collapse() {
+                        let card_key = format!("user-{entry_index}");
+                        let is_expanded = self
+                            .agent_message_body_overrides
+                            .get(&card_key)
+                            .copied()
+                            .unwrap_or(card.default_expanded);
+                        self.agent_message_body_overrides
+                            .insert(card_key, !is_expanded);
+                        self.list_state.scroll_to_reveal_item(entry_index);
+                        cx.notify();
+                    }
+                    return;
+                }
                 let Some(editor) = self
                     .entry_view_state
                     .read(cx)
@@ -13108,6 +13169,10 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) {
         enum ToolCallToggleTarget {
+            AgentMessageCard {
+                card_key: String,
+                default_expanded: bool,
+            },
             Subagent(SubagentCardId),
             Standard(acp_v2::ToolCallId),
         }
@@ -13119,7 +13184,18 @@ impl ThreadView {
                 return;
             };
 
-            if tool_call.is_subagent() {
+            if let Some(card) = AgentMessageCardModel::from_tool_call(
+                tool_call,
+                |sid| self.resolve_subagent_label(sid, cx),
+                |tid| crate::thread_control_plane::lookup_thread_title(tid, cx),
+                cx,
+            ) {
+                card.can_collapse()
+                    .then(|| ToolCallToggleTarget::AgentMessageCard {
+                        card_key: format!("tool-{}", tool_call.id.0),
+                        default_expanded: card.default_expanded,
+                    })
+            } else if tool_call.is_subagent() {
                 let subagent_thread_view =
                     tool_call.subagent_session_info.as_ref().and_then(|info| {
                         self.server_view
@@ -13168,6 +13244,21 @@ impl ThreadView {
         };
 
         match target {
+            ToolCallToggleTarget::AgentMessageCard {
+                card_key,
+                default_expanded,
+            } => {
+                let is_expanded = self
+                    .agent_message_body_overrides
+                    .get(&card_key)
+                    .copied()
+                    .unwrap_or(default_expanded);
+                self.agent_message_body_overrides
+                    .insert(card_key, !is_expanded);
+                self.list_state.scroll_to_reveal_item(entry_index);
+                cx.notify();
+                return;
+            }
             ToolCallToggleTarget::Subagent(card_id) => {
                 let expanded = self.toggle_subagent_card_expansion(&card_id, cx);
                 telemetry::event!("Subagent Toggled", expanded);
@@ -14283,6 +14374,11 @@ impl ThreadView {
     }
 
     #[cfg(test)]
+    pub(crate) fn last_painted_selection_outline_bounds_for_tests(&self) -> Option<Bounds<Pixels>> {
+        self.last_painted_selection_outline_bounds.get()
+    }
+
+    #[cfg(test)]
     pub(crate) fn select_previous_transcript_entry_for_tests(
         &mut self,
         window: &mut Window,
@@ -15062,15 +15158,11 @@ impl ThreadView {
                     let markdown = entry_state
                         .entry(entry_ix)
                         .and_then(|entry| entry.agent_message_markdown());
-                    let is_focused = focus_handle.is_focused(window)
-                        || self.selected_transcript_entry == Some(entry_ix);
                     this.child(self.render_agent_message_card(
                         format!("tool-{}", tool_call.id.0),
                         format!("agent-message-tool-{}", tool_call.id.0),
                         &card,
                         markdown,
-                        Some(focus_handle),
-                        is_focused,
                         window,
                         cx,
                     ))
@@ -20472,11 +20564,52 @@ fn format_background_tasks_summary_labels(
 mod tests {
     use super::*;
     use acp_thread::MessageContent;
-    use gpui::UpdateGlobal;
+    use gpui::{UpdateGlobal, point, size};
     use language::LanguageRegistry;
     use project::{FakeFs, Project};
     use serde_json::json;
     use settings::{SettingsStore, SplicingVec};
+
+    #[test]
+    fn test_clamped_transcript_selection_outline_bounds() {
+        let viewport = Bounds::new(point(px(0.), px(20.)), size(px(800.), px(400.)));
+
+        let short_entry = Bounds::new(point(px(24.), px(80.)), size(px(752.), px(60.)));
+        assert_eq!(
+            clamped_transcript_selection_outline_bounds(short_entry, viewport),
+            Some(short_entry),
+        );
+
+        let overflowing_bottom = Bounds::new(point(px(24.), px(20.)), size(px(752.), px(700.)));
+        assert_eq!(
+            clamped_transcript_selection_outline_bounds(overflowing_bottom, viewport),
+            Some(Bounds::new(
+                point(px(24.), px(20.)),
+                size(px(752.), px(400.))
+            )),
+        );
+
+        let overflowing_both = Bounds::new(point(px(24.), px(-40.)), size(px(752.), px(700.)));
+        assert_eq!(
+            clamped_transcript_selection_outline_bounds(overflowing_both, viewport),
+            Some(Bounds::new(
+                point(px(24.), px(20.)),
+                size(px(752.), px(400.))
+            )),
+        );
+
+        let offscreen = Bounds::new(point(px(24.), px(500.)), size(px(752.), px(60.)));
+        assert_eq!(
+            clamped_transcript_selection_outline_bounds(offscreen, viewport),
+            None,
+        );
+
+        let empty_viewport = Bounds::default();
+        assert_eq!(
+            clamped_transcript_selection_outline_bounds(short_entry, empty_viewport),
+            Some(short_entry),
+        );
+    }
 
     #[test]
     fn test_background_task_formatting_helpers() {
