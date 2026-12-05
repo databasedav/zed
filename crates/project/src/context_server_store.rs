@@ -159,6 +159,48 @@ impl<K: Eq + std::hash::Hash + Clone> SharedOAuthMapState<K> {
         }
     }
 
+    fn is_authenticating(&self, key: &K) -> bool {
+        matches!(
+            self.entries.get(key),
+            Some(SharedOAuthEntry::Authenticating(_))
+        )
+    }
+
+    fn register_cached_provider(
+        &mut self,
+        key: K,
+        provider: Arc<dyn OAuthTokenProvider>,
+    ) -> Option<Arc<dyn OAuthTokenProvider>> {
+        match self.entries.get(&key) {
+            Some(SharedOAuthEntry::Provider(existing)) => Some(existing.clone()),
+            Some(SharedOAuthEntry::Authenticating(_)) => None,
+            None => {
+                self.entries
+                    .insert(key.clone(), SharedOAuthEntry::Provider(provider.clone()));
+                self.waiters.remove(&key);
+                Some(provider)
+            }
+        }
+    }
+
+    fn insert_if_missing_or_owner_authenticating(
+        &mut self,
+        key: K,
+        owner: u64,
+        provider: Arc<dyn OAuthTokenProvider>,
+    ) -> Arc<dyn OAuthTokenProvider> {
+        match self.entries.get(&key) {
+            Some(SharedOAuthEntry::Provider(existing)) => existing.clone(),
+            Some(SharedOAuthEntry::Authenticating(owners)) if !owners.contains(&owner) => provider,
+            Some(SharedOAuthEntry::Authenticating(_)) | None => {
+                self.entries
+                    .insert(key.clone(), SharedOAuthEntry::Provider(provider.clone()));
+                self.waiters.remove(&key);
+                provider
+            }
+        }
+    }
+
     fn set_authenticating(&mut self, key: K, owner: u64) {
         match self.entries.get_mut(&key) {
             Some(SharedOAuthEntry::Authenticating(owners)) => {
@@ -313,6 +355,32 @@ impl SharedOAuthProvidersByUrl {
     ) -> Arc<dyn OAuthTokenProvider> {
         let key = oauth::canonical_server_uri(url);
         self.0.write().get_or_insert(key, provider)
+    }
+
+    fn is_authenticating(&self, url: &url::Url) -> bool {
+        let key = oauth::canonical_server_uri(url);
+        self.0.read().is_authenticating(&key)
+    }
+
+    fn register_cached_provider(
+        &self,
+        url: &url::Url,
+        provider: Arc<dyn OAuthTokenProvider>,
+    ) -> Option<Arc<dyn OAuthTokenProvider>> {
+        let key = oauth::canonical_server_uri(url);
+        self.0.write().register_cached_provider(key, provider)
+    }
+
+    fn insert_if_missing_or_owner_authenticating(
+        &self,
+        url: &url::Url,
+        owner: u64,
+        provider: Arc<dyn OAuthTokenProvider>,
+    ) -> Arc<dyn OAuthTokenProvider> {
+        let key = oauth::canonical_server_uri(url);
+        self.0
+            .write()
+            .insert_if_missing_or_owner_authenticating(key, owner, provider)
     }
 
     fn set_authenticating(&self, url: &url::Url, owner: u64) {
@@ -914,6 +982,14 @@ impl ContextServerStore {
         if !self.server_ids.contains(&id) {
             self.server_ids.push(id.clone());
         }
+        if matches!(
+            ContextServerStatus::from_state(&state),
+            ContextServerStatus::Starting | ContextServerStatus::Running
+        ) && !state.configuration().has_static_auth_header()
+            && let Some(provider) = state.server().oauth_token_provider()
+        {
+            self.shared_oauth_providers_by_url.insert(&url, provider);
+        }
         self.sync_shared_oauth_provider(&id, &state);
         self.servers.insert(id, state);
     }
@@ -1128,15 +1204,21 @@ impl ContextServerStore {
                 )
             });
 
-        if is_authenticating {
+        if is_authenticating
+            || server_url
+                .as_ref()
+                .is_some_and(|url| url_providers.is_authenticating(url))
+        {
             return ContextServerOAuthProvider::Unavailable;
         }
 
         if let Some(provider) = live_provider {
+            let provider = if let Some(server_url) = server_url.as_ref() {
+                url_providers.get_or_insert(server_url, provider)
+            } else {
+                provider
+            };
             shared_providers.insert(id.clone(), provider.clone());
-            if let Some(server_url) = server_url.as_ref() {
-                url_providers.insert(server_url, provider.clone());
-            }
             if let Some(access_token) = provider.access_token() {
                 return ContextServerOAuthProvider::Ready {
                     provider,
@@ -1184,7 +1266,10 @@ impl ContextServerStore {
                 credentials_provider,
                 cx,
             );
-            let url_provider = url_providers.get_or_insert(&server_url, created);
+            let Some(url_provider) = url_providers.register_cached_provider(&server_url, created)
+            else {
+                return ContextServerOAuthProvider::Unavailable;
+            };
             shared_providers.get_or_insert(id.clone(), url_provider)
         };
         if let Some(access_token) = provider.access_token() {
@@ -1690,25 +1775,41 @@ impl ContextServerStore {
                 if configuration.has_static_auth_header() {
                     None
                 } else {
-                    let credentials_provider = cx.update(|cx| zed_credentials_provider::global(cx));
-                    let http_client = cx.update(|cx| cx.http_client());
+                    let url_providers =
+                        this.read_with(cx, |this, _| this.shared_oauth_providers_by_url.clone())?;
+                    if let Some(existing) = url_providers.get(url) {
+                        log::info!("{} reusing shared OAuth token provider", id);
+                        Some(existing)
+                    } else if url_providers.is_authenticating(url) {
+                        // Avoid resurrecting a stale keychain session while another workspace is
+                        // actively running interactive OAuth for this URL.
+                        None
+                    } else {
+                        let credentials_provider =
+                            cx.update(|cx| zed_credentials_provider::global(cx));
+                        let http_client = cx.update(|cx| cx.http_client());
 
-                    match Self::load_session(&credentials_provider, url, &cx).await {
-                        Ok(Some(session)) => {
-                            log::info!("{} loaded cached OAuth session from keychain", id);
-                            Some(Self::create_oauth_token_provider(
-                                &id,
-                                url,
-                                session,
-                                http_client,
-                                credentials_provider,
-                                cx,
-                            ))
-                        }
-                        Ok(None) => None,
-                        Err(err) => {
-                            log::warn!("{} failed to load cached OAuth session: {}", id, err);
-                            None
+                        match Self::load_session(&credentials_provider, url, &cx).await {
+                            Ok(Some(session)) => {
+                                log::info!("{} loaded cached OAuth session from keychain", id);
+                                let created = Self::create_oauth_token_provider(
+                                    &id,
+                                    url,
+                                    session,
+                                    http_client,
+                                    credentials_provider,
+                                    cx,
+                                );
+                                // Deduplicate concurrently loaded providers so multiple workspaces
+                                // share one refresh lock and never race single-use rotating
+                                // refresh tokens against each other.
+                                url_providers.register_cached_provider(url, created)
+                            }
+                            Ok(None) => None,
+                            Err(err) => {
+                                log::warn!("{} failed to load cached OAuth session: {}", id, err);
+                                None
+                            }
                         }
                     }
                 }
@@ -2287,6 +2388,10 @@ impl ContextServerStore {
         })??;
 
         this.update(cx, |this, cx| {
+            this.shared_oauth_providers
+                .insert(id.clone(), token_provider.clone());
+            this.shared_oauth_providers_by_url
+                .insert(&server_url, token_provider.clone());
             this.run_server(new_server, configuration, cx);
         })?;
 
@@ -2460,11 +2565,17 @@ impl ContextServerStore {
             }
             ContextServerStatus::Starting | ContextServerStatus::Running => {
                 if let Some(provider) = state.server().oauth_token_provider() {
-                    self.shared_oauth_providers
-                        .insert(id.clone(), provider.clone());
-                    if let Some(url) = http_oauth_url {
-                        self.shared_oauth_providers_by_url.insert(url, provider);
-                    }
+                    let canonical = if let Some(url) = http_oauth_url {
+                        self.shared_oauth_providers_by_url
+                            .insert_if_missing_or_owner_authenticating(
+                                url,
+                                self.oauth_owner_id,
+                                provider,
+                            )
+                    } else {
+                        provider
+                    };
+                    self.shared_oauth_providers.insert(id.clone(), canonical);
                 } else if state.configuration().has_static_auth_header() {
                     self.shared_oauth_providers.remove(id);
                 } else {
@@ -2477,11 +2588,17 @@ impl ContextServerStore {
             }
             ContextServerStatus::Error(_) => {
                 if let Some(provider) = state.server().oauth_token_provider() {
-                    self.shared_oauth_providers
-                        .insert(id.clone(), provider.clone());
-                    if let Some(url) = http_oauth_url {
-                        self.shared_oauth_providers_by_url.insert(url, provider);
-                    }
+                    let canonical = if let Some(url) = http_oauth_url {
+                        self.shared_oauth_providers_by_url
+                            .insert_if_missing_or_owner_authenticating(
+                                url,
+                                self.oauth_owner_id,
+                                provider,
+                            )
+                    } else {
+                        provider
+                    };
+                    self.shared_oauth_providers.insert(id.clone(), canonical);
                 } else {
                     self.shared_oauth_providers.remove(id);
                     if let Some(url) = http_oauth_url {

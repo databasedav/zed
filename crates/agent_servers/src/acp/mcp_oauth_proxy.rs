@@ -861,18 +861,23 @@ async fn resolve_refreshed_token_after_401(
             }
         }
         SharedOAuthProviderLookup::Ready(same_provider) => {
-            match same_provider.try_refresh_for_token(failed_token).await {
-                Ok(true) => {
-                    if let Some(token) = same_provider.access_token() {
-                        return After401TokenOutcome::Refreshed(token);
+            // When `failed_token` is `None`, proactive refresh on `same_provider` already ran and
+            // failed before sending the unauthenticated request; retrying it immediately would
+            // double refresh calls and log duplicate failures.
+            if failed_token.is_some() {
+                match same_provider.try_refresh_for_token(failed_token).await {
+                    Ok(true) => {
+                        if let Some(token) = same_provider.access_token() {
+                            return After401TokenOutcome::Refreshed(token);
+                        }
                     }
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    log::warn!(
-                        "MCP OAuth proxy 401 token refresh failed for '{}': {error:#}",
-                        route.server_id
-                    );
+                    Ok(false) => {}
+                    Err(error) => {
+                        log::warn!(
+                            "MCP OAuth proxy 401 token refresh failed for '{}': {error:#}",
+                            route.server_id
+                        );
+                    }
                 }
             }
         }
@@ -2591,5 +2596,66 @@ mod tests {
         let (status_two, _, body_two) = in_flight.join().expect("cross-window wait completes");
         assert_eq!(status_two, 200);
         assert!(body_two.contains(r#""window":"a2""#));
+    }
+
+    #[gpui::test]
+    async fn test_proxy_does_not_double_refresh_when_proactive_refresh_fails(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+
+        let fake_http = FakeHttpClient::create(|_request| async move {
+            Ok(Response::builder()
+                .status(401)
+                .body(AsyncBody::from("Unauthorized"))
+                .unwrap())
+        });
+        cx.update(|cx| cx.set_http_client(fake_http));
+
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let context_server_store =
+            project.read_with(cx, |project, _| project.context_server_store());
+
+        // Expired token (`None`) and no refresh tokens remaining -> proactive refresh returns Ok(false).
+        let provider = Arc::new(RotatingTestOAuthProvider::new(None, vec![]));
+        let provider_handle: Arc<dyn OAuthTokenProvider> = provider.clone();
+        context_server_store.update(cx, |store, cx| {
+            store.test_insert_http_server_with_provider(
+                "example-mcp",
+                "https://mcp.example.com/mcp",
+                HashMap::default(),
+                Some(provider_handle),
+                ContextServerStatus::Running,
+                cx,
+            );
+        });
+
+        let (proxy_url, proxy_secret) = cx.update(|cx| {
+            McpOAuthProxy::register_for_app(
+                cx,
+                &context_server_store,
+                ContextServerId(Arc::from("example-mcp")),
+                Url::parse("https://mcp.example.com/mcp").unwrap(),
+                HashMap::default(),
+            )
+            .expect("register loopback proxy route")
+        });
+        let port = proxy_url.port().expect("loopback port");
+        let path = proxy_url.path().to_string();
+        let raw_request = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {proxy_secret}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+
+        let (status, _, _) = send_raw_http_request(port, raw_request.as_bytes());
+        assert_eq!(status, 401);
+        assert_eq!(
+            provider.refresh_count(),
+            1,
+            "failed proactive refresh must not be repeated immediately after unauthenticated 401"
+        );
     }
 }

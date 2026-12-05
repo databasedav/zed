@@ -2332,3 +2332,193 @@ async fn test_logout_and_authenticating_shared_oauth_provider_transitions(cx: &m
         project::context_server_store::SharedOAuthProviderLookup::Unavailable
     ));
 }
+
+#[gpui::test]
+async fn test_multiple_stores_reuse_single_shared_oauth_provider_for_rotating_refresh_tokens(
+    cx: &mut TestAppContext,
+) {
+    let credentials_provider = Arc::new(InMemoryCredentialsProvider::default());
+    let refresh_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let used_refresh_tokens = Arc::new(std::sync::Mutex::new(
+        std::collections::HashSet::<String>::new(),
+    ));
+
+    let refresh_calls_for_http = refresh_calls.clone();
+    let used_tokens_for_http = used_refresh_tokens.clone();
+    let http_client = FakeHttpClient::create(move |mut request| {
+        let refresh_calls = refresh_calls_for_http.clone();
+        let used_tokens = used_tokens_for_http.clone();
+        async move {
+            let uri = request.uri().to_string();
+            let auth = request
+                .headers()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .map(String::from);
+            let mut body = String::new();
+            futures::AsyncReadExt::read_to_string(request.body_mut(), &mut body).await?;
+
+            if uri == "https://auth.example.com/token" {
+                refresh_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let refresh_token = body
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("refresh_token="))
+                    .unwrap_or("")
+                    .to_string();
+                let mut seen = used_tokens.lock().expect("used tokens lock");
+                if !seen.insert(refresh_token) {
+                    return Ok(Response::builder()
+                        .status(400)
+                        .header("Content-Type", "application/json")
+                        .body(http_client::AsyncBody::from(
+                            json!({
+                                "error": "invalid_grant",
+                                "error_description": "Refresh token has already been used."
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap());
+                }
+                return Ok(json_response(json!({
+                    "access_token": "rotated-access-token-2",
+                    "refresh_token": "rotated-refresh-token-2",
+                    "token_type": "Bearer",
+                    "expires_in": 3600
+                })));
+            }
+
+            if auth.as_deref() != Some("Bearer rotated-access-token-2") {
+                return Ok(Response::builder()
+                    .status(401)
+                    .body(http_client::AsyncBody::from("Unauthorized"))
+                    .unwrap());
+            }
+
+            if body.contains("\"method\":\"initialize\"") {
+                Ok(initialize_response())
+            } else {
+                Ok(Response::builder()
+                    .status(202)
+                    .body(http_client::AsyncBody::empty())
+                    .unwrap())
+            }
+        }
+    });
+
+    cx.update(|cx| {
+        cx.set_http_client(http_client);
+    });
+
+    let (_fs_a, project_a) = setup_context_server_test(cx, json!({"a.rs": ""}), vec![]).await;
+    let fs_b = FakeFs::new(cx.executor());
+    fs_b.insert_tree(path!("/test-b"), json!({"b.rs": ""}))
+        .await;
+    let project_b = Project::test(fs_b, [path!("/test-b").as_ref()], cx).await;
+    cx.update(|cx| {
+        cx.set_global(zed_credentials_provider::ZedCredentialsProvider(
+            credentials_provider.clone(),
+        ));
+    });
+
+    let server_id = ContextServerId("rotating-mcp".into());
+    let server_url = url::Url::parse("https://mcp.example.com/mcp").expect("valid URL");
+    let async_cx = cx.to_async();
+    let credentials_dyn: Arc<dyn credentials_provider::CredentialsProvider> =
+        credentials_provider.clone();
+    ContextServerStore::test_store_oauth_session(
+        &credentials_dyn,
+        &server_url,
+        &context_server::oauth::OAuthSession {
+            token_endpoint: url::Url::parse("https://auth.example.com/token").expect("URL"),
+            resource: server_url.clone(),
+            client_registration: context_server::oauth::OAuthClientRegistration {
+                client_id: "test-client".to_string(),
+                client_secret: None,
+            },
+            tokens: context_server::oauth::OAuthTokens {
+                access_token: "expired-access-token-1".to_string(),
+                refresh_token: Some("single-use-refresh-token-1".to_string()),
+                expires_at: Some(std::time::SystemTime::now() - std::time::Duration::from_secs(60)),
+            },
+        },
+        &async_cx,
+    )
+    .await
+    .expect("store expired session");
+
+    let store_a = project_a.read_with(cx, |project, _| project.context_server_store());
+    let store_b = project_b.read_with(cx, |project, _| project.context_server_store());
+    assert_ne!(store_a, store_b);
+
+    set_http_context_server_configuration(&server_id, cx);
+
+    cx.run_until_parked();
+
+    assert_eq!(
+        store_a.read_with(cx, |store, _| store.status_for_server(&server_id)),
+        Some(ContextServerStatus::Running),
+        "first workspace server should refresh and start cleanly"
+    );
+    assert_eq!(
+        store_b.read_with(cx, |store, _| store.status_for_server(&server_id)),
+        Some(ContextServerStatus::Running),
+        "second workspace server should reuse the shared provider and start cleanly"
+    );
+
+    let provider_a = store_a
+        .read_with(cx, |store, _| {
+            store.oauth_token_provider_for_server(&server_id)
+        })
+        .expect("store A has shared OAuth provider");
+    let provider_b = store_b
+        .read_with(cx, |store, _| {
+            store.oauth_token_provider_for_server(&server_id)
+        })
+        .expect("store B has shared OAuth provider");
+    assert!(
+        Arc::ptr_eq(&provider_a, &provider_b),
+        "both ContextServerStores must share the exact same Arc<dyn OAuthTokenProvider>"
+    );
+    assert_eq!(
+        refresh_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "single-use rotating refresh token must only be exchanged once across workspaces"
+    );
+
+    // If store A later replaces the URL-scoped provider with a newly authenticated provider,
+    // a stale Error transition on store B must NOT clobber store A's newer provider.
+    store_a.update(cx, |store, cx| {
+        store.test_insert_http_server(
+            "rotating-mcp",
+            server_url.as_str(),
+            collections::HashMap::default(),
+            TestHttpServerOAuth::Valid("fresh-reauth-token".to_string()),
+            ContextServerStatus::Running,
+            cx,
+        );
+    });
+    let newer_provider = store_a
+        .read_with(cx, |store, _| {
+            store.shared_oauth_providers_by_url().get(&server_url)
+        })
+        .expect("newer provider registered");
+    store_b.update(cx, |store, cx| {
+        store.test_insert_http_server_with_provider(
+            "rotating-mcp",
+            server_url.as_str(),
+            collections::HashMap::default(),
+            Some(provider_b.clone()),
+            ContextServerStatus::Error("stale transport error".into()),
+            cx,
+        );
+    });
+    let active_after_stale_error = store_a
+        .read_with(cx, |store, _| {
+            store.shared_oauth_providers_by_url().get(&server_url)
+        })
+        .expect("newer provider preserved");
+    assert!(
+        Arc::ptr_eq(&newer_provider, &active_after_stale_error),
+        "stale Error transition from another workspace must not overwrite newer canonical OAuth provider"
+    );
+}
