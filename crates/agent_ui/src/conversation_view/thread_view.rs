@@ -7995,6 +7995,7 @@ impl ThreadView {
             Some(
                 div()
                     .w_full()
+                    .min_w_0()
                     .px_3()
                     .py_2()
                     .bg(cx.theme().colors().editor_background)

@@ -14,7 +14,7 @@ use gpui::{
     Focusable, ScrollHandle, TextStyleRefinement, WeakEntity, Window,
 };
 use language::language_settings::SoftWrap;
-use markdown::Markdown;
+use markdown::{Markdown, MarkdownOptions};
 use multi_buffer::MultiBuffer;
 use project::{AgentId, Project, project_settings::DiagnosticSeverity};
 use rope::Point;
@@ -903,7 +903,22 @@ fn sync_optional_markdown(
             }
         }
         (None, Some(body)) => {
-            let markdown = cx.new(|cx| Markdown::new(body.into(), language_registry, None, cx));
+            let markdown = cx.new(|cx| {
+                Markdown::new_with_options(
+                    body.into(),
+                    language_registry,
+                    None,
+                    MarkdownOptions {
+                        render_mermaid_diagrams: true,
+                        render_metadata_blocks: true,
+                        render_typst: true,
+                        prefer_typst_markup: true,
+                        defer_parsing: true,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            });
             *slot = Some(markdown);
         }
         (Some(_), None) => {
@@ -1259,6 +1274,180 @@ mod tests {
                 view_state.entry(1),
                 Some(Entry::AssistantMessage(_))
             ));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_agent_message_card_markdown_renders_native_typst(cx: &mut TestAppContext) {
+        use gpui::ParentElement as _;
+
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", json!({})).await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let connection = Rc::new(StubAgentConnection::new());
+        let thread = cx
+            .update(|_, cx| {
+                connection.clone().new_session(
+                    project.clone(),
+                    PathList::new(&[Path::new(path!("/project"))]),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let session_id = thread.update(cx, |thread, _| thread.session_id().clone());
+
+        let subagent_result = concat!(
+            "<subagent_result session_id=\"worker-1\" label=\"Worker Summary\" status=\"completed\">\n",
+            "= Summary Report\n\n",
+            "== Details\n",
+            "- *Config updates:* Added #link(\"file:///project/schema.ncl\")[schema.ncl].\n",
+            "- Flow: $a + b = c$\n",
+            "</subagent_result>",
+        );
+        cx.update(|_, cx| {
+            connection.send_update(
+                session_id.clone(),
+                acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk::new(
+                    subagent_result.into(),
+                )),
+                cx,
+            );
+        });
+
+        let mut peer_call = acp_v1::ToolCall::new("msg-peer-1", "Message thread")
+            .kind(acp_v1::ToolKind::Other)
+            .status(acp_v1::ToolCallStatus::Completed)
+            .raw_input(json!({
+                "target_thread_id": "peer-thread-1",
+                "message": "= Peer Update\n\n- *Status:* Checked #link(\"file:///project/lib.rs\")[lib.rs]",
+            }))
+            .raw_output(json!({
+                "target_title": "Peer Thread",
+                "status": "sent",
+            }));
+        peer_call.meta = Some(acp_thread::meta_with_tool_name("message_thread"));
+        cx.update(|_, cx| {
+            connection.send_update(
+                session_id.clone(),
+                acp_v1::SessionUpdate::ToolCall(peer_call),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let view_state = cx.new(|_cx| {
+            EntryViewState::new(
+                workspace.downgrade(),
+                project.downgrade(),
+                None,
+                Arc::new(RwLock::new(SessionCapabilities::default())),
+                "Test Agent".into(),
+            )
+        });
+
+        view_state.update_in(cx, |view_state, window, cx| {
+            view_state.sync_entry(0, &thread, window, cx);
+            view_state.sync_entry(1, &thread, window, cx);
+        });
+
+        let (user_markdown, tool_markdown) = view_state.read_with(cx, |view_state, _| {
+            (
+                view_state
+                    .entry(0)
+                    .and_then(Entry::agent_message_markdown)
+                    .cloned()
+                    .expect("subagent result user message should build card markdown"),
+                view_state
+                    .entry(1)
+                    .and_then(Entry::agent_message_markdown)
+                    .cloned()
+                    .expect("message_thread tool call should build card markdown"),
+            )
+        });
+
+        cx.draw(
+            gpui::point(gpui::px(0.0), gpui::px(0.0)),
+            gpui::size(gpui::px(640.0), gpui::px(400.0)),
+            |_, _| {
+                gpui::div()
+                    .child(markdown::MarkdownElement::new(
+                        user_markdown.clone(),
+                        markdown::MarkdownStyle::default(),
+                    ))
+                    .child(markdown::MarkdownElement::new(
+                        tool_markdown.clone(),
+                        markdown::MarkdownStyle::default(),
+                    ))
+            },
+        );
+        cx.run_until_parked();
+
+        for (label, markdown_entity) in [
+            ("subagent result card", &user_markdown),
+            ("message_thread card", &tool_markdown),
+        ] {
+            markdown_entity.read_with(cx, |markdown, _| {
+                assert!(
+                    markdown
+                        .parsed_markdown()
+                        .events
+                        .iter()
+                        .any(|(_, event)| matches!(
+                            event,
+                            markdown::parser::MarkdownEvent::TypstSegment(_)
+                        )),
+                    "{label} should parse through native Typst segment pipeline"
+                );
+            });
+        }
+
+        // Updating an existing card's body must preserve Typst rendering options across `reset`.
+        let mut updated_peer_call = acp_v1::ToolCall::new("msg-peer-1", "Message thread")
+            .kind(acp_v1::ToolKind::Other)
+            .status(acp_v1::ToolCallStatus::Completed)
+            .raw_input(json!({
+                "target_thread_id": "peer-thread-1",
+                "message": "== Follow-Up\n\n*Verified:* $x <= y$",
+            }))
+            .raw_output(json!({
+                "target_title": "Peer Thread",
+                "status": "sent",
+            }));
+        updated_peer_call.meta = Some(acp_thread::meta_with_tool_name("message_thread"));
+        cx.update(|_, cx| {
+            connection.send_update(
+                session_id,
+                acp_v1::SessionUpdate::ToolCall(updated_peer_call),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        view_state.update_in(cx, |view_state, window, cx| {
+            view_state.sync_entry(1, &thread, window, cx);
+        });
+        cx.run_until_parked();
+
+        tool_markdown.read_with(cx, |markdown, _| {
+            assert!(
+                markdown
+                    .parsed_markdown()
+                    .events
+                    .iter()
+                    .any(|(_, event)| matches!(
+                        event,
+                        markdown::parser::MarkdownEvent::TypstSegment(_)
+                    )),
+                "updated agent message card should preserve native Typst rendering after reset"
+            );
         });
     }
 
