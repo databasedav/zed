@@ -24525,3 +24525,64 @@ fn completion_edit_texts(
         })
         .collect()
 }
+
+#[gpui::test]
+async fn test_renaming_worktree_root_emits_worktree_paths_changed(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/old-root"), json!({ "file.txt": "hello" }))
+        .await;
+
+    let project = Project::test(fs.clone(), [path!("/old-root").as_ref()], cx).await;
+    let observed_old_paths = Arc::new(Mutex::new(Vec::<WorktreePaths>::new()));
+    let observed_for_sub = observed_old_paths.clone();
+    let _subscription = cx.update(|cx| {
+        cx.subscribe(&project, move |_project, event, _cx| {
+            if let Event::WorktreePathsChanged { old_worktree_paths } = event {
+                observed_for_sub.lock().push(old_worktree_paths.clone());
+            }
+        })
+    });
+
+    let worktree = project.read_with(cx, |project, cx| {
+        project
+            .visible_worktrees(cx)
+            .next()
+            .expect("visible worktree")
+    });
+
+    fs.rename(
+        path!("/old-root").as_ref(),
+        path!("/new-root").as_ref(),
+        RenameOptions::default(),
+    )
+    .await
+    .expect("rename root directory");
+
+    worktree.update(cx, |worktree, cx| {
+        worktree
+            .as_local_mut()
+            .expect("local worktree")
+            .update_abs_path_and_refresh(
+                util::paths::SanitizedPath::new_arc(path!("/new-root")),
+                cx,
+            );
+    });
+    cx.run_until_parked();
+
+    let events = observed_old_paths.lock().clone();
+    assert_eq!(
+        events.len(),
+        1,
+        "renaming a visible worktree root must emit ProjectEvent::WorktreePathsChanged once"
+    );
+    assert_eq!(
+        events[0].folder_path_list().paths(),
+        &[PathBuf::from(path!("/old-root"))]
+    );
+    let new_paths = project.read_with(cx, |project, cx| project.worktree_paths(cx));
+    assert_eq!(
+        new_paths.folder_path_list().paths(),
+        &[PathBuf::from(path!("/new-root"))]
+    );
+}

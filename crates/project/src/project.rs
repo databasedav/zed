@@ -4104,6 +4104,9 @@ impl Project {
                 cx.emit(Event::WorktreeUpdatedRootRepoCommonDir(*worktree_id));
                 self.emit_group_key_changed_if_needed(cx);
             }
+            WorktreeStoreEvent::WorktreeUpdatedRootAbsPath(_) => {
+                self.emit_group_key_changed_if_needed(cx);
+            }
         }
     }
 

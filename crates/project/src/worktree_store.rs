@@ -301,6 +301,7 @@ pub enum WorktreeStoreEvent {
     WorktreeUpdatedGitRepositories(WorktreeId, UpdatedGitRepositoriesSet),
     WorktreeDeletedEntry(WorktreeId, ProjectEntryId),
     WorktreeUpdatedRootRepoCommonDir(WorktreeId),
+    WorktreeUpdatedRootAbsPath(WorktreeId),
 }
 
 impl EventEmitter<WorktreeStoreEvent> for WorktreeStore {}
@@ -1098,7 +1099,9 @@ impl WorktreeStore {
                         worktree_id,
                     ));
                 }
-                worktree::Event::UpdatedRootAbsPath { .. } => {}
+                worktree::Event::UpdatedRootAbsPath { .. } => {
+                    cx.emit(WorktreeStoreEvent::WorktreeUpdatedRootAbsPath(worktree_id));
+                }
             }
         })
         .detach();

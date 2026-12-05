@@ -1898,6 +1898,11 @@ impl Workspace {
                         this.update_history(cx);
                     }
                 }
+                project::Event::WorktreePathsChanged { .. } => {
+                    this.update_window_title(window, cx);
+                    this.serialize_workspace(window, cx);
+                    this.update_history(cx);
+                }
                 project::Event::WorktreeUpdatedEntries(worktree_id, changes) => {
                     this.remove_deleted_navigation_history(*worktree_id, changes, cx);
                     this.update_window_title(window, cx);
