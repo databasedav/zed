@@ -25654,7 +25654,7 @@ pub(crate) mod tests {
 
         root_view.read_with(cx, |view, cx| {
             let editor = view
-                .subagent_composer_editor(&child_session_id)
+                .subagent_composer_editor(&child_session_id, cx)
                 .expect("subagent composer should exist");
             assert!(
                 editor.read(cx).use_modal_editing(),
@@ -25674,6 +25674,117 @@ pub(crate) mod tests {
                 "Steer via MessageEditor keybinding".to_string(),
                 false,
             )],
+        );
+    }
+
+    #[gpui::test]
+    async fn test_subagent_inline_and_fullscreen_composers_share_unified_message_editor(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection = StubAgentConnection::new()
+            .with_supports_load_session(true)
+            .with_subagent_messaging(true);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+
+        let root_view = active_thread(&conversation_view, cx);
+        let root_session_id =
+            root_view.read_with(cx, |view, cx| view.thread.read(cx).session_id().clone());
+        let child_session_id = acp_v2::SessionId::new("subagent-shared-editor");
+
+        let subagent_meta = acp_v1::Meta::from_iter([(
+            acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
+            serde_json::to_value(acp_thread::SubagentSessionInfo {
+                session_id: child_session_id.clone(),
+                message_start_index: 0,
+                message_end_index: None,
+                model_name: None,
+                thinking_effort: None,
+                speed: None,
+                is_steer: false,
+            })
+            .expect("subagent session info should serialize"),
+        )]);
+
+        cx.update(|_, cx| {
+            let mut call = acp_v1::ToolCall::new("spawn-shared", "Shared composer worker")
+                .kind(acp_v1::ToolKind::Other)
+                .status(acp_v1::ToolCallStatus::InProgress);
+            call.meta = Some(subagent_meta);
+            connection.send_update(
+                root_session_id.clone(),
+                acp_v1::SessionUpdate::ToolCall(call),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let card_steer = cx
+            .debug_bounds("steer-subagent-0")
+            .expect("inline subagent card should show steer button");
+        cx.simulate_click(card_steer.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        let inline_editor_id = root_view.read_with(cx, |view, cx| {
+            view.subagent_composer_editor(&child_session_id, cx)
+                .expect("inline composer should reuse child MessageEditor")
+                .entity_id()
+        });
+
+        cx.simulate_input("Keep this draft across surfaces");
+        cx.run_until_parked();
+
+        conversation_view.update_in(cx, |view, window, cx| {
+            view.navigate_to_thread(child_session_id.clone(), window, cx);
+        });
+        cx.run_until_parked();
+
+        let child_view = active_thread(&conversation_view, cx);
+        let (fullscreen_editor_id, draft_text) = child_view.read_with(cx, |view, cx| {
+            (
+                view.message_editor.read(cx).editor().entity_id(),
+                view.message_editor.read(cx).text(cx),
+            )
+        });
+        assert_eq!(
+            inline_editor_id, fullscreen_editor_id,
+            "inline and fullscreen subagent composers must mount the same underlying Editor entity",
+        );
+        assert_eq!(
+            draft_text, "Keep this draft across surfaces",
+            "draft typed inline must carry seamlessly into the fullscreen subagent MessageEditor",
+        );
+
+        child_view.update_in(cx, |view, window, cx| {
+            view.activation_focus_handle(cx).focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(crate::SendImmediately);
+        cx.run_until_parked();
+
+        assert_eq!(
+            connection.take_subagent_message_calls(),
+            vec![(
+                root_session_id.clone(),
+                child_session_id.clone(),
+                "Keep this draft across surfaces".to_string(),
+                true,
+            )],
+        );
+
+        // Navigating back to the parent should find the inline card composer closed
+        // because the shared MessageEditor already dispatched the message.
+        conversation_view.update_in(cx, |view, window, cx| {
+            view.navigate_to_thread(root_session_id, window, cx);
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("card-subagent-composer-0-subagent-shared-editor")
+                .is_none(),
+            "inline card composer should close after sending from fullscreen",
         );
     }
 

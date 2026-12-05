@@ -4668,6 +4668,7 @@ impl AgentPanel {
                         this.remove_retained_thread(&thread_id);
                         cx.emit(AgentPanelEvent::ThreadInteracted { thread_id });
                     }
+                    AcpThreadViewEvent::SubagentMessageSent => {}
                 },
             )
         })

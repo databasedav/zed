@@ -389,8 +389,42 @@ impl RenderOnce for GeneratingSpinnerElement {
     }
 }
 
+fn content_blocks_to_subagent_message(contents: &[acp_v2::ContentBlock]) -> String {
+    let mut parts = Vec::new();
+    for block in contents {
+        match block {
+            acp_v2::ContentBlock::Text(text) => {
+                if !text.text.is_empty() {
+                    parts.push(text.text.clone());
+                }
+            }
+            acp_v2::ContentBlock::ResourceLink(link) => {
+                parts.push(format!("[{}]({})", link.name, link.uri));
+            }
+            acp_v2::ContentBlock::Resource(resource) => match &resource.resource {
+                acp_v2::EmbeddedResourceResource::TextResourceContents(text) => {
+                    if text.text.is_empty() {
+                        parts.push(text.uri.clone());
+                    } else {
+                        parts.push(format!("{}\n{}", text.uri, text.text));
+                    }
+                }
+                acp_v2::EmbeddedResourceResource::BlobResourceContents(blob) => {
+                    parts.push(blob.uri.clone());
+                }
+                _ => {}
+            },
+            acp_v2::ContentBlock::Image(_) => parts.push("[Image attachment]".to_string()),
+            acp_v2::ContentBlock::Audio(_) => parts.push("[Audio attachment]".to_string()),
+            _ => {}
+        }
+    }
+    parts.join("\n")
+}
+
 pub enum AcpThreadViewEvent {
     Interacted,
+    SubagentMessageSent,
 }
 
 impl EventEmitter<AcpThreadViewEvent> for ThreadView {}
@@ -853,7 +887,9 @@ pub struct ThreadView {
     pub background_tasks_expanded: bool,
     pub agent_messages_expanded: bool,
     agent_message_body_overrides: HashMap<String, bool>,
-    subagent_composers: HashMap<acp_v2::SessionId, SubagentComposerState>,
+    inline_subagent_composers: HashMap<acp_v2::SessionId, InlineSubagentComposerState>,
+    subagent_interrupt_next_send: bool,
+    subagent_placeholder: Option<&'static str>,
     pub edits_expanded: bool,
     pub plan_expanded: bool,
     pub queue_expanded: bool,
@@ -917,12 +953,7 @@ impl Focusable for ThreadView {
 
 impl ThreadView {
     pub(crate) fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
-        if self.parent_session_id.is_some() {
-            if let Some(composer) = self.subagent_composers.get(&self.session_id)
-                && composer.open_surface == Some(SubagentComposerSurface::Fullscreen)
-            {
-                return composer.editor.focus_handle(cx);
-            }
+        if self.parent_session_id.is_some() && !self.can_message_subagent(cx) {
             self.focus_handle.clone()
         } else {
             self.active_editor(cx).focus_handle(cx)
@@ -931,36 +962,15 @@ impl ThreadView {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum SubagentComposerSurface {
+enum InlineSubagentComposerSurface {
     Drawer,
     Card(SubagentCardId),
-    Fullscreen,
 }
 
-struct SubagentComposerState {
-    editor: Entity<Editor>,
-    interrupt: bool,
-    placeholder: &'static str,
-    open_surface: Option<SubagentComposerSurface>,
-    _subscription: Subscription,
-}
-
-impl SubagentComposerState {
-    fn sync_placeholder(
-        &mut self,
-        placeholder: &'static str,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> bool {
-        if self.placeholder == placeholder {
-            return false;
-        }
-        self.placeholder = placeholder;
-        self.editor.update(cx, |editor, cx| {
-            editor.set_placeholder_text(placeholder, window, cx);
-        });
-        true
-    }
+struct InlineSubagentComposerState {
+    child_view: Entity<ThreadView>,
+    open_surface: Option<InlineSubagentComposerSurface>,
+    _subscriptions: Vec<Subscription>,
 }
 
 struct RunningSubagentItem {
@@ -1623,7 +1633,9 @@ impl ThreadView {
             background_tasks_expanded: false,
             agent_messages_expanded: false,
             agent_message_body_overrides: HashMap::default(),
-            subagent_composers: HashMap::default(),
+            inline_subagent_composers: HashMap::default(),
+            subagent_interrupt_next_send: false,
+            subagent_placeholder: None,
             edits_expanded: false,
             plan_expanded: false,
             queue_expanded: true,
@@ -1757,7 +1769,13 @@ impl ThreadView {
             MessageEditorEvent::SendImmediately => self.interrupt_and_send(window, cx),
             MessageEditorEvent::Cancel => {
                 if !self.close_thread_search(window, cx) {
-                    self.cancel_generation(cx);
+                    if self.is_subagent() {
+                        if self.is_active_thread_view(cx) {
+                            self.focus_handle.focus(window, cx);
+                        }
+                    } else {
+                        self.cancel_generation(cx);
+                    }
                 }
             }
             MessageEditorEvent::Focus => {
@@ -2915,6 +2933,13 @@ impl ThreadView {
     }
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_subagent() {
+            if self.can_message_subagent(cx) {
+                self.send_subagent_message(None, window, cx);
+            }
+            return;
+        }
+
         if self.message_editor.read(cx).editor().read(cx).read_only(cx) {
             self.handle_thread_error(
                 anyhow!(
@@ -3345,6 +3370,13 @@ impl ThreadView {
     }
 
     pub fn interrupt_and_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_subagent() {
+            if self.can_message_subagent(cx) {
+                self.send_subagent_message(Some(true), window, cx);
+            }
+            return;
+        }
+
         if self.message_editor.read(cx).editor().read(cx).read_only(cx) {
             self.handle_thread_error(
                 anyhow!(
@@ -5875,7 +5907,8 @@ impl ThreadView {
                         .as_ref()
                         .and_then(|view| view.read(cx).subagent_speed(cx))
                         .unwrap_or_else(|| state.speed.clone());
-                    let can_message = thread.supports_subagent_messaging(&session_id, cx);
+                    let can_message = subagent_view.is_some()
+                        && thread.supports_subagent_messaging(&session_id, cx);
                     by_session.insert(
                         session_id.clone(),
                         RunningSubagentItem {
@@ -5919,7 +5952,8 @@ impl ThreadView {
                         .as_ref()
                         .and_then(|view| view.read(cx).subagent_speed(cx))
                         .unwrap_or_else(|| state.speed.clone());
-                    let can_message = thread.supports_subagent_messaging(&session_id, cx);
+                    let can_message = subagent_view.is_some()
+                        && thread.supports_subagent_messaging(&session_id, cx);
                     by_session.insert(
                         session_id.clone(),
                         RunningSubagentItem {
@@ -6066,6 +6100,58 @@ impl ThreadView {
         }
     }
 
+    fn can_message_subagent(&self, cx: &App) -> bool {
+        if !self.is_subagent() {
+            return false;
+        }
+        self.parent_session_id
+            .as_ref()
+            .and_then(|parent_id| self.conversation.read(cx).threads.get(parent_id))
+            .is_some_and(|parent_thread| {
+                parent_thread
+                    .read(cx)
+                    .supports_subagent_messaging(&self.session_id, cx)
+            })
+            || self
+                .thread
+                .read(cx)
+                .supports_subagent_messaging(&self.session_id, cx)
+    }
+
+    fn is_subagent_running(&self, cx: &App) -> bool {
+        let (reported_status, _) =
+            SubagentStatus::from_reported_state(self.thread.read(cx).foreground_state());
+        self.thread.read(cx).status() == ThreadStatus::Generating
+            || reported_status == SubagentStatus::Running
+            || self.parent_subagent_tool_call_status(cx) == Some(SubagentStatus::Running)
+    }
+
+    fn is_active_thread_view(&self, cx: &Context<Self>) -> bool {
+        let entity_id = cx.entity_id();
+        self.server_view
+            .read_with(cx, |server_view, _| {
+                server_view
+                    .active_thread()
+                    .is_some_and(|active| active.entity_id() == entity_id)
+            })
+            .unwrap_or(false)
+    }
+
+    fn subagent_thread_view(
+        &self,
+        subagent_session_id: &acp_v2::SessionId,
+        cx: &App,
+    ) -> Option<Entity<ThreadView>> {
+        self.server_view
+            .read_with(cx, |server_view, _| {
+                server_view
+                    .as_connected()
+                    .and_then(|connected| connected.threads.get(subagent_session_id).cloned())
+            })
+            .ok()
+            .flatten()
+    }
+
     fn subagent_composer_placeholder(is_running: bool, interrupt: bool) -> &'static str {
         if is_running {
             if interrupt {
@@ -6078,96 +6164,260 @@ impl ThreadView {
         }
     }
 
-    fn subagent_composer_surface_affects_card_layout(
-        previous: Option<&SubagentComposerSurface>,
-        next: Option<&SubagentComposerSurface>,
+    fn sync_subagent_placeholder(
+        &mut self,
+        is_running: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> bool {
-        previous != next
-            && (matches!(previous, Some(SubagentComposerSurface::Card(_)))
-                || matches!(next, Some(SubagentComposerSurface::Card(_))))
+        let placeholder =
+            Self::subagent_composer_placeholder(is_running, self.subagent_interrupt_next_send);
+        if self.subagent_placeholder == Some(placeholder) {
+            return false;
+        }
+        self.subagent_placeholder = Some(placeholder);
+        self.message_editor.update(cx, |editor, cx| {
+            editor.set_placeholder_text(placeholder, window, cx);
+        });
+        true
     }
 
-    fn close_subagent_composer(&mut self, subagent_session_id: &acp_v2::SessionId) {
+    fn set_subagent_interrupt_next_send(
+        &mut self,
+        interrupt: bool,
+        is_running: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.subagent_interrupt_next_send = interrupt;
+        self.sync_subagent_placeholder(is_running, window, cx);
+        cx.notify();
+    }
+
+    fn send_subagent_message(
+        &mut self,
+        force_interrupt: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.message_editor.read(cx).editor().read(cx).read_only(cx) {
+            self.handle_thread_error(
+                anyhow!(
+                    "This draft contains unsupported content and cannot be edited or sent. Discard the draft to write a new message."
+                ),
+                cx,
+            );
+            return;
+        }
+        if self.is_loading_contents {
+            return;
+        }
+        if self.message_editor.read(cx).is_empty(cx) {
+            return;
+        }
+
+        let interrupt = force_interrupt.unwrap_or(self.subagent_interrupt_next_send);
+        let message_editor = self.message_editor.clone();
+        let contents_task = self.resolve_message_contents(&message_editor, cx);
+        self.is_loading_contents = true;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let resolved = contents_task.await;
+            this.update_in(cx, |this, window, cx| {
+                this.is_loading_contents = false;
+                let (contents, _tracked_buffers) = match resolved {
+                    Ok(result) => result,
+                    Err(error) => {
+                        this.handle_thread_error(error, cx);
+                        cx.notify();
+                        return;
+                    }
+                };
+                let message = content_blocks_to_subagent_message(&contents);
+                if message.trim().is_empty() {
+                    cx.notify();
+                    return;
+                }
+
+                let subagent_session_id = this.session_id.clone();
+                let send_result = if let Some(parent_id) = this.parent_session_id.clone() {
+                    if let Some(parent_thread) =
+                        this.conversation.read(cx).threads.get(&parent_id).cloned()
+                    {
+                        parent_thread.update(cx, |parent, cx| {
+                            parent.message_subagent(&subagent_session_id, message, interrupt, cx)
+                        })
+                    } else {
+                        let connection = this.thread.read(cx).connection().clone();
+                        connection.message_subagent(
+                            &parent_id,
+                            &subagent_session_id,
+                            message,
+                            interrupt,
+                            cx,
+                        )
+                    }
+                } else {
+                    Err(anyhow!("Subagent thread has no parent session ID"))
+                };
+
+                if let Err(error) = send_result {
+                    log::error!("Failed to send message to subagent: {error:#}");
+                    if let Some(workspace) = this.workspace.upgrade() {
+                        workspace.update(cx, |workspace, cx| {
+                            let toast = StatusToast::new(
+                                format!("Failed to message subagent: {error}"),
+                                cx,
+                                |toast, _cx| {
+                                    toast.icon(
+                                        Icon::new(IconName::XCircle)
+                                            .size(IconSize::Small)
+                                            .color(Color::Error),
+                                    )
+                                },
+                            );
+                            workspace.toggle_status_toast(toast, cx);
+                        });
+                    }
+                    cx.notify();
+                    return;
+                }
+
+                this.message_editor.update(cx, |editor, cx| {
+                    editor.clear(window, cx);
+                });
+                this.subagent_interrupt_next_send = false;
+                this.sync_subagent_placeholder(true, window, cx);
+                cx.emit(AcpThreadViewEvent::Interacted);
+                cx.emit(AcpThreadViewEvent::SubagentMessageSent);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn inline_subagent_composer_surface_affects_card_layout(
+        previous: Option<&InlineSubagentComposerSurface>,
+        next: Option<&InlineSubagentComposerSurface>,
+    ) -> bool {
+        previous != next
+            && (matches!(previous, Some(InlineSubagentComposerSurface::Card(_)))
+                || matches!(next, Some(InlineSubagentComposerSurface::Card(_))))
+    }
+
+    fn has_open_inline_subagent_composer(&self, subagent_session_id: &acp_v2::SessionId) -> bool {
+        self.inline_subagent_composers
+            .get(subagent_session_id)
+            .is_some_and(|composer| composer.open_surface.is_some())
+    }
+
+    fn close_inline_subagent_composer(&mut self, subagent_session_id: &acp_v2::SessionId) {
         let previous_surface = self
-            .subagent_composers
+            .inline_subagent_composers
             .get_mut(subagent_session_id)
             .and_then(|composer| composer.open_surface.take());
-        if Self::subagent_composer_surface_affects_card_layout(previous_surface.as_ref(), None) {
+        if Self::inline_subagent_composer_surface_affects_card_layout(
+            previous_surface.as_ref(),
+            None,
+        ) {
             self.remeasure_all_list_items();
         }
     }
 
-    fn ensure_subagent_composer(
+    fn ensure_inline_subagent_composer(
         &mut self,
         subagent_session_id: acp_v2::SessionId,
         is_running: bool,
-        surface: SubagentComposerSurface,
+        surface: InlineSubagentComposerSurface,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<Editor> {
-        if let Some(existing) = self.subagent_composers.get_mut(&subagent_session_id) {
-            let placeholder = Self::subagent_composer_placeholder(is_running, existing.interrupt);
-            existing.sync_placeholder(placeholder, window, cx);
-            let previous_surface = existing.open_surface.replace(surface.clone());
-            let editor = existing.editor.clone();
-            if Self::subagent_composer_surface_affects_card_layout(
+    ) -> Option<Entity<MessageEditor>> {
+        let child_view = self.subagent_thread_view(&subagent_session_id, cx)?;
+        let message_editor = child_view.update(cx, |child, cx| {
+            child.set_editor_is_expanded(false, cx);
+            child.sync_subagent_placeholder(is_running, window, cx);
+            child.message_editor.clone()
+        });
+
+        let already_same_child = self
+            .inline_subagent_composers
+            .get(&subagent_session_id)
+            .is_some_and(|existing| existing.child_view.entity_id() == child_view.entity_id());
+
+        if already_same_child {
+            let previous_surface = self
+                .inline_subagent_composers
+                .get_mut(&subagent_session_id)
+                .and_then(|existing| existing.open_surface.replace(surface.clone()));
+            if Self::inline_subagent_composer_surface_affects_card_layout(
                 previous_surface.as_ref(),
                 Some(&surface),
             ) {
                 self.remeasure_all_list_items();
             }
-            return editor;
+            return Some(message_editor);
         }
 
-        let placeholder = Self::subagent_composer_placeholder(is_running, false);
-        let buffer =
-            cx.new(|cx| MultiBuffer::singleton(cx.new(|cx| Buffer::local(String::new(), cx)), cx));
-        let editor = cx.new(|cx| {
-            let mut editor = Editor::new(
-                EditorMode::AutoHeight {
-                    min_lines: 1,
-                    max_lines: Some(5),
-                },
-                buffer,
-                None,
+        let session_for_sent = subagent_session_id.clone();
+        let session_for_cancel = subagent_session_id.clone();
+        let subscriptions = vec![
+            cx.observe(&child_view, |_, _, cx| cx.notify()),
+            cx.observe(&message_editor, |_, _, cx| cx.notify()),
+            cx.subscribe_in(
+                &child_view,
                 window,
-                cx,
-            );
-            editor.set_placeholder_text(placeholder, window, cx);
-            editor.set_show_indent_guides(false, cx);
-            editor.set_show_wrap_guides(false, cx);
-            editor.set_soft_wrap();
-            editor.disable_mouse_wheel_zoom();
-            editor.set_use_modal_editing(true);
-            editor.register_addon(crate::message_editor::MessageEditorAddon::new());
-            editor
-        });
-        let subscription = cx.observe(&editor, |_, _, cx| cx.notify());
-        let should_remeasure = matches!(surface, SubagentComposerSurface::Card(_));
-        self.subagent_composers.insert(
+                move |this, _child_view, event: &AcpThreadViewEvent, _window, cx| {
+                    if matches!(event, AcpThreadViewEvent::SubagentMessageSent) {
+                        this.close_inline_subagent_composer(&session_for_sent);
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &message_editor,
+                window,
+                move |this, _editor, event: &MessageEditorEvent, window, cx| {
+                    if matches!(event, MessageEditorEvent::Cancel)
+                        && this.has_open_inline_subagent_composer(&session_for_cancel)
+                        && this.is_active_thread_view(cx)
+                    {
+                        this.close_inline_subagent_composer(&session_for_cancel);
+                        this.activation_focus_handle(cx).focus(window, cx);
+                        cx.notify();
+                    }
+                },
+            ),
+        ];
+
+        let should_remeasure = matches!(surface, InlineSubagentComposerSurface::Card(_));
+        self.inline_subagent_composers.insert(
             subagent_session_id,
-            SubagentComposerState {
-                editor: editor.clone(),
-                interrupt: false,
-                placeholder,
+            InlineSubagentComposerState {
+                child_view,
                 open_surface: Some(surface),
-                _subscription: subscription,
+                _subscriptions: subscriptions,
             },
         );
         if should_remeasure {
             self.remeasure_all_list_items();
         }
-        editor
+        Some(message_editor)
     }
 
     #[cfg(test)]
     pub(super) fn subagent_composer_editor(
         &self,
         subagent_session_id: &acp_v2::SessionId,
+        cx: &App,
     ) -> Option<Entity<Editor>> {
-        self.subagent_composers
+        let child_view = self
+            .inline_subagent_composers
             .get(subagent_session_id)
-            .map(|composer| composer.editor.clone())
+            .map(|composer| composer.child_view.clone())
+            .or_else(|| self.subagent_thread_view(subagent_session_id, cx))?;
+        Some(child_view.read(cx).message_editor.read(cx).editor().clone())
     }
 
     #[cfg(test)]
@@ -6178,178 +6428,70 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<bool> {
-        let composer = self.subagent_composers.get_mut(subagent_session_id)?;
-        let placeholder = Self::subagent_composer_placeholder(is_running, composer.interrupt);
-        Some(composer.sync_placeholder(placeholder, window, cx))
+        let child_view = self
+            .inline_subagent_composers
+            .get(subagent_session_id)
+            .map(|composer| composer.child_view.clone())
+            .or_else(|| self.subagent_thread_view(subagent_session_id, cx))?;
+        Some(child_view.update(cx, |child, cx| {
+            child.sync_subagent_placeholder(is_running, window, cx)
+        }))
     }
 
-    fn toggle_subagent_composer(
+    fn toggle_inline_subagent_composer(
         &mut self,
         subagent_session_id: acp_v2::SessionId,
-        surface: SubagentComposerSurface,
+        surface: InlineSubagentComposerSurface,
         is_running: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let is_open_on_surface = self
-            .subagent_composers
+            .inline_subagent_composers
             .get(&subagent_session_id)
             .is_some_and(|composer| composer.open_surface.as_ref() == Some(&surface));
         if is_open_on_surface {
-            self.close_subagent_composer(&subagent_session_id);
-        } else {
-            let editor =
-                self.ensure_subagent_composer(subagent_session_id, is_running, surface, window, cx);
+            self.close_inline_subagent_composer(&subagent_session_id);
+        } else if let Some(editor) = self.ensure_inline_subagent_composer(
+            subagent_session_id,
+            is_running,
+            surface,
+            window,
+            cx,
+        ) {
             editor.read(cx).focus_handle(cx).focus(window, cx);
         }
         cx.notify();
     }
 
-    fn set_subagent_composer_interrupt(
-        &mut self,
-        subagent_session_id: &acp_v2::SessionId,
-        interrupt: bool,
-        is_running: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(composer) = self.subagent_composers.get_mut(subagent_session_id) {
-            composer.interrupt = interrupt;
-            let placeholder = Self::subagent_composer_placeholder(is_running, interrupt);
-            composer.sync_placeholder(placeholder, window, cx);
-            cx.notify();
-        }
-    }
-
-    fn submit_subagent_message(
-        &mut self,
-        subagent_session_id: acp_v2::SessionId,
-        force_interrupt: Option<bool>,
-        close_after_send: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some((message, interrupt)) =
-            self.subagent_composers
-                .get(&subagent_session_id)
-                .map(|composer| {
-                    (
-                        composer.editor.read(cx).text(cx),
-                        force_interrupt.unwrap_or(composer.interrupt),
-                    )
-                })
-        else {
-            return;
-        };
-
-        if message.trim().is_empty() {
-            return;
-        }
-
-        let send_result = if self.is_subagent() && self.session_id == subagent_session_id {
-            if let Some(parent_id) = self.parent_session_id.clone() {
-                if let Some(parent_thread) =
-                    self.conversation.read(cx).threads.get(&parent_id).cloned()
-                {
-                    parent_thread.update(cx, |parent, cx| {
-                        parent.message_subagent(&subagent_session_id, message, interrupt, cx)
-                    })
-                } else {
-                    let connection = self.thread.read(cx).connection().clone();
-                    connection.message_subagent(
-                        &parent_id,
-                        &subagent_session_id,
-                        message,
-                        interrupt,
-                        cx,
-                    )
-                }
-            } else {
-                Err(anyhow::anyhow!("Subagent thread has no parent session ID"))
-            }
-        } else {
-            self.thread.update(cx, |thread, cx| {
-                thread.message_subagent(&subagent_session_id, message, interrupt, cx)
-            })
-        };
-
-        if let Err(error) = send_result {
-            log::error!("Failed to send message to subagent: {error:#}");
-            if let Some(workspace) = self.workspace.upgrade() {
-                workspace.update(cx, |workspace, cx| {
-                    let toast = StatusToast::new(
-                        format!("Failed to message subagent: {error}"),
-                        cx,
-                        |toast, _cx| {
-                            toast.icon(
-                                Icon::new(IconName::XCircle)
-                                    .size(IconSize::Small)
-                                    .color(Color::Error),
-                            )
-                        },
-                    );
-                    workspace.toggle_status_toast(toast, cx);
-                });
-            }
-            return;
-        }
-
-        if let Some(composer) = self.subagent_composers.get_mut(&subagent_session_id) {
-            composer.editor.update(cx, |editor, cx| {
-                editor.clear(window, cx);
-            });
-            composer.interrupt = false;
-            let placeholder = Self::subagent_composer_placeholder(true, false);
-            composer.sync_placeholder(placeholder, window, cx);
-        }
-        if close_after_send {
-            self.close_subagent_composer(&subagent_session_id);
-        }
-        cx.notify();
-    }
-
-    fn render_subagent_editor_element(&self, editor: &Entity<Editor>, cx: &App) -> EditorElement {
-        let settings = ThemeSettings::get_global(cx);
-        EditorElement::new(
-            editor,
-            EditorStyle {
-                background: cx.theme().colors().editor_background,
-                local_player: cx.theme().players().local(),
-                text: TextStyle {
-                    color: cx.theme().colors().text,
-                    font_family: settings.agent_buffer_font_family().clone(),
-                    font_fallbacks: settings.buffer_font.fallbacks.clone(),
-                    font_features: settings.buffer_font.features.clone(),
-                    font_size: settings.agent_buffer_font_size(cx).into(),
-                    font_weight: settings.buffer_font.weight,
-                    line_height: relative(settings.buffer_line_height.value()),
-                    ..Default::default()
-                },
-                syntax: cx.theme().syntax().clone(),
-                inlay_hints_style: editor::make_inlay_hints_style(cx),
-                ..Default::default()
-            },
-        )
-    }
-
-    fn render_subagent_composer_row(
+    fn render_inline_subagent_composer_row(
         &self,
         subagent_session_id: &acp_v2::SessionId,
-        surface: &SubagentComposerSurface,
+        surface: &InlineSubagentComposerSurface,
         is_running: bool,
         id_prefix: &str,
-        close_after_send: bool,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        let composer = self.subagent_composers.get(subagent_session_id)?;
+        let composer = self.inline_subagent_composers.get(subagent_session_id)?;
         if composer.open_surface.as_ref() != Some(surface) {
             return None;
         }
 
-        let editor = composer.editor.clone();
-        let editor_focus_handle = editor.read(cx).focus_handle(cx);
-        let interrupt_on = composer.interrupt;
-        let is_empty = editor.read(cx).text(cx).trim().is_empty();
+        let child_view = composer.child_view.clone();
+        let (message_editor, editor_focus_handle, interrupt_on, is_empty, is_loading_contents) = {
+            let child = child_view.read(cx);
+            let message_editor = child.message_editor.clone();
+            let focus_handle = message_editor.read(cx).focus_handle(cx);
+            let is_empty = message_editor.read(cx).is_empty(cx);
+            (
+                message_editor,
+                focus_handle,
+                child.subagent_interrupt_next_send,
+                is_empty,
+                child.is_loading_contents,
+            )
+        };
+
         let selector_id = format!("{id_prefix}-{subagent_session_id}");
         let interrupt_id = format!("{id_prefix}-interrupt-{subagent_session_id}");
         let send_id = format!("{id_prefix}-send-{subagent_session_id}");
@@ -6369,20 +6511,15 @@ impl ThreadView {
             ButtonStyle::Tinted(TintColor::Accent)
         };
 
-        let session_for_chat = subagent_session_id.clone();
-        let session_for_follow = subagent_session_id.clone();
-        let session_for_confirm = subagent_session_id.clone();
-        let session_for_immediate = subagent_session_id.clone();
-        let session_for_cancel = subagent_session_id.clone();
+        let child_for_confirm = child_view.clone();
+        let child_for_interrupt = child_view.clone();
+        let child_for_send = child_view;
         let session_for_menu_cancel = subagent_session_id.clone();
-        let session_for_interrupt = subagent_session_id.clone();
-        let session_for_send = subagent_session_id.clone();
         let session_for_close = subagent_session_id.clone();
 
         Some(
             h_flex()
                 .id(SharedString::from(selector_id.clone()))
-                .key_context("MessageEditor")
                 .debug_selector(move || selector_id)
                 .w_full()
                 .min_w_0()
@@ -6390,70 +6527,17 @@ impl ThreadView {
                 .pl_2()
                 .gap_1p5()
                 .bg(cx.theme().colors().editor_background)
-                .on_action(cx.listener(move |this, _: &Chat, window, cx| {
-                    this.submit_subagent_message(
-                        session_for_chat.clone(),
-                        None,
-                        close_after_send,
-                        window,
-                        cx,
-                    );
-                }))
-                .on_action(
-                    cx.listener(move |this, _: &crate::ChatWithFollow, window, cx| {
-                        this.submit_subagent_message(
-                            session_for_follow.clone(),
-                            None,
-                            close_after_send,
-                            window,
-                            cx,
-                        );
-                    }),
-                )
-                .on_action(cx.listener(move |this, _: &menu::Confirm, window, cx| {
-                    this.submit_subagent_message(
-                        session_for_confirm.clone(),
-                        None,
-                        close_after_send,
-                        window,
-                        cx,
-                    );
-                }))
-                .on_action(cx.listener(move |this, _: &SendImmediately, window, cx| {
-                    this.submit_subagent_message(
-                        session_for_immediate.clone(),
-                        Some(true),
-                        close_after_send,
-                        window,
-                        cx,
-                    );
-                }))
-                .on_action(cx.listener(
-                    move |this, _: &editor::actions::Cancel, window, cx| {
-                        if close_after_send {
-                            this.close_subagent_composer(&session_for_cancel);
-                            this.activation_focus_handle(cx).focus(window, cx);
-                            cx.notify();
-                        } else {
-                            this.focus_handle.focus(window, cx);
-                        }
-                    },
-                ))
+                .on_action(move |_: &menu::Confirm, window, cx| {
+                    child_for_confirm.update(cx, |child, cx| {
+                        child.send_subagent_message(None, window, cx);
+                    });
+                })
                 .on_action(cx.listener(move |this, _: &menu::Cancel, window, cx| {
-                    if close_after_send {
-                        this.close_subagent_composer(&session_for_menu_cancel);
-                        this.activation_focus_handle(cx).focus(window, cx);
-                        cx.notify();
-                    } else {
-                        this.focus_handle.focus(window, cx);
-                    }
+                    this.close_inline_subagent_composer(&session_for_menu_cancel);
+                    this.activation_focus_handle(cx).focus(window, cx);
+                    cx.notify();
                 }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(self.render_subagent_editor_element(&editor, cx)),
-                )
+                .child(div().flex_1().min_w_0().child(message_editor))
                 .child(
                     h_flex()
                         .gap_1()
@@ -6480,15 +6564,16 @@ impl ThreadView {
                                                     cx,
                                                 )
                                             })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.set_subagent_composer_interrupt(
-                                                    &session_for_interrupt,
-                                                    !interrupt_on,
-                                                    is_running,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
+                                            .on_click(move |_, window, cx| {
+                                                child_for_interrupt.update(cx, |child, cx| {
+                                                    child.set_subagent_interrupt_next_send(
+                                                        !interrupt_on,
+                                                        is_running,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
                                     ),
                             )
                         })
@@ -6500,37 +6585,31 @@ impl ThreadView {
                                     Button::new(SharedString::from(send_id), send_label)
                                         .label_size(LabelSize::Small)
                                         .style(send_style)
-                                        .disabled(is_empty)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.submit_subagent_message(
-                                                session_for_send.clone(),
-                                                None,
-                                                close_after_send,
-                                                window,
-                                                cx,
-                                            );
-                                        })),
+                                        .disabled(is_empty || is_loading_contents)
+                                        .on_click(move |_, window, cx| {
+                                            child_for_send.update(cx, |child, cx| {
+                                                child.send_subagent_message(None, window, cx);
+                                            });
+                                        }),
                                 )
                         })
-                        .when(close_after_send, |row| {
+                        .child({
                             let close_debug = close_id.clone();
-                            row.child(
-                                div()
-                                    .debug_selector(move || close_debug)
-                                    .child(
-                                        IconButton::new(
-                                            SharedString::from(close_id),
-                                            IconName::Close,
-                                        )
-                                        .icon_size(IconSize::XSmall)
-                                        .shape(ui::IconButtonShape::Square)
-                                        .tooltip(Tooltip::text("Close"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.close_subagent_composer(&session_for_close);
-                                            cx.notify();
-                                        })),
-                                    ),
-                            )
+                            div()
+                                .debug_selector(move || close_debug)
+                                .child(
+                                    IconButton::new(
+                                        SharedString::from(close_id),
+                                        IconName::Close,
+                                    )
+                                    .icon_size(IconSize::XSmall)
+                                    .shape(ui::IconButtonShape::Square)
+                                    .tooltip(Tooltip::text("Close"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.close_inline_subagent_composer(&session_for_close);
+                                        cx.notify();
+                                    })),
+                                )
                         }),
                 )
                 .into_any_element(),
@@ -6624,17 +6703,19 @@ impl ThreadView {
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.running_subagents_expanded = true;
-                                                        let editor = this.ensure_subagent_composer(
+                                                        if let Some(editor) = this
+                                                            .ensure_inline_subagent_composer(
                                                             session_for_steer.clone(),
                                                             true,
-                                                            SubagentComposerSurface::Drawer,
+                                                            InlineSubagentComposerSurface::Drawer,
                                                             window,
                                                             cx,
-                                                        );
-                                                        editor
-                                                            .read(cx)
-                                                            .focus_handle(cx)
-                                                            .focus(window, cx);
+                                                        ) {
+                                                            editor
+                                                                .read(cx)
+                                                                .focus_handle(cx)
+                                                                .focus(window, cx);
+                                                        }
                                                         cx.notify();
                                                     },
                                                 )),
@@ -6738,12 +6819,12 @@ impl ThreadView {
                 let is_last = index + 1 == total;
                 let entry_index = item.entry_index;
                 let scroll_icon = self.scroll_icon_for_entry(entry_index);
-                let composer_is_open =
-                    self.subagent_composers
-                        .get(&item.session_id)
-                        .is_some_and(|composer| {
-                            composer.open_surface == Some(SubagentComposerSurface::Drawer)
-                        });
+                let composer_is_open = self
+                    .inline_subagent_composers
+                    .get(&item.session_id)
+                    .is_some_and(|composer| {
+                        composer.open_surface == Some(InlineSubagentComposerSurface::Drawer)
+                    });
                 let row_selector = format!("running-subagent-row-{}", item.session_id);
                 let steer_selector = format!("drawer-steer-subagent-{}", item.session_id);
                 let scroll_selector = format!("drawer-scroll-subagent-{}", item.session_id);
@@ -6759,12 +6840,11 @@ impl ThreadView {
                 let can_stop = item.can_stop;
 
                 let composer_row = if can_message && composer_is_open {
-                    self.render_subagent_composer_row(
+                    self.render_inline_subagent_composer_row(
                         &item.session_id,
-                        &SubagentComposerSurface::Drawer,
+                        &InlineSubagentComposerSurface::Drawer,
                         true,
                         "drawer-subagent-composer",
-                        true,
                         cx,
                     )
                 } else {
@@ -6850,9 +6930,9 @@ impl ThreadView {
                                                 ))
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
-                                                        this.toggle_subagent_composer(
+                                                        this.toggle_inline_subagent_composer(
                                                             session_for_steer.clone(),
-                                                            SubagentComposerSurface::Drawer,
+                                                            InlineSubagentComposerSurface::Drawer,
                                                             true,
                                                             window,
                                                             cx,
@@ -9135,83 +9215,28 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.is_subagent() {
-            let can_message = self
-                .parent_session_id
-                .as_ref()
-                .and_then(|parent_id| self.conversation.read(cx).threads.get(parent_id))
-                .is_some_and(|parent_thread| {
-                    parent_thread
-                        .read(cx)
-                        .supports_subagent_messaging(&self.session_id, cx)
-                })
-                || self
-                    .thread
-                    .read(cx)
-                    .supports_subagent_messaging(&self.session_id, cx);
-
-            let read_only_config = self
-                .config_options_view
-                .clone()
-                .filter(|view| view.read(cx).is_read_only());
-
-            if !can_message {
+        let is_subagent = self.is_subagent();
+        let read_only_config = is_subagent
+            .then(|| {
+                self.config_options_view
+                    .clone()
+                    .filter(|view| view.read(cx).is_read_only())
+            })
+            .flatten();
+        let is_subagent_running = if is_subagent {
+            if !self.can_message_subagent(cx) {
                 return h_flex()
                     .px_2()
                     .py_1()
                     .children(read_only_config)
                     .into_any_element();
             }
-
-            let (reported_status, _) =
-                SubagentStatus::from_reported_state(self.thread.read(cx).foreground_state());
-            let is_running = self.thread.read(cx).status() == ThreadStatus::Generating
-                || reported_status == SubagentStatus::Running
-                || self.parent_subagent_tool_call_status(cx) == Some(SubagentStatus::Running);
-            let session_id = self.session_id.clone();
-            self.ensure_subagent_composer(
-                session_id.clone(),
-                is_running,
-                SubagentComposerSurface::Fullscreen,
-                window,
-                cx,
-            );
-            let max_content_width = AgentSettings::get_global(cx).max_content_width;
-
-            return v_flex()
-                .w_full()
-                .px_2()
-                .pb_2()
-                .pt_1()
-                .gap_1()
-                .items_center()
-                .children(read_only_config)
-                .when_some(
-                    self.render_subagent_composer_row(
-                        &session_id,
-                        &SubagentComposerSurface::Fullscreen,
-                        is_running,
-                        "fullscreen-subagent-composer",
-                        false,
-                        cx,
-                    ),
-                    |this, composer_row| {
-                        this.child(
-                            div()
-                                .when_some(max_content_width, |inner, max_w| {
-                                    inner.max_w(max_w).w_full()
-                                })
-                                .when(max_content_width.is_none(), |inner| inner.w_full())
-                                .rounded_md()
-                                .border_1()
-                                .border_color(cx.theme().colors().border)
-                                .overflow_hidden()
-                                .child(composer_row),
-                        )
-                    },
-                )
-                .into_any_element();
-        }
+            let is_running = self.is_subagent_running(cx);
+            self.sync_subagent_placeholder(is_running, window, cx);
+            is_running
+        } else {
+            false
+        };
 
         let focus_handle = self.message_editor.focus_handle(cx);
         let editor_bg_color = cx.theme().colors().editor_background;
@@ -9225,7 +9250,8 @@ impl ThreadView {
 
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
         let has_messages = self.has_visible_conversation(cx);
-        let fills_container = !has_messages || editor_expanded;
+        let has_conversation_or_subagent = has_messages || is_subagent;
+        let fills_container = !has_conversation_or_subagent || editor_expanded;
         let composer_is_read_only = self.message_editor.read(cx).editor().read(cx).read_only(cx);
         let discard_draft_button = composer_is_read_only.then(|| {
             div()
@@ -9244,14 +9270,52 @@ impl ThreadView {
                 )
         });
 
+        let subagent_interrupt_button = is_subagent_running.then(|| {
+            let interrupt_on = self.subagent_interrupt_next_send;
+            let interrupt_id = format!("fullscreen-subagent-composer-interrupt-{}", self.session_id);
+            let interrupt_debug = interrupt_id.clone();
+            let focus_for_tooltip = focus_handle.clone();
+            div()
+                .debug_selector(move || interrupt_debug)
+                .child(
+                    Button::new(SharedString::from(interrupt_id), "Interrupt")
+                        .label_size(LabelSize::Small)
+                        .toggle_state(interrupt_on)
+                        .selected_style(ButtonStyle::Tinted(TintColor::Warning))
+                        .tooltip(move |_window, cx| {
+                            Tooltip::with_meta_in(
+                                "Interrupt Immediately",
+                                Some(&SendImmediately),
+                                "Abort the subagent's current step immediately instead of steering at its next step boundary.",
+                                &focus_for_tooltip,
+                                cx,
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_subagent_interrupt_next_send(
+                                !interrupt_on,
+                                true,
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+        });
+
+        let fullscreen_subagent_selector =
+            is_subagent.then(|| format!("fullscreen-subagent-composer-{}", self.session_id));
+
         h_flex()
+            .when_some(fullscreen_subagent_selector, |this, selector| {
+                this.debug_selector(move || selector)
+            })
             .py_2()
             .bg(editor_bg_color)
             .justify_center()
             .on_action(cx.listener(Self::handle_message_editor_move_up))
             .on_action(|_: &zed_actions::editor::MoveDown, _, cx| cx.stop_propagation())
             .map(|this| {
-                if has_messages {
+                if has_conversation_or_subagent {
                     this.on_action(cx.listener(Self::expand_message_editor))
                         .border_t_1()
                         .border_color(cx.theme().colors().border)
@@ -9280,7 +9344,7 @@ impl ThreadView {
                             .pt_1()
                             .pr_2p5()
                             .child(self.message_editor.clone())
-                            .when(has_messages, |this| {
+                            .when(has_conversation_or_subagent, |this| {
                                 this.child(
                                     h_flex()
                                         .absolute()
@@ -9326,13 +9390,17 @@ impl ThreadView {
                                     .flex_wrap()
                                     .gap_0p5()
                                     .child(self.render_add_context_button(cx))
-                                    .child(self.render_follow_toggle(cx))
-                                    .map(|this| match &self.config_options_view {
-                                        Some(config_view) => this
-                                            .children(config_view.read(cx).response_controls(cx)),
-                                        None => this
-                                            .children(self.render_fast_mode_control(cx))
-                                            .children(self.render_thinking_control(cx)),
+                                    .when(!is_subagent, |this| {
+                                        this.child(self.render_follow_toggle(cx)).map(|this| {
+                                            match &self.config_options_view {
+                                                Some(config_view) => this.children(
+                                                    config_view.read(cx).response_controls(cx),
+                                                ),
+                                                None => this
+                                                    .children(self.render_fast_mode_control(cx))
+                                                    .children(self.render_thinking_control(cx)),
+                                            }
+                                        })
                                     }),
                             )
                             .child(
@@ -9344,12 +9412,19 @@ impl ThreadView {
                                     .children(discard_draft_button)
                                     .children(self.render_token_usage(cx))
                                     .children(self.render_thread_only_indicator(cx))
-                                    .children(self.profile_selector.clone())
-                                    .map(|this| match self.config_options_view.clone() {
-                                        Some(config_view) => this.child(config_view),
-                                        None => this
-                                            .children(self.mode_selector.clone())
-                                            .children(self.model_selector.clone()),
+                                    .when(is_subagent, |this| {
+                                        this.children(read_only_config)
+                                            .children(subagent_interrupt_button)
+                                    })
+                                    .when(!is_subagent, |this| {
+                                        this.children(self.profile_selector.clone()).map(|this| {
+                                            match self.config_options_view.clone() {
+                                                Some(config_view) => this.child(config_view),
+                                                None => this
+                                                    .children(self.mode_selector.clone())
+                                                    .children(self.model_selector.clone()),
+                                            }
+                                        })
                                     })
                                     .child(self.render_send_button(cx)),
                             ),
@@ -10707,6 +10782,105 @@ impl ThreadView {
         let message_editor = self.message_editor.read(cx);
         let is_editor_empty = message_editor.is_empty(cx);
         let focus_handle = message_editor.focus_handle(cx);
+
+        if self.is_subagent() && self.can_message_subagent(cx) {
+            let is_running = self.is_subagent_running(cx);
+            let interrupt_on = self.subagent_interrupt_next_send;
+
+            if self.is_loading_contents {
+                return div()
+                    .id("loading-message-content")
+                    .px_1()
+                    .tooltip(Tooltip::text("Loading Added Context…"))
+                    .child(loading_contents_spinner(IconSize::default()))
+                    .into_any_element();
+            }
+
+            if is_running && is_editor_empty {
+                let session_id = self.session_id.clone();
+                let subagent_thread = self.thread.clone();
+                return div()
+                    .debug_selector(|| "stop-generation".into())
+                    .child(
+                        IconButton::new("stop-generation", IconName::Stop)
+                            .icon_color(Color::Error)
+                            .style(ButtonStyle::Tinted(TintColor::Error))
+                            .tooltip(Tooltip::text("Stop Subagent"))
+                            .on_click(cx.listener(move |this, _event, _, cx| {
+                                this.stop_subagent_by_session(
+                                    &session_id,
+                                    Some(&subagent_thread),
+                                    cx,
+                                );
+                            })),
+                    )
+                    .into_any_element();
+            }
+
+            let send_icon = if is_running && !interrupt_on {
+                IconName::QueueMessage
+            } else {
+                IconName::Send
+            };
+            let style = if is_running && interrupt_on {
+                ButtonStyle::Tinted(TintColor::Warning)
+            } else {
+                ButtonStyle::Filled
+            };
+            let icon_color = if is_editor_empty {
+                Color::Muted
+            } else if is_running && interrupt_on {
+                Color::Warning
+            } else {
+                Color::Accent
+            };
+
+            return IconButton::new("send-message", send_icon)
+                .style(style)
+                .disabled(is_editor_empty)
+                .icon_color(icon_color)
+                .tooltip(move |_window, cx| {
+                    if is_editor_empty {
+                        Tooltip::for_action("Type to Send", &Chat, cx)
+                    } else if is_running && interrupt_on {
+                        Tooltip::for_action("Interrupt Subagent Immediately", &Chat, cx)
+                    } else if is_running {
+                        let focus_handle = focus_handle.clone();
+                        Tooltip::element(move |_window, cx| {
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .justify_between()
+                                        .child(Label::new("Steer at Next Step"))
+                                        .child(KeyBinding::for_action_in(&Chat, &focus_handle, cx)),
+                                )
+                                .child(
+                                    h_flex()
+                                        .pt_1()
+                                        .gap_2()
+                                        .justify_between()
+                                        .border_t_1()
+                                        .border_color(cx.theme().colors().border_variant)
+                                        .child(Label::new("Interrupt Immediately"))
+                                        .child(KeyBinding::for_action_in(
+                                            &SendImmediately,
+                                            &focus_handle,
+                                            cx,
+                                        )),
+                                )
+                                .into_any_element()
+                        })(_window, cx)
+                    } else {
+                        Tooltip::for_action("Send Follow-Up to Subagent", &Chat, cx)
+                    }
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.send(window, cx);
+                }))
+                .into_any_element();
+        }
 
         let is_generating = self.is_effectively_generating(cx);
         let is_loading_history = self.thread.read(cx).is_loading_history();
@@ -13644,9 +13818,9 @@ impl ThreadView {
 
     pub(crate) fn sync_editor_mode(&mut self, cx: &mut Context<Self>) {
         let has_messages = self.has_visible_conversation(cx);
-        let v2_empty_state = !has_messages;
+        let v2_empty_state = !has_messages && !self.is_subagent();
 
-        if !has_messages {
+        if !has_messages && !self.is_subagent() {
             self.editor_expanded = false;
         }
 
@@ -13661,6 +13835,11 @@ impl ThreadView {
                 scale_ui_elements_with_buffer_font_size: false,
                 show_active_line_background: false,
                 sizing_behavior: SizingBehavior::Default,
+            }
+        } else if self.is_subagent() {
+            EditorMode::AutoHeight {
+                min_lines: 1,
+                max_lines: Some(5),
             }
         } else {
             EditorMode::AutoHeight {
@@ -18376,14 +18555,16 @@ impl ThreadView {
                     )
                     .when_some(
                         subagent_session_id.clone().filter(|session_id| {
-                            self.thread
-                                .read(cx)
-                                .supports_subagent_messaging(session_id, cx)
+                            thread_view.is_some()
+                                && self
+                                    .thread
+                                    .read(cx)
+                                    .supports_subagent_messaging(session_id, cx)
                         }),
                         |buttons, session_id| {
-                            let card_surface = SubagentComposerSurface::Card(card_id.clone());
+                            let card_surface = InlineSubagentComposerSurface::Card(card_id.clone());
                             let composer_is_open = self
-                                .subagent_composers
+                                .inline_subagent_composers
                                 .get(&session_id)
                                 .is_some_and(|composer| {
                                     composer.open_surface.as_ref() == Some(&card_surface)
@@ -18406,7 +18587,7 @@ impl ThreadView {
                                         .tooltip(Tooltip::text(tooltip))
                                         .on_click(
                                             cx.listener(move |this, _event, window, cx| {
-                                                this.toggle_subagent_composer(
+                                                this.toggle_inline_subagent_composer(
                                                     session_id.clone(),
                                                     card_surface.clone(),
                                                     is_running,
@@ -18452,17 +18633,18 @@ impl ThreadView {
                 subagent_session_id
                     .as_ref()
                     .filter(|session_id| {
-                        self.thread
-                            .read(cx)
-                            .supports_subagent_messaging(session_id, cx)
+                        thread_view.is_some()
+                            && self
+                                .thread
+                                .read(cx)
+                                .supports_subagent_messaging(session_id, cx)
                     })
                     .and_then(|session_id| {
-                        self.render_subagent_composer_row(
+                        self.render_inline_subagent_composer_row(
                             session_id,
-                            &SubagentComposerSurface::Card(card_id.clone()),
+                            &InlineSubagentComposerSurface::Card(card_id.clone()),
                             is_running,
                             &format!("card-subagent-composer-{entry_ix}"),
-                            true,
                             cx,
                         )
                     }),
@@ -22378,55 +22560,50 @@ mod tests {
 
     #[test]
     fn test_subagent_composer_surface_affects_card_layout() {
-        let card_a = SubagentComposerSurface::Card(SubagentCardId::ToolCall(
+        let card_a = InlineSubagentComposerSurface::Card(SubagentCardId::ToolCall(
             acp_v2::ToolCallId::new("call-a"),
         ));
-        let card_b = SubagentComposerSurface::Card(SubagentCardId::ToolCall(
+        let card_b = InlineSubagentComposerSurface::Card(SubagentCardId::ToolCall(
             acp_v2::ToolCallId::new("call-b"),
         ));
-        let drawer = SubagentComposerSurface::Drawer;
-        let fullscreen = SubagentComposerSurface::Fullscreen;
+        let drawer = InlineSubagentComposerSurface::Drawer;
 
-        assert!(ThreadView::subagent_composer_surface_affects_card_layout(
-            None,
-            Some(&card_a),
-        ));
-        assert!(ThreadView::subagent_composer_surface_affects_card_layout(
-            Some(&card_a),
-            None,
-        ));
-        assert!(ThreadView::subagent_composer_surface_affects_card_layout(
-            Some(&card_a),
-            Some(&card_b),
-        ));
-        assert!(!ThreadView::subagent_composer_surface_affects_card_layout(
-            Some(&card_a),
-            Some(&card_a),
-        ));
-        assert!(ThreadView::subagent_composer_surface_affects_card_layout(
-            Some(&card_a),
-            Some(&drawer),
-        ));
-        assert!(ThreadView::subagent_composer_surface_affects_card_layout(
-            Some(&drawer),
-            Some(&card_a),
-        ));
-        assert!(!ThreadView::subagent_composer_surface_affects_card_layout(
-            None,
-            Some(&drawer),
-        ));
-        assert!(!ThreadView::subagent_composer_surface_affects_card_layout(
-            Some(&drawer),
-            None,
-        ));
-        assert!(!ThreadView::subagent_composer_surface_affects_card_layout(
-            None,
-            Some(&fullscreen),
-        ));
-        assert!(!ThreadView::subagent_composer_surface_affects_card_layout(
-            Some(&fullscreen),
-            Some(&fullscreen),
-        ));
+        assert!(
+            ThreadView::inline_subagent_composer_surface_affects_card_layout(None, Some(&card_a))
+        );
+        assert!(
+            ThreadView::inline_subagent_composer_surface_affects_card_layout(Some(&card_a), None)
+        );
+        assert!(
+            ThreadView::inline_subagent_composer_surface_affects_card_layout(
+                Some(&card_a),
+                Some(&card_b),
+            )
+        );
+        assert!(
+            !ThreadView::inline_subagent_composer_surface_affects_card_layout(
+                Some(&card_a),
+                Some(&card_a),
+            )
+        );
+        assert!(
+            ThreadView::inline_subagent_composer_surface_affects_card_layout(
+                Some(&card_a),
+                Some(&drawer),
+            )
+        );
+        assert!(
+            ThreadView::inline_subagent_composer_surface_affects_card_layout(
+                Some(&drawer),
+                Some(&card_a),
+            )
+        );
+        assert!(
+            !ThreadView::inline_subagent_composer_surface_affects_card_layout(None, Some(&drawer))
+        );
+        assert!(
+            !ThreadView::inline_subagent_composer_surface_affects_card_layout(Some(&drawer), None)
+        );
     }
 
     #[test]
