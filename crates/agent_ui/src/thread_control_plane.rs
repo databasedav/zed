@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 use acp_thread::{AcpThread, AcpThreadEvent, ThreadStatus};
 use agent::{
     AvailableAgent, AvailableAgents, CrossThreadDeliveryMode, DEFAULT_MAX_CROSS_THREAD_HOPS,
-    ListOpenThreadsToolInput, ListOpenThreadsToolOutput, MessageThreadToolInput,
-    MessageThreadToolOutput, OpenThreadSummary, OpenWindowSummary, OpenWorkspaceSummary,
-    SiblingThreadInfo, SiblingThreadRequest, ThreadControlPlaneHost,
+    ListOpenThreadsToolInput, ListOpenThreadsToolOutput, ManageThreadQueueToolInput,
+    ManageThreadQueueToolOutput, MessageThreadToolInput, MessageThreadToolOutput,
+    OpenThreadSummary, OpenWindowSummary, OpenWorkspaceSummary, RenameThreadToolInput,
+    RenameThreadToolOutput, SiblingThreadInfo, SiblingThreadRequest, ThreadControlPlaneHost,
 };
 use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::{Context as _, Result, anyhow};
@@ -28,7 +29,7 @@ const DEFAULT_LIST_LIMIT: usize = 50;
 const MAX_LIST_LIMIT: usize = 200;
 const LAST_MESSAGE_PREVIEW_CHARS: usize = 240;
 const MAX_CROSS_THREAD_REPLY_CHARS: usize = 16_000;
-const OPEN_IF_CLOSED_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const OPEN_IF_CLOSED_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const OPEN_IF_CLOSED_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug)]
@@ -53,6 +54,34 @@ pub(crate) struct QueuedCrossThreadDelivery {
     pub expect_reply: bool,
     pub body: String,
     pub reply_to: Option<CrossThreadReplyTarget>,
+}
+
+impl QueuedCrossThreadDelivery {
+    pub(crate) fn format_envelope(&self) -> String {
+        if self.is_reply {
+            format!(
+                "<thread_reply from_thread_id=\"{}\" from_title=\"{}\" from_agent=\"{}\" from_workspace=\"{}\" hop=\"{}\" max_hops=\"{}\">\n{}\n</thread_reply>",
+                escape_xml_attr(&self.sender_thread_id),
+                escape_xml_attr(&self.sender_title),
+                escape_xml_attr(&self.sender_agent_id),
+                escape_xml_attr(&self.sender_workspace),
+                self.hop,
+                self.max_hops,
+                self.body.trim(),
+            )
+        } else {
+            format_cross_thread_message_envelope(
+                &self.sender_thread_id,
+                &self.sender_title,
+                &self.sender_agent_id,
+                &self.sender_workspace,
+                self.hop,
+                self.max_hops,
+                self.expect_reply,
+                &self.body,
+            )
+        }
+    }
 }
 
 enum CrossThreadTurnOutcome {
@@ -99,6 +128,24 @@ impl ThreadControlPlaneHost for AgentUiThreadControlPlaneHost {
         cx: &mut App,
     ) -> Task<Result<MessageThreadToolOutput>> {
         message_thread(caller_session_id, input, cx)
+    }
+
+    fn rename_thread(
+        &self,
+        caller_session_id: Option<acp_v2::SessionId>,
+        input: RenameThreadToolInput,
+        cx: &mut App,
+    ) -> Task<Result<RenameThreadToolOutput>> {
+        rename_thread(caller_session_id, input, cx)
+    }
+
+    fn manage_thread_queue(
+        &self,
+        caller_session_id: Option<acp_v2::SessionId>,
+        input: ManageThreadQueueToolInput,
+        cx: &mut App,
+    ) -> Task<Result<ManageThreadQueueToolOutput>> {
+        manage_thread_queue(caller_session_id, input, cx)
     }
 
     fn create_thread(
@@ -425,7 +472,9 @@ fn snapshot_open_state(
                     let tv = thread_view.read(cx);
                     let thread = acp_thread.read(cx);
 
-                    let status = if tv.is_effectively_generating(cx) {
+                    let status = if cv.is_session_load_in_progress(cx) {
+                        "connecting".to_string()
+                    } else if tv.is_effectively_generating(cx) {
                         "generating".to_string()
                     } else {
                         match thread.status() {
@@ -1488,28 +1537,49 @@ pub(crate) fn message_thread(
             });
         };
 
-        // Wait for the target ConversationView to finish connecting if it is still loading.
+        // Wait for the target ConversationView to finish connecting AND streaming
+        // history replay before delivering, so prompts are never sent mid-replay or
+        // silently dropped when loading a closed thread in the background.
         let wait_started = Instant::now();
         let target_thread_view = loop {
+            enum TargetReadyState {
+                Ready(Entity<ThreadView>),
+                Loading,
+                Failed(String),
+            }
             let state = cx.update(|cx| {
                 let cv = target_conversation_view.read(cx);
-                (cv.root_thread_view(), cv.is_loading())
+                if let Some(error) = cv.load_error_message() {
+                    return TargetReadyState::Failed(error);
+                }
+                if cv.is_session_load_in_progress(cx) {
+                    return TargetReadyState::Loading;
+                }
+                match cv.root_thread_view() {
+                    Some(thread_view) => {
+                        let tv = thread_view.read(cx);
+                        if tv.is_loading_contents || tv.thread.read(cx).is_loading_history() {
+                            TargetReadyState::Loading
+                        } else {
+                            TargetReadyState::Ready(thread_view)
+                        }
+                    }
+                    None => TargetReadyState::Failed(format!(
+                        "Target thread '{}' failed to connect and cannot accept messages.",
+                        target_thread_id.to_key_string()
+                    )),
+                }
             });
             match state {
-                (Some(thread_view), _) => break thread_view,
-                (None, false) => {
-                    return Ok(MessageThreadToolOutput::Error {
-                        error: format!(
-                            "Target thread '{}' failed to connect and cannot accept messages.",
-                            target_thread_id.to_key_string()
-                        ),
-                    });
+                TargetReadyState::Ready(thread_view) => break thread_view,
+                TargetReadyState::Failed(error) => {
+                    return Ok(MessageThreadToolOutput::Error { error });
                 }
-                (None, true) => {
+                TargetReadyState::Loading => {
                     if wait_started.elapsed() >= OPEN_IF_CLOSED_CONNECT_TIMEOUT {
                         return Ok(MessageThreadToolOutput::Error {
                             error: format!(
-                                "Timed out waiting for target thread '{}' to finish connecting.",
+                                "Timed out waiting for target thread '{}' to finish loading history.",
                                 target_thread_id.to_key_string()
                             ),
                         });
@@ -1574,7 +1644,7 @@ pub(crate) fn message_thread(
             reply_to,
         };
 
-        let delivery_status = target_window_handle.update(cx, |_, window, cx| {
+        let delivery_result = target_window_handle.update(cx, |_, window, cx| {
             target_thread_view.update(cx, |thread_view, cx| {
                 thread_view.deliver_cross_thread_message(
                     envelope,
@@ -1585,6 +1655,14 @@ pub(crate) fn message_thread(
                 )
             })
         })?;
+        let (delivery_status, queue_entry_id) = match delivery_result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Ok(MessageThreadToolOutput::Error {
+                    error: error.to_string(),
+                });
+            }
+        };
 
         let target_thread_id_str = target_thread_id.to_key_string();
         Ok(MessageThreadToolOutput::Delivered {
@@ -1593,11 +1671,249 @@ pub(crate) fn message_thread(
             target_title: target_title.clone(),
             target_agent_id,
             delivery_status: delivery_status.to_string(),
+            queue_entry_id,
             hop: next_hop,
             max_hops: DEFAULT_MAX_CROSS_THREAD_HOPS,
             expect_reply: input.expect_reply,
             opened_from_closed,
             link: format_thread_link(&target_thread_id_str, &target_title),
+        })
+    })
+}
+
+pub(crate) fn rename_thread(
+    _caller_session_id: Option<acp_v2::SessionId>,
+    input: RenameThreadToolInput,
+    cx: &mut App,
+) -> Task<Result<RenameThreadToolOutput>> {
+    cx.spawn(async move |cx| {
+        let target_identifier = input.target_thread_id.trim().to_string();
+        if target_identifier.is_empty() {
+            return Ok(RenameThreadToolOutput::Error {
+                error: "target_thread_id must not be empty".to_string(),
+            });
+        }
+
+        let normalized_title: String = input
+            .title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if normalized_title.is_empty() {
+            return Ok(RenameThreadToolOutput::Error {
+                error: "title must not be empty".to_string(),
+            });
+        }
+        let new_title_shared: SharedString = normalized_title.clone().into();
+
+        struct ResolvedRenameTarget {
+            thread_id: ThreadId,
+            session_id: Option<acp_v2::SessionId>,
+            previous_title: Option<String>,
+            is_open: bool,
+            is_native_closed: bool,
+            closed_folder_paths: PathList,
+            open_handle: Option<(WindowHandle<MultiWorkspace>, Entity<ThreadView>)>,
+        }
+
+        let resolved = cx.update(|cx| {
+            let (_windows, _targets, open_records) = snapshot_open_state(cx);
+            let open_record = open_records
+                .into_iter()
+                .find(|record| record.matches_identifier(&target_identifier));
+
+            if let Some(record) = open_record {
+                let metadata = ThreadMetadataStore::try_global(cx)
+                    .and_then(|store| store.read(cx).entry(record.thread_id).cloned());
+                let previous_title = metadata
+                    .as_ref()
+                    .and_then(|meta| meta.title())
+                    .map(|title| title.to_string())
+                    .or_else(|| {
+                        let trimmed = record.title.trim();
+                        (!trimmed.is_empty() && trimmed != DEFAULT_THREAD_TITLE)
+                            .then(|| trimmed.to_string())
+                    });
+                let session_id = record
+                    .session_id
+                    .clone()
+                    .or_else(|| metadata.as_ref().and_then(|meta| meta.session_id.clone()));
+
+                if let Some(store) = ThreadMetadataStore::try_global(cx)
+                    && store.read(cx).entry(record.thread_id).is_some()
+                {
+                    store.update(cx, |store, cx| {
+                        store.set_title_override(record.thread_id, new_title_shared.clone(), cx);
+                    });
+                }
+
+                let open_handle = record
+                    .root_thread_view
+                    .map(|thread_view| (record.window_handle, thread_view));
+
+                return Some(ResolvedRenameTarget {
+                    thread_id: record.thread_id,
+                    session_id,
+                    previous_title,
+                    is_open: true,
+                    is_native_closed: false,
+                    closed_folder_paths: PathList::default(),
+                    open_handle,
+                });
+            }
+
+            let metadata = find_metadata_by_identifier(&target_identifier, cx)?;
+            let previous_title = metadata.title().map(|title| title.to_string());
+            let is_native_closed = metadata.agent_id == *agent::ZED_AGENT_ID;
+            let closed_folder_paths = metadata.folder_paths().clone();
+            if let Some(store) = ThreadMetadataStore::try_global(cx) {
+                store.update(cx, |store, cx| {
+                    store.set_title_override(metadata.thread_id, new_title_shared.clone(), cx);
+                });
+            }
+
+            Some(ResolvedRenameTarget {
+                thread_id: metadata.thread_id,
+                session_id: metadata.session_id,
+                previous_title,
+                is_open: false,
+                is_native_closed,
+                closed_folder_paths,
+                open_handle: None,
+            })
+        });
+
+        let Some(target) = resolved else {
+            return Ok(RenameThreadToolOutput::Error {
+                error: format!(
+                    "Target thread '{target_identifier}' was not found in open windows or Zed thread metadata."
+                ),
+            });
+        };
+
+        if let Some((window_handle, thread_view)) = target.open_handle {
+            window_handle
+                .update(cx, |_, window, cx| {
+                    thread_view.update(cx, |thread_view, cx| {
+                        thread_view.sync_title_editor(new_title_shared.clone(), window, cx);
+                        thread_view.sync_renamed_title_quietly(new_title_shared.clone(), cx);
+                    });
+                })
+                .log_err();
+        } else if target.is_native_closed
+            && let Some(session_id) = target.session_id.clone()
+        {
+            let maybe_load_task = cx.update(|cx| {
+                agent::ThreadStore::try_global(cx).map(|store| {
+                    let task = store.update(cx, |store, cx| {
+                        store.load_thread(session_id.clone(), cx)
+                    });
+                    (store, task)
+                })
+            });
+            if let Some((store, load_task)) = maybe_load_task {
+                if let Some(mut db_thread) = load_task.await.log_err().flatten() {
+                    db_thread.title = new_title_shared.clone();
+                    let save_task = cx.update(|cx| {
+                        store.update(cx, |store, cx| {
+                            store.save_thread(
+                                session_id,
+                                db_thread,
+                                target.closed_folder_paths,
+                                cx,
+                            )
+                        })
+                    });
+                    save_task.await.log_err();
+                }
+            }
+        }
+
+        let thread_id_str = target.thread_id.to_key_string();
+        Ok(RenameThreadToolOutput::Renamed {
+            thread_id: thread_id_str.clone(),
+            session_id: target.session_id.map(|sid| sid.0.to_string()),
+            previous_title: target.previous_title,
+            title: normalized_title.clone(),
+            is_open: target.is_open,
+            link: format_thread_link(&thread_id_str, &normalized_title),
+        })
+    })
+}
+
+pub(crate) fn manage_thread_queue(
+    _caller_session_id: Option<acp_v2::SessionId>,
+    input: ManageThreadQueueToolInput,
+    cx: &mut App,
+) -> Task<Result<ManageThreadQueueToolOutput>> {
+    cx.spawn(async move |cx| {
+        let target_identifier = input.target_thread_id.trim().to_string();
+        if target_identifier.is_empty() {
+            return Ok(ManageThreadQueueToolOutput::Error {
+                error: "target_thread_id must not be empty".to_string(),
+            });
+        }
+
+        let target = cx.update(|cx| {
+            let (_windows, _targets, open_records) = snapshot_open_state(cx);
+            open_records
+                .into_iter()
+                .find(|record| record.matches_identifier(&target_identifier))
+        });
+
+        let Some(target) = target else {
+            return Ok(ManageThreadQueueToolOutput::Error {
+                error: format!(
+                    "Target thread '{target_identifier}' is not currently open in any Zed window (only open threads have live message queues)."
+                ),
+            });
+        };
+
+        let Some(thread_view) = target.root_thread_view else {
+            return Ok(ManageThreadQueueToolOutput::Error {
+                error: format!(
+                    "Target thread '{}' is not connected yet and has no active queue.",
+                    target.thread_id.to_key_string()
+                ),
+            });
+        };
+
+        let action = input.action;
+        let outcome = target.window_handle.update(cx, |_, window, cx| {
+            thread_view.update(cx, |tv, cx| -> Result<(Option<usize>, Vec<agent::QueuedThreadMessageSummary>)> {
+                let affected_entry_id = tv.manage_queued_message(
+                    action,
+                    input.entry_id,
+                    input.steer,
+                    input.text,
+                    window,
+                    cx,
+                )?;
+                let summaries = tv.queued_message_summaries(cx);
+                Ok((affected_entry_id, summaries))
+            })
+        })?;
+
+        let (affected_entry_id, queued_messages) = match outcome {
+            Ok(result) => result,
+            Err(error) => {
+                return Ok(ManageThreadQueueToolOutput::Error {
+                    error: error.to_string(),
+                });
+            }
+        };
+
+        let target_thread_id_str = target.thread_id.to_key_string();
+        let queued_count = queued_messages.len();
+        Ok(ManageThreadQueueToolOutput::Ok {
+            target_thread_id: target_thread_id_str.clone(),
+            target_session_id: target.session_id.map(|sid| sid.0.to_string()),
+            target_title: target.title.clone(),
+            action,
+            affected_entry_id,
+            queued_count,
+            queued_messages,
+            link: format_thread_link(&target_thread_id_str, &target.title),
         })
     })
 }
@@ -1732,9 +2048,9 @@ fn deliver_reply_to_sender(
                 },
                 window,
                 cx,
-            );
-        });
-    })?;
+            )
+        })
+    })??;
     Ok(())
 }
 
@@ -1924,6 +2240,7 @@ pub(crate) fn open_thread_by_identifier(
 mod tests {
     use super::*;
     use acp_thread::StubAgentConnection;
+    use agent::ThreadQueueAction;
     use agent_client_protocol::v1::schema as acp_v1;
     use fs::FakeFs;
     use gpui::{AppContext as _, TestAppContext, VisualTestContext};
@@ -2495,6 +2812,652 @@ mod tests {
             let active_id = panel.active_thread_id(cx).unwrap();
             assert_ne!(active_id, thread_b_id);
             assert_eq!(active_id.to_key_string(), fg_created.thread_id);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_rename_thread_updates_open_and_closed_threads(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            ThreadMetadataStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/alpha"), serde_json::json!({ "lib.rs": "" }))
+            .await;
+
+        let project = Project::test(fs.clone(), [path!("/alpha").as_ref()], cx).await;
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let conn = StubAgentConnection::new().with_supports_set_title(false);
+        let panel = workspace.update_in(&mut vcx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<AgentPanel>(window, cx);
+            panel
+        });
+        open_thread_with_connection(&panel, conn.clone(), &mut vcx);
+
+        let (open_thread_id, open_session_id, open_thread_view) =
+            panel.read_with(cx, |panel, cx| {
+                let cv = panel.active_conversation_view().unwrap().read(cx);
+                let tv = cv.root_thread_view().unwrap();
+                let sid = tv.read(cx).thread.read(cx).session_id().clone();
+                (cv.thread_id, sid, tv)
+            });
+
+        // Persist open thread metadata so set_title_override updates sidebar_threads.
+        cx.update(|cx| {
+            let store = ThreadMetadataStore::global(cx);
+            store.update(cx, |store, cx| {
+                store.save(
+                    ThreadMetadata {
+                        thread_id: open_thread_id,
+                        session_id: Some(open_session_id.clone()),
+                        agent_id: project::AgentId::new("stub-agent"),
+                        title: Some("Raw first prompt".into()),
+                        title_override: None,
+                        updated_at: Utc::now(),
+                        created_at: Some(Utc::now()),
+                        interacted_at: None,
+                        worktree_paths: Default::default(),
+                        remote_connection: None,
+                        archived: false,
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        // 1. Rename open thread by thread_id.
+        let renamed_open = cx
+            .update(|cx| {
+                rename_thread(
+                    None,
+                    RenameThreadToolInput {
+                        target_thread_id: open_thread_id.to_key_string(),
+                        title: "  Clean  Live\nTitle  ".to_string(),
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        match renamed_open {
+            RenameThreadToolOutput::Renamed {
+                thread_id,
+                session_id,
+                previous_title,
+                title,
+                is_open,
+                link,
+            } => {
+                assert_eq!(thread_id, open_thread_id.to_key_string());
+                assert_eq!(session_id.as_deref(), Some(open_session_id.0.as_ref()));
+                assert_eq!(previous_title.as_deref(), Some("Raw first prompt"));
+                assert_eq!(title, "Clean Live Title");
+                assert!(is_open);
+                assert!(link.starts_with("zed:///agent/thread/"));
+            }
+            RenameThreadToolOutput::Error { error } => panic!("unexpected error: {error}"),
+        }
+
+        // Metadata store keeps title_override, title editor synced, and later SessionInfoUpdate does not clobber.
+        cx.read(|cx| {
+            let meta = ThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry(open_thread_id)
+                .cloned()
+                .unwrap();
+            assert_eq!(meta.title_override.as_deref(), Some("Clean Live Title"));
+            assert_eq!(meta.title().as_deref(), Some("Clean Live Title"));
+            assert_eq!(
+                open_thread_view.read(cx).title_editor.read(cx).text(cx),
+                "Clean Live Title"
+            );
+        });
+
+        open_thread_view.update(cx, |tv, cx| {
+            tv.thread.update(cx, |thread, cx| {
+                thread.update_session_info(
+                    acp_v2::SessionInfoUpdate::new().title("Auto generated overwrite attempt"),
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        cx.read(|cx| {
+            let meta = ThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry(open_thread_id)
+                .cloned()
+                .unwrap();
+            assert_eq!(meta.title_override.as_deref(), Some("Clean Live Title"));
+            assert_eq!(meta.title().as_deref(), Some("Clean Live Title"));
+        });
+
+        // 2. Rename a closed thread stored only in ThreadMetadataStore by ACP session_id.
+        let closed_thread_id = ThreadId::new();
+        let closed_session_id = acp_v2::SessionId::new("closed-acp-session-123");
+        cx.update(|cx| {
+            let store = ThreadMetadataStore::global(cx);
+            store.update(cx, |store, cx| {
+                store.save(
+                    ThreadMetadata {
+                        thread_id: closed_thread_id,
+                        session_id: Some(closed_session_id.clone()),
+                        agent_id: project::AgentId::new("stub-agent"),
+                        title: Some("Old Closed Prompt".into()),
+                        title_override: None,
+                        updated_at: Utc::now(),
+                        created_at: Some(Utc::now()),
+                        interacted_at: None,
+                        worktree_paths: Default::default(),
+                        remote_connection: None,
+                        archived: false,
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        let renamed_closed = cx
+            .update(|cx| {
+                rename_thread(
+                    None,
+                    RenameThreadToolInput {
+                        target_thread_id: closed_session_id.0.to_string(),
+                        title: "Renamed Closed Thread".to_string(),
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        match renamed_closed {
+            RenameThreadToolOutput::Renamed {
+                thread_id,
+                session_id,
+                previous_title,
+                title,
+                is_open,
+                ..
+            } => {
+                assert_eq!(thread_id, closed_thread_id.to_key_string());
+                assert_eq!(session_id.as_deref(), Some("closed-acp-session-123"));
+                assert_eq!(previous_title.as_deref(), Some("Old Closed Prompt"));
+                assert_eq!(title, "Renamed Closed Thread");
+                assert!(!is_open);
+            }
+            RenameThreadToolOutput::Error { error } => panic!("unexpected error: {error}"),
+        }
+
+        cx.read(|cx| {
+            let meta = ThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry(closed_thread_id)
+                .cloned()
+                .unwrap();
+            assert_eq!(
+                meta.title_override.as_deref(),
+                Some("Renamed Closed Thread")
+            );
+        });
+
+        // 3. Invalid inputs return clean errors.
+        let missing = cx
+            .update(|cx| {
+                rename_thread(
+                    None,
+                    RenameThreadToolInput {
+                        target_thread_id: "does-not-exist".to_string(),
+                        title: "Nope".to_string(),
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        assert!(matches!(missing, RenameThreadToolOutput::Error { .. }));
+    }
+
+    #[gpui::test]
+    async fn test_cross_thread_steer_promotes_and_manage_thread_queue(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            ThreadMetadataStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/alpha"), serde_json::json!({ "a.rs": "" }))
+            .await;
+        fs.insert_tree(path!("/beta"), serde_json::json!({ "b.rs": "" }))
+            .await;
+
+        let project_a = Project::test(fs.clone(), [path!("/alpha").as_ref()], cx).await;
+        let project_b = Project::test(fs.clone(), [path!("/beta").as_ref()], cx).await;
+
+        let window_a =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+        let workspace_a = window_a
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let mut cx_a = VisualTestContext::from_window(window_a.into(), cx);
+        let conn_a = StubAgentConnection::new();
+        let panel_a = workspace_a.update_in(&mut cx_a, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<AgentPanel>(window, cx);
+            panel
+        });
+        open_thread_with_connection(&panel_a, conn_a.clone(), &mut cx_a);
+
+        let window_b =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project_b.clone(), window, cx));
+        let workspace_b = window_b
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let mut cx_b = VisualTestContext::from_window(window_b.into(), cx);
+        let conn_b = StubAgentConnection::new().with_steer_at_boundary(true);
+        let panel_b = workspace_b.update_in(&mut cx_b, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<AgentPanel>(window, cx);
+            panel
+        });
+        open_thread_with_connection(&panel_b, conn_b.clone(), &mut cx_b);
+
+        let session_a = panel_a.read_with(cx, |panel, cx| {
+            panel
+                .active_conversation_view()
+                .unwrap()
+                .read(cx)
+                .root_thread(cx)
+                .unwrap()
+                .read(cx)
+                .session_id()
+                .clone()
+        });
+        let (thread_b_id, session_b) = panel_b.read_with(cx, |panel, cx| {
+            let cv = panel.active_conversation_view().unwrap().read(cx);
+            let sid = cv.root_thread(cx).unwrap().read(cx).session_id().clone();
+            (cv.thread_id.to_key_string(), sid)
+        });
+
+        // Start a long-running generation on B.
+        let finish_turn = conn_b.defer_next_prompt_response();
+        let initial = cx
+            .update(|cx| {
+                message_thread(
+                    Some(session_a.clone()),
+                    MessageThreadToolInput {
+                        target_thread_id: thread_b_id.clone(),
+                        message: "Initial long turn".to_string(),
+                        delivery_mode: CrossThreadDeliveryMode::Queue,
+                        expect_reply: false,
+                        open_if_closed: false,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            initial,
+            MessageThreadToolOutput::Delivered {
+                ref delivery_status,
+                ..
+            } if delivery_status == "sent_immediately"
+        ));
+        cx.run_until_parked();
+        let _ = conn_b.take_steer_at_boundary_calls();
+
+        // Queue a normal (non-steer) message first.
+        let queued = cx
+            .update(|cx| {
+                message_thread(
+                    Some(session_a.clone()),
+                    MessageThreadToolInput {
+                        target_thread_id: thread_b_id.clone(),
+                        message: "Non-steer follow-up".to_string(),
+                        delivery_mode: CrossThreadDeliveryMode::Queue,
+                        expect_reply: false,
+                        open_if_closed: false,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let queued_entry_id = match queued {
+            MessageThreadToolOutput::Delivered {
+                delivery_status,
+                queue_entry_id,
+                ..
+            } => {
+                assert_eq!(delivery_status, "queued");
+                queue_entry_id.expect("queued entry should return queue_entry_id")
+            }
+            MessageThreadToolOutput::Error { error } => panic!("unexpected error: {error}"),
+        };
+        assert!(conn_b.take_steer_at_boundary_calls().is_empty());
+
+        // Now send a cross-thread Steer message behind the queued non-steer entry.
+        // It MUST promote ahead of the non-steer entry AND invoke set_end_turn_at_next_boundary(true).
+        let steered = cx
+            .update(|cx| {
+                message_thread(
+                    Some(session_a.clone()),
+                    MessageThreadToolInput {
+                        target_thread_id: thread_b_id.clone(),
+                        message: "Urgent steer".to_string(),
+                        delivery_mode: CrossThreadDeliveryMode::Steer,
+                        expect_reply: false,
+                        open_if_closed: false,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let steered_entry_id = match steered {
+            MessageThreadToolOutput::Delivered {
+                delivery_status,
+                queue_entry_id,
+                ..
+            } => {
+                assert_eq!(delivery_status, "steered");
+                queue_entry_id.expect("steered entry should return queue_entry_id")
+            }
+            MessageThreadToolOutput::Error { error } => panic!("unexpected error: {error}"),
+        };
+
+        let steer_calls = conn_b.take_steer_at_boundary_calls();
+        assert_eq!(
+            steer_calls,
+            vec![(session_b.clone(), true)],
+            "Steer behind non-steer queued message must trigger set_end_turn_at_next_boundary(true)"
+        );
+
+        // List queue and confirm steered entry is index 0 ahead of non-steer entry.
+        let listed = cx
+            .update(|cx| {
+                manage_thread_queue(
+                    Some(session_a.clone()),
+                    ManageThreadQueueToolInput {
+                        target_thread_id: thread_b_id.clone(),
+                        action: ThreadQueueAction::List,
+                        entry_id: None,
+                        steer: None,
+                        text: None,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        match listed {
+            ManageThreadQueueToolOutput::Ok {
+                queued_count,
+                queued_messages,
+                ..
+            } => {
+                assert_eq!(queued_count, 2);
+                assert_eq!(queued_messages[0].entry_id, steered_entry_id);
+                assert!(queued_messages[0].steer);
+                assert_eq!(queued_messages[0].preview, "Urgent steer");
+                assert_eq!(queued_messages[1].entry_id, queued_entry_id);
+                assert!(!queued_messages[1].steer);
+                assert_eq!(queued_messages[1].preview, "Non-steer follow-up");
+            }
+            ManageThreadQueueToolOutput::Error { error } => panic!("unexpected error: {error}"),
+        }
+
+        // Replace text on the queued non-steer message.
+        let replaced = cx
+            .update(|cx| {
+                manage_thread_queue(
+                    Some(session_a.clone()),
+                    ManageThreadQueueToolInput {
+                        target_thread_id: thread_b_id.clone(),
+                        action: ThreadQueueAction::ReplaceText,
+                        entry_id: Some(queued_entry_id),
+                        steer: None,
+                        text: Some("Updated follow-up body".to_string()),
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        match replaced {
+            ManageThreadQueueToolOutput::Ok {
+                queued_messages, ..
+            } => {
+                assert_eq!(queued_messages[1].preview, "Updated follow-up body");
+            }
+            ManageThreadQueueToolOutput::Error { error } => panic!("unexpected error: {error}"),
+        }
+
+        // Remove the steered entry -> boundary flag must clear back to false!
+        let removed = cx
+            .update(|cx| {
+                manage_thread_queue(
+                    Some(session_a.clone()),
+                    ManageThreadQueueToolInput {
+                        target_thread_id: thread_b_id.clone(),
+                        action: ThreadQueueAction::Remove,
+                        entry_id: Some(steered_entry_id),
+                        steer: None,
+                        text: None,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        match removed {
+            ManageThreadQueueToolOutput::Ok {
+                queued_count,
+                queued_messages,
+                ..
+            } => {
+                assert_eq!(queued_count, 1);
+                assert_eq!(queued_messages[0].entry_id, queued_entry_id);
+            }
+            ManageThreadQueueToolOutput::Error { error } => panic!("unexpected error: {error}"),
+        }
+        assert_eq!(
+            conn_b.take_steer_at_boundary_calls(),
+            vec![(session_b.clone(), false)]
+        );
+
+        // SetSteer(true) on remaining entry re-enables boundary steer.
+        let promoted = cx
+            .update(|cx| {
+                manage_thread_queue(
+                    Some(session_a.clone()),
+                    ManageThreadQueueToolInput {
+                        target_thread_id: thread_b_id.clone(),
+                        action: ThreadQueueAction::SetSteer,
+                        entry_id: Some(queued_entry_id),
+                        steer: Some(true),
+                        text: None,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        assert!(matches!(promoted, ManageThreadQueueToolOutput::Ok { .. }));
+        assert_eq!(
+            conn_b.take_steer_at_boundary_calls(),
+            vec![(session_b.clone(), true)]
+        );
+
+        // Clear queue removes everything and clears boundary steer.
+        let cleared = cx
+            .update(|cx| {
+                manage_thread_queue(
+                    Some(session_a.clone()),
+                    ManageThreadQueueToolInput {
+                        target_thread_id: thread_b_id.clone(),
+                        action: ThreadQueueAction::Clear,
+                        entry_id: None,
+                        steer: None,
+                        text: None,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        match cleared {
+            ManageThreadQueueToolOutput::Ok { queued_count, .. } => assert_eq!(queued_count, 0),
+            ManageThreadQueueToolOutput::Error { error } => panic!("unexpected error: {error}"),
+        }
+        assert_eq!(
+            conn_b.take_steer_at_boundary_calls(),
+            vec![(session_b, false)]
+        );
+
+        finish_turn
+            .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+            .ok();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_message_thread_waits_for_streaming_history_load(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            ThreadMetadataStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/alpha"), serde_json::json!({ "a.rs": "" }))
+            .await;
+        fs.insert_tree(path!("/beta"), serde_json::json!({ "b.rs": "" }))
+            .await;
+
+        let project_a = Project::test(fs.clone(), [path!("/alpha").as_ref()], cx).await;
+        let project_b = Project::test(fs.clone(), [path!("/beta").as_ref()], cx).await;
+
+        let window_a =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+        let workspace_a = window_a
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let mut cx_a = VisualTestContext::from_window(window_a.into(), cx);
+        let conn_a = StubAgentConnection::new();
+        let panel_a = workspace_a.update_in(&mut cx_a, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<AgentPanel>(window, cx);
+            panel
+        });
+        open_thread_with_connection(&panel_a, conn_a.clone(), &mut cx_a);
+
+        let window_b =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project_b.clone(), window, cx));
+        let workspace_b = window_b
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let mut cx_b = VisualTestContext::from_window(window_b.into(), cx);
+        let conn_b = StubAgentConnection::new();
+        let panel_b = workspace_b.update_in(&mut cx_b, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<AgentPanel>(window, cx);
+            panel
+        });
+        open_thread_with_connection(&panel_b, conn_b.clone(), &mut cx_b);
+
+        let session_a = panel_a.read_with(cx, |panel, cx| {
+            panel
+                .active_conversation_view()
+                .unwrap()
+                .read(cx)
+                .root_thread(cx)
+                .unwrap()
+                .read(cx)
+                .session_id()
+                .clone()
+        });
+        let (thread_b_id, acp_thread_b) = panel_b.read_with(cx, |panel, cx| {
+            let cv = panel.active_conversation_view().unwrap().read(cx);
+            let thread = cv.root_thread(cx).unwrap();
+            (cv.thread_id.to_key_string(), thread)
+        });
+
+        // Simulate streaming `session/load` replay in progress on thread B.
+        acp_thread_b.update(cx, |thread, cx| {
+            thread.set_loading_history(true, cx);
+        });
+
+        let delivery_task = cx.update(|cx| {
+            message_thread(
+                Some(session_a.clone()),
+                MessageThreadToolInput {
+                    target_thread_id: thread_b_id.clone(),
+                    message: "Delivered after replay completes".to_string(),
+                    delivery_mode: CrossThreadDeliveryMode::Queue,
+                    expect_reply: false,
+                    open_if_closed: false,
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        // While replay is in flight, no prompt may have been sent yet.
+        acp_thread_b.read_with(cx, |thread, cx| {
+            assert!(
+                !thread
+                    .to_markdown(cx)
+                    .contains("Delivered after replay completes"),
+                "message must NOT be dispatched while is_loading_history() is true"
+            );
+        });
+
+        // Finish history load and advance clock past poll interval.
+        acp_thread_b.update(cx, |thread, cx| {
+            thread.set_loading_history(false, cx);
+        });
+        cx.background_executor
+            .advance_clock(OPEN_IF_CLOSED_POLL_INTERVAL + Duration::from_millis(10));
+        cx.run_until_parked();
+
+        let delivered = delivery_task.await.unwrap();
+        assert!(matches!(
+            delivered,
+            MessageThreadToolOutput::Delivered {
+                ref delivery_status,
+                ..
+            } if delivery_status == "sent_immediately"
+        ));
+        cx.run_until_parked();
+
+        acp_thread_b.read_with(cx, |thread, cx| {
+            let md = thread.to_markdown(cx);
+            assert!(
+                md.contains("Delivered after replay completes"),
+                "expected delivered message in transcript after replay finished, got: {md}"
+            );
         });
     }
 }

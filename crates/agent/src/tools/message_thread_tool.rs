@@ -75,6 +75,8 @@ pub enum MessageThreadToolOutput {
         target_title: String,
         target_agent_id: String,
         delivery_status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_entry_id: Option<usize>,
         hop: u8,
         max_hops: u8,
         expect_reply: bool,

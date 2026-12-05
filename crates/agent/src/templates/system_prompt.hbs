@@ -155,6 +155,12 @@ You can inspect and coordinate with other live agent threads across all open Zed
 {{#if (contains available_tools 'message_thread') }}
 - Call `message_thread` to send a visible `<thread_message>` to another live thread (using `delivery_mode: "queue"` by default, `"steer"` to yield at the next step boundary, or `"interrupt"` only when urgent). Set `expect_reply: true` to asynchronously receive its final reply via `<thread_reply>` once that turn completes; never poll or loop waiting for a reply.
 {{/if}}
+{{#if (contains available_tools 'manage_thread_queue') }}
+- Call `manage_thread_queue` to inspect (`action: "list"`), cancel (`"remove"` / `"clear"`), toggle/set boundary steering (`"set_steer"`), reorder (`"promote_to_front"`), immediately dispatch (`"send_now"`), or edit (`"replace_text"`) queued messages on another open thread.
+{{/if}}
+{{#if (contains available_tools 'rename_thread') }}
+- Call `rename_thread` to update the sidebar and title-bar name of any open or closed thread by `thread_id` or `session_id` without clobbering manual renames on subsequent updates.
+{{/if}}
 {{#if (contains available_tools 'create_thread') }}
 - Call `create_thread` (when asked by the user) to start a brand-new independent thread in the sidebar (optionally targeting another open workspace via `workspace_query`, a new git worktree via `use_new_worktree: true`, or a specific agent/model from `list_agents_and_models`). It runs in the background by default (`activate: false`) and returns the new `thread_id` and clickable `zed:///agent/thread/...` `link` so you can follow up with `message_thread` or share the link with the user.
 {{/if}}

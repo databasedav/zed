@@ -430,7 +430,7 @@ fn main() {
             )),
         )
     } else {
-        crashes::force_backtrace();
+        crashes::force_backtrace_with_log_path(Some(paths::logs_dir().join("panic.log")));
         None
     };
 

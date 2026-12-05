@@ -191,6 +191,24 @@ pub struct NativeCreateThreadRequest {
     pub activate: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeRenameThreadRequest {
+    pub target_thread_id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeManageThreadQueueRequest {
+    pub target_thread_id: String,
+    pub action: String,
+    #[serde(default)]
+    pub entry_id: Option<usize>,
+    #[serde(default)]
+    pub steer: Option<bool>,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
 /// Bridge installed by `agent_ui` so external ACP connections can delegate subagents
 /// and thread-history queries to Zed's native `NativeAgent`.
 pub trait NativeSubagentBridge: 'static {
@@ -250,6 +268,28 @@ pub trait NativeSubagentBridge: 'static {
     ) -> Task<Result<String>> {
         Task::ready(Err(anyhow::anyhow!(
             "Creating new threads is not supported by this bridge"
+        )))
+    }
+
+    fn rename_thread(
+        &self,
+        _caller_acp_thread: Option<Entity<AcpThread>>,
+        _request: NativeRenameThreadRequest,
+        _cx: &mut App,
+    ) -> Task<Result<String>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "Renaming threads is not supported by this bridge"
+        )))
+    }
+
+    fn manage_thread_queue(
+        &self,
+        _caller_acp_thread: Option<Entity<AcpThread>>,
+        _request: NativeManageThreadQueueRequest,
+        _cx: &mut App,
+    ) -> Task<Result<String>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "Managing thread queues is not supported by this bridge"
         )))
     }
 

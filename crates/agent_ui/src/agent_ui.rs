@@ -1064,6 +1064,66 @@ impl agent_servers::NativeSubagentBridge for AgentUiNativeSubagentBridge {
             Ok(serde_json::to_string_pretty(&output)?)
         })
     }
+
+    fn rename_thread(
+        &self,
+        caller_acp_thread: Option<Entity<acp_thread::AcpThread>>,
+        request: agent_servers::NativeRenameThreadRequest,
+        cx: &mut App,
+    ) -> gpui::Task<anyhow::Result<String>> {
+        let caller_session_id =
+            caller_acp_thread.map(|thread| thread.read(cx).session_id().clone());
+        let input = agent::RenameThreadToolInput {
+            target_thread_id: request.target_thread_id,
+            title: request.title,
+        };
+        let task = thread_control_plane::rename_thread(caller_session_id, input, cx);
+        cx.spawn(async move |_cx| {
+            let output = task.await?;
+            Ok(serde_json::to_string_pretty(&output)?)
+        })
+    }
+
+    fn manage_thread_queue(
+        &self,
+        caller_acp_thread: Option<Entity<acp_thread::AcpThread>>,
+        request: agent_servers::NativeManageThreadQueueRequest,
+        cx: &mut App,
+    ) -> gpui::Task<anyhow::Result<String>> {
+        let caller_session_id =
+            caller_acp_thread.map(|thread| thread.read(cx).session_id().clone());
+        let action = match request.action.trim().to_ascii_lowercase().as_str() {
+            "list" => agent::ThreadQueueAction::List,
+            "remove" | "cancel" => agent::ThreadQueueAction::Remove,
+            "clear" => agent::ThreadQueueAction::Clear,
+            "set_steer" | "steer" | "toggle_steer" => agent::ThreadQueueAction::SetSteer,
+            "promote_to_front" | "promote" => agent::ThreadQueueAction::PromoteToFront,
+            "send_now" => agent::ThreadQueueAction::SendNow,
+            "replace_text" | "edit" | "replace" => agent::ThreadQueueAction::ReplaceText,
+            other => {
+                let output = agent::ManageThreadQueueToolOutput::Error {
+                    error: format!(
+                        "Unknown queue action '{other}'. Expected one of: list, remove, clear, set_steer, promote_to_front, send_now, replace_text."
+                    ),
+                };
+                return gpui::Task::ready(
+                    serde_json::to_string_pretty(&output).map_err(anyhow::Error::from),
+                );
+            }
+        };
+        let input = agent::ManageThreadQueueToolInput {
+            target_thread_id: request.target_thread_id,
+            action,
+            entry_id: request.entry_id,
+            steer: request.steer,
+            text: request.text,
+        };
+        let task = thread_control_plane::manage_thread_queue(caller_session_id, input, cx);
+        cx.spawn(async move |_cx| {
+            let output = task.await?;
+            Ok(serde_json::to_string_pretty(&output)?)
+        })
+    }
 }
 
 /// Initializes the `agent` crate.

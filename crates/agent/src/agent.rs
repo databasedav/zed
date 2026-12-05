@@ -559,7 +559,8 @@ pub trait SiblingThreadHost {
 }
 
 /// UI-side bridge implementing Zed's live cross-thread control plane (`list_open_threads`,
-/// `message_thread`, and `create_thread`) across all open windows, workspaces, and agent backends.
+/// `message_thread`, `manage_thread_queue`, `rename_thread`, and `create_thread`) across all open
+/// windows, workspaces, and agent backends.
 pub trait ThreadControlPlaneHost {
     fn list_open_threads(
         &self,
@@ -574,6 +575,28 @@ pub trait ThreadControlPlaneHost {
         input: crate::MessageThreadToolInput,
         cx: &mut App,
     ) -> Task<Result<crate::MessageThreadToolOutput>>;
+
+    fn rename_thread(
+        &self,
+        _caller_session_id: Option<acp_v2::SessionId>,
+        _input: crate::RenameThreadToolInput,
+        _cx: &mut App,
+    ) -> Task<Result<crate::RenameThreadToolOutput>> {
+        Task::ready(Err(anyhow!(
+            "Renaming threads through the cross-thread control plane is not supported in this environment."
+        )))
+    }
+
+    fn manage_thread_queue(
+        &self,
+        _caller_session_id: Option<acp_v2::SessionId>,
+        _input: crate::ManageThreadQueueToolInput,
+        _cx: &mut App,
+    ) -> Task<Result<crate::ManageThreadQueueToolOutput>> {
+        Task::ready(Err(anyhow!(
+            "Managing thread queues through the cross-thread control plane is not supported in this environment."
+        )))
+    }
 
     fn create_thread(
         &self,
@@ -5469,6 +5492,58 @@ impl ThreadEnvironment for NativeThreadEnvironment {
             });
         match host {
             Some(host) => host.message_thread(caller_session_id, input, cx),
+            None => Task::ready(Err(anyhow!(
+                "Cross-thread control plane is not registered in this environment."
+            ))),
+        }
+    }
+
+    fn rename_thread(
+        &self,
+        input: crate::RenameThreadToolInput,
+        cx: &mut App,
+    ) -> Task<Result<crate::RenameThreadToolOutput>> {
+        let caller_session_id = self
+            .thread
+            .upgrade()
+            .map(|thread| thread.read(cx).id().clone());
+        let host = self
+            .agent
+            .read_with(cx, |agent, _| agent.thread_control_plane_host())
+            .ok()
+            .flatten()
+            .or_else(|| {
+                cx.try_global::<GlobalThreadControlPlaneHost>()
+                    .map(|global| global.0.clone())
+            });
+        match host {
+            Some(host) => host.rename_thread(caller_session_id, input, cx),
+            None => Task::ready(Err(anyhow!(
+                "Cross-thread control plane is not registered in this environment."
+            ))),
+        }
+    }
+
+    fn manage_thread_queue(
+        &self,
+        input: crate::ManageThreadQueueToolInput,
+        cx: &mut App,
+    ) -> Task<Result<crate::ManageThreadQueueToolOutput>> {
+        let caller_session_id = self
+            .thread
+            .upgrade()
+            .map(|thread| thread.read(cx).id().clone());
+        let host = self
+            .agent
+            .read_with(cx, |agent, _| agent.thread_control_plane_host())
+            .ok()
+            .flatten()
+            .or_else(|| {
+                cx.try_global::<GlobalThreadControlPlaneHost>()
+                    .map(|global| global.0.clone())
+            });
+        match host {
+            Some(host) => host.manage_thread_queue(caller_session_id, input, cx),
             None => Task::ready(Err(anyhow!(
                 "Cross-thread control plane is not registered in this environment."
             ))),

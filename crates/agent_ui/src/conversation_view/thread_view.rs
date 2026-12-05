@@ -1907,7 +1907,10 @@ impl ThreadView {
         meta: crate::thread_control_plane::QueuedCrossThreadDelivery,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> &'static str {
+    ) -> Result<(&'static str, Option<usize>)> {
+        if self.is_loading_contents || self.thread.read(cx).is_loading_history() {
+            anyhow::bail!("Target thread is still loading history and cannot accept messages yet.");
+        }
         let content = vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(text))];
         let is_generating = self.is_effectively_generating(cx);
         let has_queue = self.has_queued_messages();
@@ -1923,14 +1926,15 @@ impl ThreadView {
                         window,
                         cx,
                     );
-                    "sent_immediately"
+                    Ok(("sent_immediately", None))
                 } else {
-                    self.add_to_queue_inner(content, Vec::new(), false, Some(meta), window, cx);
-                    "queued"
+                    let id =
+                        self.add_to_queue_inner(content, Vec::new(), false, Some(meta), window, cx);
+                    Ok(("queued", Some(id.as_usize())))
                 }
             }
             agent::CrossThreadDeliveryMode::Steer => {
-                if !is_generating && !has_queue {
+                if !is_generating {
                     self.send_resolved_content_with_cross_thread(
                         content,
                         Vec::new(),
@@ -1939,10 +1943,11 @@ impl ThreadView {
                         window,
                         cx,
                     );
-                    "sent_immediately"
+                    Ok(("sent_immediately", None))
                 } else {
-                    self.add_to_queue_inner(content, Vec::new(), true, Some(meta), window, cx);
-                    "steered"
+                    let id =
+                        self.add_to_queue_inner(content, Vec::new(), true, Some(meta), window, cx);
+                    Ok(("steered", Some(id.as_usize())))
                 }
             }
             agent::CrossThreadDeliveryMode::Interrupt => {
@@ -1955,7 +1960,7 @@ impl ThreadView {
                         window,
                         cx,
                     );
-                    "sent_immediately"
+                    Ok(("sent_immediately", None))
                 } else {
                     let id =
                         self.add_to_queue_inner(content, Vec::new(), false, Some(meta), window, cx);
@@ -1970,8 +1975,163 @@ impl ThreadView {
                             cx,
                         );
                     }
-                    "interrupted"
+                    Ok(("interrupted", None))
                 }
+            }
+        }
+    }
+
+    pub(crate) fn queued_message_summaries(
+        &self,
+        _cx: &App,
+    ) -> Vec<agent::QueuedThreadMessageSummary> {
+        self.message_queue
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let raw_preview = if let Some(cross_thread) = &entry.cross_thread {
+                    cross_thread.body.clone()
+                } else {
+                    entry
+                        .content
+                        .iter()
+                        .filter_map(|block| match block {
+                            acp_v2::ContentBlock::Text(text) => Some(text.text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let collapsed = raw_preview.split_whitespace().collect::<Vec<_>>().join(" ");
+                let preview = util::truncate_and_trailoff(&collapsed, 240);
+                agent::QueuedThreadMessageSummary {
+                    entry_id: entry.id.as_usize(),
+                    index,
+                    preview,
+                    steer: entry.steer,
+                    is_cross_thread: entry.cross_thread.is_some(),
+                    sender_thread_id: entry
+                        .cross_thread
+                        .as_ref()
+                        .map(|meta| meta.sender_thread_id.clone()),
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn manage_queued_message(
+        &mut self,
+        action: agent::ThreadQueueAction,
+        entry_id: Option<usize>,
+        steer: Option<bool>,
+        text: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<usize>> {
+        match action {
+            agent::ThreadQueueAction::List => Ok(None),
+            agent::ThreadQueueAction::Remove => {
+                let id = entry_id.ok_or_else(|| anyhow!("entry_id is required for remove"))?;
+                let qid = QueueEntryId::from_usize(id);
+                if self.remove_from_queue(qid, cx).is_none() {
+                    anyhow::bail!("Queued message entry_id {id} was not found.");
+                }
+                cx.notify();
+                Ok(Some(id))
+            }
+            agent::ThreadQueueAction::Clear => {
+                self.clear_queue(cx);
+                Ok(None)
+            }
+            agent::ThreadQueueAction::SetSteer => {
+                let id = entry_id.ok_or_else(|| anyhow!("entry_id is required for set_steer"))?;
+                let qid = QueueEntryId::from_usize(id);
+                let updated = match steer {
+                    Some(want_steer) => self.message_queue.set_steer(qid, want_steer),
+                    None => self.message_queue.toggle_steer(qid).is_some(),
+                };
+                if !updated {
+                    anyhow::bail!("Queued message entry_id {id} was not found.");
+                }
+                self.sync_queue_flag_to_native_thread(cx);
+                cx.notify();
+                Ok(Some(id))
+            }
+            agent::ThreadQueueAction::PromoteToFront => {
+                let id =
+                    entry_id.ok_or_else(|| anyhow!("entry_id is required for promote_to_front"))?;
+                let qid = QueueEntryId::from_usize(id);
+                if !self.message_queue.promote_to_front(qid) {
+                    anyhow::bail!("Queued message entry_id {id} was not found.");
+                }
+                self.sync_queue_flag_to_native_thread(cx);
+                cx.notify();
+                Ok(Some(id))
+            }
+            agent::ThreadQueueAction::SendNow => {
+                if self.is_loading_contents || self.thread.read(cx).is_loading_history() {
+                    anyhow::bail!(
+                        "Target thread is still loading history and cannot dispatch queued messages yet."
+                    );
+                }
+                let qid = entry_id
+                    .map(QueueEntryId::from_usize)
+                    .or_else(|| self.message_queue.first_id())
+                    .ok_or_else(|| anyhow!("Target thread has no queued messages to send."))?;
+                if self.message_queue.entry_by_id(qid).is_none() {
+                    anyhow::bail!("Queued message entry_id {} was not found.", qid.as_usize());
+                }
+                if !self.validate_queued_entry(qid, cx) {
+                    anyhow::bail!(
+                        "Queued message entry_id {} failed validation.",
+                        qid.as_usize()
+                    );
+                }
+                let is_generating = self.is_effectively_generating(cx);
+                if let Some((_, prev_entry, _task)) = self.pending_queued_dispatch.take() {
+                    self.message_queue.restore_after_failed_send(prev_entry);
+                }
+                if let Some(entry) = self.message_queue.send_now(qid, is_generating) {
+                    self.dispatch_queued_entry(
+                        entry,
+                        QueuedMessageDispatchSource::Automatic,
+                        window,
+                        cx,
+                    );
+                }
+                Ok(Some(qid.as_usize()))
+            }
+            agent::ThreadQueueAction::ReplaceText => {
+                let id =
+                    entry_id.ok_or_else(|| anyhow!("entry_id is required for replace_text"))?;
+                let replacement = text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|trimmed| !trimmed.is_empty())
+                    .ok_or_else(|| anyhow!("text must not be empty for replace_text"))?
+                    .to_string();
+                let qid = QueueEntryId::from_usize(id);
+                let Some(entry) = self.message_queue.entry_by_id_mut(qid) else {
+                    anyhow::bail!("Queued message entry_id {id} was not found.");
+                };
+                let new_text = if let Some(cross_thread) = entry.cross_thread.as_mut() {
+                    cross_thread.body = replacement;
+                    cross_thread.format_envelope()
+                } else {
+                    replacement
+                };
+                let new_content = vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                    new_text,
+                ))];
+                entry.content = new_content.clone();
+                entry.tracked_buffers.clear();
+                let editor = entry.editor.clone();
+                editor.update(cx, |editor, cx| {
+                    editor.set_source_message(new_content, window, cx);
+                });
+                self.sync_queue_flag_to_native_thread(cx);
+                cx.notify();
+                Ok(Some(id))
             }
         }
     }
@@ -4060,7 +4220,7 @@ impl ThreadView {
             .map(|buffer| (buffer.entity_id(), buffer.read(cx).version()))
     }
 
-    pub(super) fn sync_title_editor(
+    pub(crate) fn sync_title_editor(
         &mut self,
         title: SharedString,
         window: &mut Window,
@@ -4156,6 +4316,33 @@ impl ThreadView {
                 }
             }
             _ => {}
+        }
+    }
+
+    pub(crate) fn sync_renamed_title_quietly(&self, title: SharedString, cx: &mut App) {
+        if self.is_subagent() {
+            return;
+        }
+        let connection = self.thread.read(cx).connection().clone();
+        if self.as_native_thread(cx).is_none()
+            && let Some(store) = ThreadMetadataStore::try_global(cx)
+            && store.read(cx).entry(self.root_thread_id).is_some()
+        {
+            store
+                .update(cx, |store, cx| {
+                    store.sync_session_title(
+                        self.root_thread_id,
+                        self.session_id.clone(),
+                        title,
+                        std::future::ready(Ok(AgentConnectedState { connection })),
+                        cx,
+                    )
+                })
+                .detach_and_log_err(cx);
+        } else {
+            self.thread
+                .update(cx, |thread, cx| thread.set_title(title, cx))
+                .detach_and_log_err(cx);
         }
     }
 

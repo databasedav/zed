@@ -5,6 +5,16 @@ use super::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct QueueEntryId(usize);
 
+impl QueueEntryId {
+    pub fn as_usize(self) -> usize {
+        self.0
+    }
+
+    pub fn from_usize(id: usize) -> Self {
+        Self(id)
+    }
+}
+
 pub struct QueueEntry {
     pub id: QueueEntryId,
     pub content: Vec<acp_v2::ContentBlock>,
@@ -75,10 +85,53 @@ impl MessageQueue {
         self.entries.front().is_some_and(|entry| entry.steer)
     }
 
-    pub fn toggle_steer(&mut self, id: QueueEntryId) {
-        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
-            entry.steer = !entry.steer;
+    /// Sets boundary steering on `id`, maintaining the invariant that all
+    /// `steer == true` entries precede non-steer entries so steering actually
+    /// triggers the turn-boundary yield and runs next.
+    pub fn set_steer(&mut self, id: QueueEntryId, steer: bool) -> bool {
+        let Some(current_index) = self.entries.iter().position(|entry| entry.id == id) else {
+            return false;
+        };
+        let Some(mut entry) = self.entries.remove(current_index) else {
+            return false;
+        };
+        entry.steer = steer;
+        if steer {
+            let insert_index = self
+                .entries
+                .iter()
+                .position(|queued| !queued.steer)
+                .unwrap_or(self.entries.len());
+            self.entries.insert(insert_index, entry);
+        } else {
+            let first_non_steer = self
+                .entries
+                .iter()
+                .position(|queued| !queued.steer)
+                .unwrap_or(self.entries.len());
+            let insert_index = current_index.max(first_non_steer).min(self.entries.len());
+            self.entries.insert(insert_index, entry);
         }
+        true
+    }
+
+    pub fn toggle_steer(&mut self, id: QueueEntryId) -> Option<bool> {
+        let next_steer = !self.entry_by_id(id)?.steer;
+        self.set_steer(id, next_steer).then_some(next_steer)
+    }
+
+    pub fn promote_to_front(&mut self, id: QueueEntryId) -> bool {
+        let Some(index) = self.entries.iter().position(|entry| entry.id == id) else {
+            return false;
+        };
+        if index == 0 {
+            return true;
+        }
+        let Some(entry) = self.entries.remove(index) else {
+            return false;
+        };
+        self.entries.push_front(entry);
+        true
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &QueueEntry> {
@@ -107,9 +160,20 @@ impl MessageQueue {
     }
 
     /// Queuing a message is active engagement, so it also resumes
-    /// auto-processing if the queue was paused.
+    /// auto-processing if the queue was paused. Steering entries are placed
+    /// ahead of non-steer entries (preserving FIFO among steer entries) so
+    /// boundary steering is never blocked behind an earlier non-steer entry.
     pub fn enqueue(&mut self, entry: QueueEntry) {
-        self.entries.push_back(entry);
+        if entry.steer {
+            let insert_index = self
+                .entries
+                .iter()
+                .position(|queued| !queued.steer)
+                .unwrap_or(self.entries.len());
+            self.entries.insert(insert_index, entry);
+        } else {
+            self.entries.push_back(entry);
+        }
         self.processing_state = ProcessingState::AutoProcess;
         self.can_fast_track = true;
     }
@@ -123,7 +187,10 @@ impl MessageQueue {
         let index = self
             .entries
             .iter()
-            .position(|queued| queued.id.0 > entry.id.0)
+            .position(|queued| {
+                (!queued.steer && entry.steer)
+                    || (queued.steer == entry.steer && queued.id.0 > entry.id.0)
+            })
             .unwrap_or(self.entries.len());
         self.entries.insert(index, entry);
         self.pause();

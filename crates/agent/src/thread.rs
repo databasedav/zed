@@ -3,10 +3,10 @@ use crate::{
     CreateDirectoryTool, CreateThreadTool, DbLanguageModel, DbThread, DeletePathTool,
     DiagnosticsTool, EditFileTool, FetchTool, FindPathTool, FindReferencesTool, GetCodeActionsTool,
     GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool, ListDirectoryTool, ListOpenThreadsTool,
-    MessageThreadTool, MovePathTool, ProjectSnapshot, QuerySubagentTool, QueryThreadHistoryTool,
-    ReadFileTool, RenameTool, SandboxedTerminalTool, SpawnAgentTool, SystemPromptTemplate,
-    Template, Templates, TerminalTool, ToolPermissionDecision, WebSearchTool, WriteFileTool,
-    decide_permission_from_settings,
+    ManageThreadQueueTool, MessageThreadTool, MovePathTool, ProjectSnapshot, QuerySubagentTool,
+    QueryThreadHistoryTool, ReadFileTool, RenameThreadTool, RenameTool, SandboxedTerminalTool,
+    SpawnAgentTool, SystemPromptTemplate, Template, Templates, TerminalTool,
+    ToolPermissionDecision, WebSearchTool, WriteFileTool, decide_permission_from_settings,
 };
 use acp_thread::{AgentModelId, ClientUserMessageId, MentionUri, ProcessOutput};
 use action_log::ActionLog;
@@ -1022,6 +1022,26 @@ pub trait ThreadEnvironment {
     ) -> Task<Result<crate::MessageThreadToolOutput>> {
         Task::ready(Err(anyhow::anyhow!(
             "Messaging other threads is not supported in this environment"
+        )))
+    }
+
+    fn rename_thread(
+        &self,
+        _input: crate::RenameThreadToolInput,
+        _cx: &mut App,
+    ) -> Task<Result<crate::RenameThreadToolOutput>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "Renaming threads is not supported in this environment"
+        )))
+    }
+
+    fn manage_thread_queue(
+        &self,
+        _input: crate::ManageThreadQueueToolInput,
+        _cx: &mut App,
+    ) -> Task<Result<crate::ManageThreadQueueToolOutput>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "Managing another thread's queue is not supported in this environment"
         )))
     }
 
@@ -2758,6 +2778,8 @@ impl Thread {
         self.add_tool(QueryThreadHistoryTool::new(environment.clone()));
         self.add_tool(ListOpenThreadsTool::new(environment.clone()));
         self.add_tool(MessageThreadTool::new(environment.clone()));
+        self.add_tool(ManageThreadQueueTool::new(environment.clone()));
+        self.add_tool(RenameThreadTool::new(environment.clone()));
         self.add_tool(CreateThreadTool::new(environment.clone()));
         self.add_tool(ListAgentsAndModelsTool::new(environment));
     }

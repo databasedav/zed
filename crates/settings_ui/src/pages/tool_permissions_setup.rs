@@ -1426,9 +1426,11 @@ mod tests {
             // tool calls inside the spawned thread, not the spawning itself.
             "create_thread",
             "list_open_threads",
+            "manage_thread_queue",
             "message_thread",
             "query_subagent",
             "query_thread_history",
+            "rename_thread",
             "spawn_agent",
         ];
 

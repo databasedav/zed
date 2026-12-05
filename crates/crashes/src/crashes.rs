@@ -27,11 +27,59 @@ pub use minidumper::Client;
 const CRASH_HANDLER_PING_TIMEOUT: Duration = Duration::from_secs(60);
 const CRASH_HANDLER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Force a backtrace to be printed on panic.
+/// Force a backtrace to be printed on panic and logged so dev builds without a
+/// terminal still preserve panic diagnostics.
 pub fn force_backtrace() {
+    force_backtrace_with_log_path(None);
+}
+
+/// Like [`force_backtrace`], and also appends panic details and a captured
+/// backtrace to `panic_log_path` when provided.
+pub fn force_backtrace_with_log_path(panic_log_path: Option<PathBuf>) {
     let old_hook = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
         unsafe { env::set_var("RUST_BACKTRACE", "1") };
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let thread = thread::current();
+        let thread_name = thread.name().unwrap_or("<unnamed>");
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic payload>");
+        let report = format!(
+            "PANIC in thread '{thread_name}' at {location}: {payload}\nstack backtrace:\n{backtrace}\n"
+        );
+        log::error!("{report}");
+        log::logger().flush();
+        if let Some(path) = &panic_log_path {
+            if let Some(parent) = path.parent()
+                && let Err(err) = fs::create_dir_all(parent)
+            {
+                eprintln!(
+                    "failed to create panic log directory {}: {err}",
+                    parent.display()
+                );
+            }
+            match fs::OpenOptions::new().create(true).append(true).open(path) {
+                Ok(mut file) => {
+                    use std::io::Write as _;
+                    if let Err(err) = writeln!(file, "--- pid={} ---\n{report}", process::id())
+                        .and_then(|()| file.flush())
+                    {
+                        eprintln!("failed to write panic log {}: {err}", path.display());
+                    }
+                }
+                Err(err) => {
+                    eprintln!("failed to open panic log {}: {err}", path.display());
+                }
+            }
+        }
         old_hook(info);
         // prevent the macOS crash dialog from popping up
         if cfg!(target_os = "macos") {

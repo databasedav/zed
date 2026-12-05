@@ -1009,6 +1009,7 @@ pub struct ConnectedServerState {
     conversation: Entity<Conversation>,
     _connection_entry_subscription: Subscription,
     _request_elicitation_subscription: Option<Subscription>,
+    session_load_in_progress: bool,
     _session_load_task: Option<Task<()>>,
 }
 
@@ -1647,6 +1648,9 @@ impl ConversationView {
                                     if !is_current_root {
                                         return;
                                     }
+                                    if let Some(connected) = this.as_connected_mut() {
+                                        connected.session_load_in_progress = false;
+                                    }
                                     match ready_result {
                                         Ok(()) => {
                                             let (
@@ -1753,6 +1757,7 @@ impl ConversationView {
                         this.root_session_id = Some(root_session_id.clone());
                         let request_elicitation_subscription =
                             Self::request_elicitation_subscription(&connection, cx);
+                        let session_load_in_progress = session_load_task.is_some();
                         this.set_server_state(
                             ServerState::Connected(ConnectedServerState {
                                 connection,
@@ -1764,6 +1769,7 @@ impl ConversationView {
                                 conversation,
                                 _connection_entry_subscription: connection_entry_subscription,
                                 _request_elicitation_subscription: request_elicitation_subscription,
+                                session_load_in_progress,
                                 _session_load_task: session_load_task,
                             }),
                             cx,
@@ -2150,6 +2156,7 @@ impl ConversationView {
                     conversation: cx.new(|_cx| Conversation::default()),
                     _connection_entry_subscription: Subscription::new(|| {}),
                     _request_elicitation_subscription: request_elicitation_subscription,
+                    session_load_in_progress: false,
                     _session_load_task: None,
                 }),
                 cx,
@@ -2258,6 +2265,29 @@ impl ConversationView {
 
     pub fn is_loading(&self) -> bool {
         matches!(self.server_state, ServerState::Loading { .. })
+    }
+
+    pub(crate) fn is_session_load_in_progress(&self, cx: &App) -> bool {
+        match &self.server_state {
+            ServerState::Loading { .. } => true,
+            ServerState::LoadError { .. } => false,
+            ServerState::Connected(connected) => {
+                connected.session_load_in_progress
+                    || self
+                        .root_thread(cx)
+                        .is_some_and(|thread| thread.read(cx).is_loading_history())
+            }
+        }
+    }
+
+    pub(crate) fn load_error_message(&self) -> Option<String> {
+        match &self.server_state {
+            ServerState::LoadError { error } => Some(error.to_string()),
+            ServerState::Connected(connected) if !connected.auth_state.is_ok() => {
+                Some("Target agent requires authentication before accepting messages.".to_string())
+            }
+            _ => None,
+        }
     }
 
     fn send_queued_after_confirmed_idle(
