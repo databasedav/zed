@@ -1250,7 +1250,7 @@ impl McpOAuthTokenProvider {
     ) -> Result<bool> {
         let _refresh_guard = self.refresh_lock.lock().await;
         let (refresh_token, token_endpoint, resource, client_id, client_secret) = {
-            let session = self.session.lock();
+            let mut session = self.session.lock();
             if !force_refresh && !Self::access_token_is_expired(&session.tokens) {
                 let already_refreshed = match failed_token {
                     Some(failed) => session.tokens.access_token != failed,
@@ -1268,7 +1268,14 @@ impl McpOAuthTokenProvider {
                     session.client_registration.client_id.clone(),
                     session.client_registration.client_secret.clone(),
                 ),
-                None => return Ok(false),
+                None => {
+                    if let Some(failed) = failed_token
+                        && session.tokens.access_token == failed
+                    {
+                        session.tokens.expires_at = Some(SystemTime::UNIX_EPOCH);
+                    }
+                    return Ok(false);
+                }
             }
         };
 
@@ -1302,6 +1309,26 @@ impl McpOAuthTokenProvider {
             }
             Err(err) => {
                 log::warn!("OAuth token refresh failed: {}", err);
+                let is_invalid_grant = err
+                    .downcast_ref::<OAuthTokenError>()
+                    .is_some_and(|token_err| token_err.error == "invalid_grant");
+                if failed_token.is_some() || (!force_refresh && is_invalid_grant) {
+                    let mut session = self.session.lock();
+                    let rejected_current_access =
+                        failed_token.is_some_and(|failed| session.tokens.access_token == failed);
+                    if rejected_current_access {
+                        // Upstream already rejected this access token with 401 and
+                        // refresh failed; mark it expired so ACP sessions stop
+                        // reusing a known-invalid token until re-authentication.
+                        session.tokens.expires_at = Some(SystemTime::UNIX_EPOCH);
+                    }
+                    if is_invalid_grant
+                        && (rejected_current_access
+                            || Self::access_token_is_expired(&session.tokens))
+                    {
+                        session.tokens.refresh_token = None;
+                    }
+                }
                 Ok(false)
             }
         }
@@ -2979,6 +3006,69 @@ mod tests {
             assert!(fourth.unwrap());
             assert_eq!(refresh_calls.load(Ordering::SeqCst), 2);
             assert_eq!(provider.access_token().as_deref(), Some("fresh-access-2"));
+        });
+    }
+
+    #[test]
+    fn test_mcp_oauth_provider_invalidates_401_rejected_token_on_failed_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        gpui::block_on(async {
+            // Case 1: 401-rejected token + invalid_grant invalidates both access
+            // and refresh tokens so future sessions skip the server without
+            // repeatedly hitting the token endpoint.
+            let invalid_grant_calls = Arc::new(AtomicUsize::new(0));
+            let invalid_grant_calls_for_http = invalid_grant_calls.clone();
+            let session = make_test_session("revoked-access", Some("revoked-refresh"), None);
+            let http_client = make_fake_http_client(move |_req| {
+                invalid_grant_calls_for_http.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { json_response(400, r#"{"error": "invalid_grant"}"#) })
+            });
+            let provider = McpOAuthTokenProvider::new(session, http_client, None);
+
+            assert_eq!(provider.access_token().as_deref(), Some("revoked-access"));
+            assert!(
+                !provider
+                    .try_refresh_for_token(Some("revoked-access"))
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(provider.access_token(), None);
+            assert_eq!(invalid_grant_calls.load(Ordering::SeqCst), 1);
+
+            // Subsequent proactive refresh returns false immediately with zero HTTP calls.
+            assert!(!provider.try_refresh_for_token(None).await.unwrap());
+            assert_eq!(invalid_grant_calls.load(Ordering::SeqCst), 1);
+
+            // Case 2: 401-rejected token + transient error expires access token
+            // immediately while keeping refresh_token so a later refresh succeeds.
+            let transient_calls = Arc::new(AtomicUsize::new(0));
+            let transient_calls_for_http = transient_calls.clone();
+            let session = make_test_session("stale-access", Some("good-refresh"), None);
+            let http_client = make_fake_http_client(move |_req| {
+                let attempt = transient_calls_for_http.fetch_add(1, Ordering::SeqCst) + 1;
+                Box::pin(async move {
+                    if attempt == 1 {
+                        json_response(503, r#"{"error": "temporarily_unavailable"}"#)
+                    } else {
+                        json_response(
+                            200,
+                            r#"{"access_token": "recovered-access", "expires_in": 3600}"#,
+                        )
+                    }
+                })
+            });
+            let provider = McpOAuthTokenProvider::new(session, http_client, None);
+
+            assert!(
+                !provider
+                    .try_refresh_for_token(Some("stale-access"))
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(provider.access_token(), None);
+            assert!(provider.try_refresh_for_token(None).await.unwrap());
+            assert_eq!(provider.access_token().as_deref(), Some("recovered-access"));
         });
     }
 }
