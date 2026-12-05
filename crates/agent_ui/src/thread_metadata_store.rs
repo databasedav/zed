@@ -49,6 +49,21 @@ impl ThreadId {
     }
 }
 
+/// Returns the canonical identifier to copy for cross-thread agent coordination.
+///
+/// Prefers the backend `session_id` when available because it resolves across
+/// all control-plane tools (`message_thread`, `rename_thread`,
+/// `manage_thread_queue`, `open_thread_by_identifier`) as well as
+/// `query_thread_history` for both native and external ACP agents. Falls back
+/// to the Zed `ThreadId` key string for unsent drafts or connecting threads.
+pub fn copyable_thread_id(thread_id: ThreadId, session_id: Option<&acp::SessionId>) -> String {
+    session_id
+        .map(|id| id.0.trim())
+        .filter(|id| !id.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| thread_id.to_key_string())
+}
+
 impl Bind for ThreadId {
     fn bind(&self, statement: &Statement, start_index: i32) -> anyhow::Result<i32> {
         self.0.bind(statement, start_index)
@@ -374,6 +389,10 @@ impl ThreadMetadata {
     /// it gets an ACP `session_id`.
     pub fn is_draft(&self) -> bool {
         self.session_id.is_none()
+    }
+
+    pub fn copyable_id(&self) -> String {
+        copyable_thread_id(self.thread_id, self.session_id.as_ref())
     }
 
     pub fn display_title(&self) -> SharedString {
@@ -4712,5 +4731,31 @@ mod tests {
                 "retained thread A's stored path must not be updated while the project is via collab"
             );
         });
+    }
+
+    #[test]
+    fn test_copyable_thread_id_prefers_session_id_and_falls_back_to_thread_id() {
+        let thread_id = ThreadId::new();
+        let session_id = acp::SessionId::new("session-abc-123");
+        assert_eq!(
+            copyable_thread_id(thread_id, Some(&session_id)),
+            "session-abc-123"
+        );
+
+        let padded_session_id = acp::SessionId::new("  session-abc-123  ");
+        assert_eq!(
+            copyable_thread_id(thread_id, Some(&padded_session_id)),
+            "session-abc-123"
+        );
+
+        let blank_session_id = acp::SessionId::new("   ");
+        assert_eq!(
+            copyable_thread_id(thread_id, Some(&blank_session_id)),
+            thread_id.to_key_string()
+        );
+        assert_eq!(
+            copyable_thread_id(thread_id, None),
+            thread_id.to_key_string()
+        );
     }
 }

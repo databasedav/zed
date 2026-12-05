@@ -256,6 +256,7 @@
     "bindings": {
       "cmd-n": "agent::NewThread",
       "cmd-alt-c": "agent::OpenSettings",
+      "cmd-shift-y": "agent::CopyThreadId",
       "cmd-alt-m": "agent::ToggleOptionsMenu",
       "cmd-alt-shift-n": "agent::ToggleNewThreadMenu",
       "cmd-shift-e": "project_panel::ToggleFocus",
@@ -821,6 +822,7 @@
     "use_key_equivalents": true,
     "bindings": {
       "cmd-n": "agents_sidebar::NewThreadInGroup",
+      "cmd-shift-y": "agent::CopyThreadId",
       "left": "menu::SelectParent",
       "right": "menu::SelectChild",
       "enter": "menu::Confirm",

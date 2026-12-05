@@ -18,9 +18,10 @@ use agent_ui::threads_archive_view::{
 };
 use agent_ui::{
     AcpThreadImportOnboarding, Agent, AgentPanel, AgentPanelEvent, AgentThreadSource,
-    ArchiveSelectedThread, CrossChannelImportOnboarding, DEFAULT_THREAD_TITLE, ForkSelectedThread,
-    NewTerminalThread, NewThread, RenameSelectedThread, TerminalId, ThreadId, ThreadImportModal,
-    ThreadTitleRegenerationResult, channels_with_threads, import_threads_from_other_channels,
+    ArchiveSelectedThread, CopyThreadId, CrossChannelImportOnboarding, DEFAULT_THREAD_TITLE,
+    ForkSelectedThread, NewTerminalThread, NewThread, RenameSelectedThread, TerminalId, ThreadId,
+    ThreadImportModal, ThreadTitleRegenerationResult, channels_with_threads,
+    copy_thread_id_to_clipboard, copyable_thread_id, import_threads_from_other_channels,
 };
 use agent_ui::{MessageEditorEvent, StateChange, thread_worktree_archive};
 use chrono::{DateTime, Utc};
@@ -6212,6 +6213,39 @@ impl Sidebar {
         self.fork_thread(&session_id, thread_id, thread_workspace, cx);
     }
 
+    fn copy_thread_id(&mut self, _: &CopyThreadId, _window: &mut Window, cx: &mut Context<Self>) {
+        let thread_id = match &self.view {
+            SidebarView::Archive(archive) => archive.read(cx).selected_copyable_thread_id(),
+            SidebarView::ThreadList => self
+                .selection
+                .and_then(|ix| match self.contents.entries.get(ix) {
+                    Some(ListEntry::Thread(thread)) => Some(thread.metadata.copyable_id()),
+                    _ => None,
+                })
+                .or_else(|| match &self.active_entry {
+                    Some(ActiveEntry::Thread {
+                        thread_id,
+                        session_id,
+                        ..
+                    }) => Some(copyable_thread_id(*thread_id, session_id.as_ref())),
+                    _ => None,
+                })
+                .or_else(|| {
+                    self.active_workspace(cx)
+                        .and_then(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
+                        .and_then(|panel| panel.read(cx).active_copyable_thread_id(cx))
+                }),
+        };
+
+        let Some(thread_id) = thread_id else {
+            return;
+        };
+        let workspace = self
+            .active_workspace(cx)
+            .map(|workspace| workspace.downgrade());
+        copy_thread_id_to_clipboard(thread_id, workspace, cx);
+    }
+
     fn record_thread_access(&mut self, id: &ThreadId) {
         self.thread_last_accessed.insert(*id, Utc::now());
     }
@@ -6920,17 +6954,22 @@ impl Sidebar {
             .trigger(move |_, _, _| thread_item)
             .menu({
                 let thread_id = thread.metadata.thread_id;
+                let copy_id = thread.metadata.copyable_id();
                 let markdown_title = Some(thread.metadata.display_title());
                 let rename_title = title;
+                let menu_focus_handle = focus_handle;
                 move |_window, cx| {
                     let session_id = session_id.clone();
+                    let copy_id = copy_id.clone();
                     let sidebar = sidebar.clone();
                     let active_workspace = active_workspace.clone();
                     let thread_workspace = thread_workspace.clone();
                     let markdown_title = markdown_title.clone();
                     let rename_title = rename_title.clone();
                     let folder_paths = folder_paths.clone();
+                    let menu_focus_handle = menu_focus_handle.clone();
                     ContextMenu::build(_window, cx, move |mut menu, _window, _cx| {
+                        menu = menu.context(menu_focus_handle.clone());
                         menu = menu.entry("Rename Title", None, {
                             let sidebar = sidebar.clone();
                             let rename_title = rename_title.clone();
@@ -6946,6 +6985,19 @@ impl Sidebar {
                                         );
                                     })
                                     .ok();
+                            }
+                        });
+
+                        menu = menu.entry("Copy Thread ID", Some(Box::new(CopyThreadId)), {
+                            let copy_id = copy_id.clone();
+                            let sidebar = sidebar.clone();
+                            move |_window, cx| {
+                                let workspace = sidebar
+                                    .read_with(cx, |sidebar, cx| sidebar.active_workspace(cx))
+                                    .ok()
+                                    .flatten()
+                                    .map(|workspace| workspace.downgrade());
+                                copy_thread_id_to_clipboard(copy_id.clone(), workspace, cx);
                             }
                         });
 
@@ -8503,6 +8555,7 @@ impl Render for Sidebar {
             .on_action(cx.listener(Self::archive_selected_thread))
             .on_action(cx.listener(Self::rename_selected_thread))
             .on_action(cx.listener(Self::fork_selected_thread))
+            .on_action(cx.listener(Self::copy_thread_id))
             .on_action(cx.listener(Self::new_thread_in_group))
             .on_action(cx.listener(Self::new_terminal_thread))
             .on_action(cx.listener(Self::toggle_archive))

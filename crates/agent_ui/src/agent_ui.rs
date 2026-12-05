@@ -49,8 +49,8 @@ use editor::{Editor, scroll::Autoscroll};
 use feature_flags::FeatureFlagAppExt as _;
 use fs::Fs;
 use gpui::{
-    Action, App, Context, Entity, ImageSource, ReadGlobal as _, Resource, SharedString, SharedUri,
-    TaskExt, Window, actions,
+    Action, App, ClipboardItem, Context, Entity, ImageSource, ReadGlobal as _, Resource,
+    SharedString, SharedUri, TaskExt, WeakEntity, Window, actions,
 };
 use language::{
     LanguageRegistry,
@@ -79,7 +79,7 @@ pub use crate::agent_panel::{
 use crate::agent_registry_ui::AgentRegistryPage;
 pub use crate::inline_assistant::InlineAssistant;
 pub use crate::message_editor::MessageEditorEvent;
-pub use crate::thread_metadata_store::ThreadId;
+pub use crate::thread_metadata_store::{ThreadId, copyable_thread_id};
 pub use agent_diff::{AgentDiffPane, AgentDiffToolbar};
 pub use conversation_view::open_markdown_in_workspace;
 pub use conversation_view::{ConversationView, StateChange};
@@ -93,6 +93,33 @@ pub use thread_import::{
 };
 pub use zed_actions::agent::CycleFavoriteModels;
 pub use zed_actions::{CreateWorktree, NewWorktreeBranchTarget, SwitchWorktree};
+
+pub fn copy_thread_id_to_clipboard(
+    thread_id: impl Into<String>,
+    workspace: Option<WeakEntity<Workspace>>,
+    cx: &mut App,
+) {
+    let thread_id = thread_id.into();
+    cx.write_to_clipboard(ClipboardItem::new_string(thread_id.clone()));
+    let Some(workspace) = workspace else {
+        return;
+    };
+    cx.defer(move |cx| {
+        if let Some(workspace) = workspace.upgrade() {
+            workspace.update(cx, |workspace, cx| {
+                struct ThreadIdCopiedToast;
+                workspace.show_toast(
+                    workspace::Toast::new(
+                        workspace::notifications::NotificationId::unique::<ThreadIdCopiedToast>(),
+                        format!("Copied thread ID: {thread_id}"),
+                    )
+                    .autohide(),
+                    cx,
+                );
+            });
+        }
+    });
+}
 
 pub(crate) fn resolve_agent_image(
     dest_url: &str,
@@ -321,6 +348,8 @@ actions!(
         OpenActiveThreadAsMarkdown,
         /// Opens the agent diff view to review changes.
         OpenAgentDiff,
+        /// Copies the thread ID of the focused or selected thread to the clipboard.
+        CopyThreadId,
         /// Copies the current thread to the clipboard as JSON for debugging.
         CopyThreadToClipboard,
         /// Loads a thread from the clipboard JSON for debugging.

@@ -50,13 +50,15 @@ use crate::{
     NewNativeAgentThreadFromSummary,
 };
 use crate::{
-    AgentDiffPane, ConversationView, CopyThreadToClipboard, Follow, LoadThreadFromClipboard,
-    NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown, OpenAgentDiff, RenameSelectedThread,
-    ResetFastModeWarnings, ResetTrialEndUpsell, ResetTrialUpsell, ShowAllSidebarThreadMetadata,
-    ShowThreadMetadata, ToggleNewThreadMenu, ToggleOptionsMenu,
+    AgentDiffPane, ConversationView, CopyThreadId, CopyThreadToClipboard, Follow,
+    LoadThreadFromClipboard, NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown,
+    OpenAgentDiff, RenameSelectedThread, ResetFastModeWarnings, ResetTrialEndUpsell,
+    ResetTrialUpsell, ShowAllSidebarThreadMetadata, ShowThreadMetadata, ToggleNewThreadMenu,
+    ToggleOptionsMenu,
     conversation_view::{
         AcpThreadViewEvent, RootThreadUpdated, ThreadView, reset_fast_mode_warnings,
     },
+    copy_thread_id_to_clipboard, copyable_thread_id,
     ui::EndTrialUpsell,
 };
 use agent_settings::AgentSettings;
@@ -601,6 +603,13 @@ pub fn init(cx: &mut App) {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                         panel.update(cx, |panel, cx| {
                             panel.reset_agent_zoom(window, cx);
+                        });
+                    }
+                })
+                .register_action(|workspace, _: &CopyThreadId, _window, cx| {
+                    if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                        panel.update(cx, |panel, cx| {
+                            panel.copy_active_thread_id(cx);
                         });
                     }
                 })
@@ -3467,6 +3476,36 @@ impl AgentPanel {
         }
     }
 
+    pub fn active_copyable_thread_id(&self, cx: &App) -> Option<String> {
+        match &self.base_view {
+            BaseView::AgentThread { conversation_view } => {
+                let view = conversation_view.read(cx);
+                let session_id = view
+                    .root_thread(cx)
+                    .map(|thread| thread.read(cx).session_id().clone())
+                    .or_else(|| view.root_session_id.clone())
+                    .or_else(|| {
+                        ThreadMetadataStore::try_global(cx).and_then(|store| {
+                            store
+                                .read(cx)
+                                .entry(view.thread_id)
+                                .and_then(|meta| meta.session_id.clone())
+                        })
+                    });
+                Some(copyable_thread_id(view.thread_id, session_id.as_ref()))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn copy_active_thread_id(&self, cx: &mut App) {
+        let Some(thread_id) = self.active_copyable_thread_id(cx) else {
+            Self::show_deferred_toast(&self.workspace, "No active thread to copy ID from", cx);
+            return;
+        };
+        copy_thread_id_to_clipboard(thread_id, Some(self.workspace.clone()), cx);
+    }
+
     /// Drops a thread — retained or the active ephemeral draft — from
     /// the panel and deletes its metadata row. Used by the sidebar when
     /// the user dismisses a parked draft.
@@ -5841,6 +5880,8 @@ impl AgentPanel {
                                     });
                                 }
 
+                                menu = menu.action("Copy Thread ID", Box::new(CopyThreadId));
+
                                 menu = menu.separator();
                             }
                         }
@@ -6751,6 +6792,9 @@ impl Render for AgentPanel {
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_configuration(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyThreadId, _window, cx| {
+                this.copy_active_thread_id(cx);
             }))
             .on_action(cx.listener(Self::open_active_thread_as_markdown))
             .on_action(cx.listener(Self::manage_skills))
@@ -16991,5 +17035,20 @@ mod tests {
                 &session_id
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_copy_thread_id_copies_active_thread_session_id(cx: &mut TestAppContext) {
+        let (panel, _fake_provider, mut cx) = open_draft(cx).await;
+        let cx = &mut cx;
+
+        let (_, session_id, _) = active_draft_state(&panel, cx);
+        cx.dispatch_action(CopyThreadId);
+        cx.run_until_parked();
+
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(session_id.0.to_string())
+        );
     }
 }

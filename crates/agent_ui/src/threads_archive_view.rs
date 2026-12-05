@@ -7,7 +7,9 @@ use crate::agent_connection_store::AgentConnectionStore;
 use crate::thread_metadata_store::{
     ThreadId, ThreadMetadata, ThreadMetadataStore, worktree_info_from_thread_paths,
 };
-use crate::{Agent, ArchiveSelectedThread, RemoveSelectedThread};
+use crate::{
+    Agent, ArchiveSelectedThread, CopyThreadId, RemoveSelectedThread, copy_thread_id_to_clipboard,
+};
 
 use agent::ThreadStore;
 use agent_client_protocol::v2::schema as acp;
@@ -33,8 +35,8 @@ use project::{AgentId, AgentServerStore};
 use settings::Settings as _;
 use theme::ActiveTheme;
 use ui::{
-    AgentThreadStatus, Divider, KeyBinding, ListItem, ListItemSpacing, ListSubHeader, ScrollAxes,
-    Scrollbars, Tab, ThreadItem, Tooltip, WithScrollbar, prelude::*,
+    AgentThreadStatus, ContextMenu, Divider, KeyBinding, ListItem, ListItemSpacing, ListSubHeader,
+    ScrollAxes, Scrollbars, Tab, ThreadItem, Tooltip, WithScrollbar, prelude::*, right_click_menu,
     utils::platform_title_bar_height,
 };
 use util::ResultExt;
@@ -419,6 +421,26 @@ impl ThreadsArchiveView {
         ThreadMetadataStore::global(cx).update(cx, |store, cx| store.archive(thread_id, None, cx));
     }
 
+    pub fn selected_copyable_thread_id(&self) -> Option<String> {
+        let ix = self.selection?;
+        let ArchiveListItem::Entry { thread, .. } = self.items.get(ix)? else {
+            return None;
+        };
+        Some(thread.copyable_id())
+    }
+
+    fn copy_selected_thread_id(
+        &mut self,
+        _: &CopyThreadId,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thread_id) = self.selected_copyable_thread_id() else {
+            return;
+        };
+        copy_thread_id_to_clipboard(thread_id, Some(self.workspace.clone()), cx);
+    }
+
     fn archive_selected_thread(
         &mut self,
         _: &ArchiveSelectedThread,
@@ -687,26 +709,28 @@ impl ThreadsArchiveView {
                         }
                     }));
 
-                if is_restoring {
-                    base.status(AgentThreadStatus::Running)
-                        .action_slot(
-                            IconButton::new("cancel-restore", IconName::Close)
-                                .hover_background(button_hover_bg)
-                                .icon_size(IconSize::Small)
-                                .icon_color(Color::Muted)
-                                .tooltip(Tooltip::text("Cancel Restore"))
-                                .on_click({
-                                    let thread_id = thread.thread_id;
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.clear_restoring(&thread_id, cx);
-                                        cx.emit(ThreadsArchiveViewEvent::CancelRestore {
-                                            thread_id,
-                                        });
-                                        cx.stop_propagation();
-                                    })
-                                }),
-                        )
-                        .into_any_element()
+                let copy_id = thread.copyable_id();
+                let workspace = self.workspace.clone();
+                let menu_focus_handle = self.focus_handle.clone();
+                let context_menu_id =
+                    SharedString::from(format!("archive-thread-context-menu-{ix}"));
+
+                let thread_item = if is_restoring {
+                    base.status(AgentThreadStatus::Running).action_slot(
+                        IconButton::new("cancel-restore", IconName::Close)
+                            .hover_background(button_hover_bg)
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Muted)
+                            .tooltip(Tooltip::text("Cancel Restore"))
+                            .on_click({
+                                let thread_id = thread.thread_id;
+                                cx.listener(move |this, _, _, cx| {
+                                    this.clear_restoring(&thread_id, cx);
+                                    cx.emit(ThreadsArchiveViewEvent::CancelRestore { thread_id });
+                                    cx.stop_propagation();
+                                })
+                            }),
+                    )
                 } else if is_archived {
                     base.action_slot(
                         IconButton::new("delete-thread", IconName::Trash)
@@ -745,7 +769,6 @@ impl ThreadsArchiveView {
                             this.unarchive_thread(thread.clone(), window, cx);
                         })
                     })
-                    .into_any_element()
                 } else {
                     base.action_slot(
                         IconButton::new("archive-thread", IconName::Archive)
@@ -781,8 +804,29 @@ impl ThreadsArchiveView {
                             this.unarchive_thread(thread.clone(), window, cx);
                         })
                     })
+                };
+
+                right_click_menu(context_menu_id)
+                    .trigger(move |_, _, _| thread_item)
+                    .menu(move |window, cx| {
+                        let copy_id = copy_id.clone();
+                        let workspace = workspace.clone();
+                        let menu_focus_handle = menu_focus_handle.clone();
+                        ContextMenu::build(window, cx, move |menu, _window, _cx| {
+                            menu.context(menu_focus_handle.clone()).entry(
+                                "Copy Thread ID",
+                                Some(Box::new(CopyThreadId)),
+                                move |_window, cx| {
+                                    copy_thread_id_to_clipboard(
+                                        copy_id.clone(),
+                                        Some(workspace.clone()),
+                                        cx,
+                                    );
+                                },
+                            )
+                        })
+                    })
                     .into_any_element()
-                }
             }
         }
     }
@@ -1114,6 +1158,7 @@ impl Render for ThreadsArchiveView {
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::remove_selected_thread))
             .on_action(cx.listener(Self::archive_selected_thread))
+            .on_action(cx.listener(Self::copy_selected_thread_id))
             .size_full()
             .child(self.render_header(window, cx))
             .when(!has_query, |this| this.child(self.render_toolbar(cx)))

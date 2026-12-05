@@ -7632,6 +7632,64 @@ async fn test_rename_selected_thread_action_renames_selected_thread(cx: &mut Tes
 }
 
 #[gpui::test]
+async fn test_copy_thread_id_action_copies_selected_or_active_thread_id(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let connection = StubAgentConnection::new();
+    connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+        acp_v1::ContentChunk::new("Hi there!".into()),
+    )]);
+    open_thread_with_connection(&panel, connection, cx);
+    send_message(&panel, cx);
+
+    let active_session = active_session_id(&panel, cx);
+    save_test_thread_metadata(&active_session, &project, cx).await;
+    save_named_thread_metadata("other-thread-session", "Other Thread", &project, cx).await;
+    cx.run_until_parked();
+
+    let other_entry_ix = sidebar.read_with(cx, |sidebar, _cx| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .position(|entry| match entry {
+                ListEntry::Thread(thread) => {
+                    thread.metadata.session_id.as_ref().map(|id| id.0.as_ref())
+                        == Some("other-thread-session")
+                }
+                ListEntry::ProjectHeader { .. } | ListEntry::Terminal(_) => false,
+            })
+            .expect("sidebar should have the other thread entry")
+    });
+
+    focus_sidebar(&sidebar, cx);
+    sidebar.update_in(cx, |sidebar, _window, _cx| {
+        sidebar.selection = Some(other_entry_ix);
+    });
+    cx.dispatch_action(CopyThreadId);
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("other-thread-session".to_string())
+    );
+
+    sidebar.update_in(cx, |sidebar, _window, _cx| {
+        sidebar.selection = None;
+    });
+    cx.dispatch_action(CopyThreadId);
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(active_session.0.to_string())
+    );
+}
+
+#[gpui::test]
 async fn test_rename_selected_thread_action_renames_terminal(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     let (multi_workspace, cx) =
