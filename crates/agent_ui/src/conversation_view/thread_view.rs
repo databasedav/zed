@@ -165,6 +165,19 @@ struct MarkdownSourceEditor {
     _subscriptions: Vec<Subscription>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PaintedEntryEditorLayout {
+    editor_scroll_y: Pixels,
+    item_top_scroll_y: Pixels,
+    item_bottom_scroll_y: Pixels,
+}
+
+fn current_list_scroll_top(list_state: &ListState) -> Pixels {
+    let scroll_top = -list_state.scroll_px_offset_for_scrollbar().y;
+    let max_scroll = list_state.max_offset_for_scrollbar().y;
+    scroll_top.min(max_scroll).max(px(0.))
+}
+
 fn closest_entry_not_below_viewport(
     entry_indices: &[usize],
     mut item_is_below_viewport: impl FnMut(usize) -> Option<bool>,
@@ -828,6 +841,8 @@ pub struct ThreadView {
     collapsed_sandbox_authorization_details: HashSet<acp_v2::ToolCallId>,
     collapsed_sandbox_network_details: HashSet<acp_v2::ToolCallId>,
     markdown_source_editors: HashMap<usize, MarkdownSourceEditor>,
+    painted_entry_editor_layouts:
+        HashMap<usize, std::rc::Rc<Cell<Option<PaintedEntryEditorLayout>>>>,
     last_markdown_context_menu_capture_id: Cell<u64>,
     /// Sandbox escalation prompts whose "surprising Unicode" warning the user
     /// has explicitly acknowledged. Until a prompt's tool call is in this set,
@@ -1442,6 +1457,8 @@ impl ThreadView {
                                 });
                         this.markdown_source_editors
                             .retain(|entry_index, _| *entry_index < range.start);
+                        this.painted_entry_editor_layouts
+                            .retain(|entry_index, _| *entry_index < range.start);
                         if focused_source_was_removed {
                             this.message_editor.focus_handle(cx).focus(window, cx);
                         }
@@ -1596,6 +1613,7 @@ impl ThreadView {
             thread_feedback: Default::default(),
             expanded_tool_call_raw_inputs: HashSet::default(),
             markdown_source_editors: HashMap::default(),
+            painted_entry_editor_layouts: HashMap::default(),
             last_markdown_context_menu_capture_id: Cell::new(0),
             collapsed_sandbox_authorization_details: HashSet::default(),
             collapsed_sandbox_network_details: HashSet::default(),
@@ -2220,6 +2238,9 @@ impl ThreadView {
             ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::LocalCommandInvoked(_)) => {}
             ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::Edited) => {}
             ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::InputAttempted { .. }) => {}
+            ViewEvent::MessageEditorSelectionChanged(editor) => {
+                self.scroll_list_to_reveal_editor_cursor(event.entry_index, editor, window, cx);
+            }
             ViewEvent::OpenDiffLocation {
                 path,
                 position,
@@ -11675,59 +11696,95 @@ impl ThreadView {
                     let selected = this.selected_transcript_entry == Some(index)
                         && this.focus_handle.is_focused(window);
                     let rendered = this.render_entry(index, entries.len(), entry, window, cx);
-                    let rendered =
-                        v_flex()
-                            .relative()
-                            .w_full()
-                            .child(rendered)
-                            .when(selected, |container| {
-                                let border_color = cx.theme().colors().border_focused;
-                                #[cfg(test)]
-                                let recorded_bounds =
-                                    this.last_painted_selection_outline_bounds.clone();
+                    let rendered = v_flex()
+                        .relative()
+                        .w_full()
+                        .child(rendered)
+                        .when_some(
+                            this.embedded_entry_editor(index, cx),
+                            |container, editor| {
+                                let layout_cell = this
+                                    .painted_entry_editor_layouts
+                                    .entry(index)
+                                    .or_default()
+                                    .clone();
+                                let list_state = this.list_state.clone();
                                 container.child(
-                                    div()
-                                        .debug_selector(|| {
-                                            "transcript-selection-outline".to_string()
-                                        })
-                                        .absolute()
-                                        .inset_0()
-                                        .child(
-                                            gpui::canvas(
-                                                |_, _, _| {},
-                                                move |bounds, _, window, _cx| {
-                                                    let Some(visible_bounds) =
-                                                        clamped_transcript_selection_outline_bounds(
-                                                            bounds,
-                                                            window.content_mask().bounds,
-                                                        )
-                                                    else {
-                                                        return;
-                                                    };
-                                                    #[cfg(test)]
-                                                    recorded_bounds.set(Some(visible_bounds));
-                                                    let radius =
-                                                        rems(0.375).to_pixels(window.rem_size());
-                                                    let corner_radii = gpui::Corners::all(radius)
-                                                        .clamp_radii_for_quad_size(
-                                                            visible_bounds.size,
-                                                        );
-                                                    let mut background = border_color;
-                                                    background.a = 0.;
-                                                    window.paint_quad(gpui::quad(
-                                                        visible_bounds,
-                                                        corner_radii,
-                                                        background,
-                                                        gpui::Edges::all(px(1.)),
-                                                        border_color,
-                                                        gpui::BorderStyle::Solid,
+                                    div().absolute().inset_0().child(
+                                        gpui::canvas(
+                                            |_, _, _| {},
+                                            move |item_bounds, _, _window, cx| {
+                                                let viewport = list_state.viewport_bounds();
+                                                let painted_scroll_top =
+                                                    current_list_scroll_top(&list_state);
+                                                if let Some(editor_bounds) =
+                                                    editor.read(cx).last_bounds()
+                                                {
+                                                    layout_cell.set(Some(
+                                                        PaintedEntryEditorLayout {
+                                                            editor_scroll_y: painted_scroll_top
+                                                                + (editor_bounds.origin.y
+                                                                    - viewport.origin.y),
+                                                            item_top_scroll_y: painted_scroll_top
+                                                                + (item_bounds.origin.y
+                                                                    - viewport.origin.y),
+                                                            item_bottom_scroll_y: painted_scroll_top
+                                                                + (item_bounds.bottom()
+                                                                    - viewport.origin.y),
+                                                        },
                                                     ));
-                                                },
-                                            )
-                                            .size_full(),
-                                        ),
+                                                }
+                                            },
+                                        )
+                                        .size_full(),
+                                    ),
                                 )
-                            });
+                            },
+                        )
+                        .when(selected, |container| {
+                            let border_color = cx.theme().colors().border_focused;
+                            #[cfg(test)]
+                            let recorded_bounds =
+                                this.last_painted_selection_outline_bounds.clone();
+                            container.child(
+                                div()
+                                    .debug_selector(|| "transcript-selection-outline".to_string())
+                                    .absolute()
+                                    .inset_0()
+                                    .child(
+                                        gpui::canvas(
+                                            |_, _, _| {},
+                                            move |bounds, _, window, _cx| {
+                                                let Some(visible_bounds) =
+                                                    clamped_transcript_selection_outline_bounds(
+                                                        bounds,
+                                                        window.content_mask().bounds,
+                                                    )
+                                                else {
+                                                    return;
+                                                };
+                                                #[cfg(test)]
+                                                recorded_bounds.set(Some(visible_bounds));
+                                                let radius =
+                                                    rems(0.375).to_pixels(window.rem_size());
+                                                let corner_radii = gpui::Corners::all(radius)
+                                                    .clamp_radii_for_quad_size(visible_bounds.size);
+                                                let mut background = border_color;
+                                                background.a = 0.;
+                                                window.paint_quad(gpui::quad(
+                                                    visible_bounds,
+                                                    corner_radii,
+                                                    background,
+                                                    gpui::Edges::all(px(1.)),
+                                                    border_color,
+                                                    gpui::BorderStyle::Solid,
+                                                ));
+                                            },
+                                        )
+                                        .size_full(),
+                                    ),
+                            )
+                        });
                     centered_container(rendered.into_any_element()).into_any_element()
                 } else if this.generating_indicator_in_list {
                     let confirmation = this.thread.read(cx).is_waiting_for_confirmation()
@@ -13312,6 +13369,7 @@ impl ThreadView {
             }
             AgentThreadEntry::AssistantMessage(_) => {
                 if let Some(source) = self.markdown_source_editors.remove(&entry_index) {
+                    self.painted_entry_editor_layouts.remove(&entry_index);
                     if source.editor.focus_handle(cx).contains_focused(window, cx) {
                         self.focus_handle.focus(window, cx);
                     }
@@ -14324,6 +14382,7 @@ impl ThreadView {
         let Some(source) = self.markdown_source_editors.remove(&entry_index) else {
             return false;
         };
+        self.painted_entry_editor_layouts.remove(&entry_index);
         if source.editor.focus_handle(cx).contains_focused(window, cx) {
             self.message_editor.focus_handle(cx).focus(window, cx);
         }
@@ -14431,18 +14490,142 @@ impl ThreadView {
             .detach_and_log_err(cx);
         }
 
+        let editor_subscription = cx.subscribe_in(
+            &editor,
+            window,
+            move |this, editor, event: &EditorEvent, window, cx| {
+                if matches!(event, EditorEvent::SelectionsChanged { local: true }) {
+                    this.scroll_list_to_reveal_editor_cursor(entry_index, &editor, window, cx);
+                }
+            },
+        );
+        let editor_observer = cx.observe_in(&editor, window, move |this, editor, window, cx| {
+            if editor.read(cx).has_autoscroll_request() {
+                this.scroll_list_to_reveal_editor_cursor(entry_index, &editor, window, cx);
+            }
+        });
+
         self.markdown_source_editors.insert(
             entry_index,
             MarkdownSourceEditor {
                 buffer,
                 editor,
                 observed_markdown: HashSet::default(),
-                _subscriptions: Vec::new(),
+                _subscriptions: vec![editor_subscription, editor_observer],
             },
         );
         self.observe_markdown_source_entities(entry_index, markdown_entities, window, cx);
         cx.notify();
         true
+    }
+
+    fn embedded_entry_editor(&self, entry_index: usize, cx: &App) -> Option<Entity<Editor>> {
+        if let Some(source) = self.markdown_source_editors.get(&entry_index) {
+            return Some(source.editor.clone());
+        }
+        self.entry_view_state
+            .read(cx)
+            .entry(entry_index)
+            .and_then(|entry| entry.message_editor())
+            .map(|message_editor| message_editor.read(cx).editor().clone())
+    }
+
+    fn scroll_list_to_reveal_editor_cursor(
+        &mut self,
+        entry_index: usize,
+        editor: &Entity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !editor.focus_handle(cx).is_focused(window) {
+            return;
+        }
+
+        let Some(layout) = self
+            .painted_entry_editor_layouts
+            .get(&entry_index)
+            .and_then(|cell| cell.get())
+        else {
+            self.list_state.scroll_to_reveal_item(entry_index);
+            cx.notify();
+            return;
+        };
+
+        let viewport = self.list_state.viewport_bounds();
+        let viewport_height = viewport.size.height;
+        if viewport_height <= px(0.) {
+            return;
+        }
+
+        let (cursor_row, max_row, line_height, has_autoscroll) = editor.update(cx, |editor, cx| {
+            let display_snapshot = editor.display_snapshot(cx);
+            let cursor_row = editor
+                .selections
+                .newest_display(&display_snapshot)
+                .head()
+                .row();
+            let max_row = display_snapshot.max_point().row();
+            let line_height = editor
+                .style(cx)
+                .text
+                .line_height_in_pixels(window.rem_size());
+            let has_autoscroll = editor.has_autoscroll_request();
+            (cursor_row, max_row, line_height, has_autoscroll)
+        });
+        if line_height <= px(0.) {
+            return;
+        }
+
+        let cursor_top_scroll_y = layout.editor_scroll_y + line_height * cursor_row.0 as f32;
+        let cursor_bottom_scroll_y = cursor_top_scroll_y + line_height;
+        let current_scroll_top = current_list_scroll_top(&self.list_state);
+        let max_scroll = self.list_state.max_offset_for_scrollbar().y;
+
+        let scroll_margin = if has_autoscroll {
+            (line_height * 2.0).min(((viewport_height - line_height) * 0.25).max(px(0.)))
+        } else {
+            px(0.)
+        };
+
+        let cursor_top_in_viewport = cursor_top_scroll_y - current_scroll_top;
+        let cursor_bottom_in_viewport = cursor_bottom_scroll_y - current_scroll_top;
+
+        let target_scroll_top = if cursor_top_in_viewport < scroll_margin {
+            let desired_top = if cursor_row.0 == 0 && has_autoscroll {
+                layout.item_top_scroll_y
+            } else {
+                (cursor_top_scroll_y - scroll_margin).max(layout.item_top_scroll_y)
+            };
+            Some(desired_top.clamp(px(0.), max_scroll))
+        } else if cursor_bottom_in_viewport > viewport_height - scroll_margin {
+            let item_bottom_scroll_y = layout.item_bottom_scroll_y.max(cursor_bottom_scroll_y);
+            let desired_bottom = if cursor_row == max_row && has_autoscroll {
+                item_bottom_scroll_y
+            } else {
+                (cursor_bottom_scroll_y + scroll_margin).min(item_bottom_scroll_y)
+            };
+            Some((desired_bottom - viewport_height).clamp(px(0.), max_scroll))
+        } else {
+            None
+        };
+
+        let Some(target_scroll_top) = target_scroll_top else {
+            return;
+        };
+        if (target_scroll_top - current_scroll_top).abs() < px(0.5) {
+            return;
+        }
+
+        if target_scroll_top >= layout.item_top_scroll_y && target_scroll_top < max_scroll {
+            self.list_state.scroll_to(ListOffset {
+                item_ix: entry_index,
+                offset_in_item: (target_scroll_top - layout.item_top_scroll_y).max(px(0.)),
+            });
+        } else {
+            self.list_state
+                .set_offset_from_scrollbar(gpui::point(px(0.), -target_scroll_top));
+        }
+        cx.notify();
     }
 
     fn sync_markdown_source_editor(

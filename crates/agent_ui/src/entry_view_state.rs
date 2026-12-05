@@ -392,6 +392,25 @@ impl EntryViewState {
                         })
                     })
                     .detach();
+                    let inner_editor = message_editor.read(cx).editor().clone();
+                    cx.subscribe(&inner_editor, move |_, editor, event: &EditorEvent, cx| {
+                        if matches!(event, EditorEvent::SelectionsChanged { local: true }) {
+                            cx.emit(EntryViewEvent {
+                                entry_index: index,
+                                view_event: ViewEvent::MessageEditorSelectionChanged(editor),
+                            });
+                        }
+                    })
+                    .detach();
+                    cx.observe(&inner_editor, move |_, editor, cx| {
+                        if editor.read(cx).has_autoscroll_request() {
+                            cx.emit(EntryViewEvent {
+                                entry_index: index,
+                                view_event: ViewEvent::MessageEditorSelectionChanged(editor),
+                            });
+                        }
+                    })
+                    .detach();
                     let mut agent_message_markdown = None;
                     sync_optional_markdown(
                         &mut agent_message_markdown,
@@ -717,6 +736,7 @@ pub enum ViewEvent {
     NewTerminal(acp_v2::ToolCallId),
     TerminalMovedToBackground(acp_v2::ToolCallId),
     MessageEditorEvent(Entity<MessageEditor>, MessageEditorEvent),
+    MessageEditorSelectionChanged(Entity<Editor>),
     OpenDiffLocation {
         path: String,
         position: Point,

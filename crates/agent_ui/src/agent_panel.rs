@@ -10153,6 +10153,132 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_markdown_source_editor_cursor_navigation_scrolls_thread_list(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        cx.update(|_, cx| {
+            vim::init(cx);
+            for (asset, source) in [
+                (
+                    "keymaps/default-linux.json",
+                    settings::KeybindSource::Default,
+                ),
+                ("keymaps/vim.json", settings::KeybindSource::Vim),
+            ] {
+                let mut bindings =
+                    settings::KeymapFile::load_asset_allow_partial_failure(asset, cx)
+                        .expect("keymap should load");
+                for binding in &mut bindings {
+                    binding.set_meta(source.meta());
+                }
+                cx.bind_keys(bindings);
+            }
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.helix_mode = Some(true);
+                });
+            });
+        });
+
+        let connection = StubAgentConnection::new();
+        let long_response = (1..=120)
+            .map(|line| format!("Line {line}: markdown source scroll verification"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new(long_response.into()),
+        )]);
+        open_thread_with_connection(&panel, connection, &mut cx);
+        send_message(&panel, &mut cx);
+
+        let thread_view = panel.read_with(&cx, |panel, cx| panel.active_thread_view(cx).unwrap());
+        thread_view.update_in(&mut cx, |thread_view, window, cx| {
+            thread_view.toggle_markdown_source_for_tests(1, window, cx);
+        });
+        cx.run_until_parked();
+
+        let markdown_source_editor = thread_view.read_with(&cx, |thread_view, _cx| {
+            thread_view.markdown_source_editor_for_tests(1).unwrap()
+        });
+        cx.update(|window, cx| {
+            markdown_source_editor.focus_handle(cx).focus(window, cx);
+        });
+        cx.run_until_parked();
+
+        let scroll_top = |thread_view: &Entity<ThreadView>, cx: &VisualTestContext| {
+            thread_view.read_with(cx, |thread_view, _cx| {
+                let max_scroll = thread_view.list_state.max_offset_for_scrollbar().y;
+                (-thread_view.list_state.scroll_px_offset_for_scrollbar().y)
+                    .min(max_scroll)
+                    .max(px(0.))
+            })
+        };
+
+        let max_scroll = thread_view.read_with(&cx, |thread_view, _cx| {
+            thread_view.list_state.max_offset_for_scrollbar().y
+        });
+        assert!(
+            max_scroll > px(200.),
+            "expected tall markdown source editor to overflow list viewport, got max_scroll={max_scroll:?}"
+        );
+
+        // Starting at row 0 while scrolled to the bottom, moving down a line must scroll back up.
+        thread_view.update_in(&mut cx, |thread_view, _window, cx| {
+            thread_view.list_state.scroll_to_end();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(scroll_top(&thread_view, &cx) > max_scroll * 0.8);
+
+        cx.simulate_keystrokes("j");
+        cx.run_until_parked();
+
+        assert!(
+            scroll_top(&thread_view, &cx) < max_scroll * 0.2,
+            "expected j from offscreen row 0 to scroll list back up, got {:?}",
+            scroll_top(&thread_view, &cx)
+        );
+
+        // Jumping to the end with Helix `ge` must scroll back down to the bottom.
+        cx.simulate_keystrokes("g e");
+        cx.run_until_parked();
+
+        let bottom_scroll_top = scroll_top(&thread_view, &cx);
+        assert!(
+            bottom_scroll_top > max_scroll * 0.8,
+            "expected ge to scroll list near bottom, got {bottom_scroll_top:?} of {max_scroll:?}"
+        );
+
+        // Jumping back to the start from the last line with `gg` must scroll back up.
+        cx.simulate_keystrokes("g g");
+        cx.run_until_parked();
+
+        let top_scroll_top = scroll_top(&thread_view, &cx);
+        assert!(
+            top_scroll_top < bottom_scroll_top - px(100.),
+            "expected gg from last line to scroll list up, stayed at {top_scroll_top:?} (was {bottom_scroll_top:?})"
+        );
+        thread_view.read_with(&cx, |thread_view, _cx| {
+            let logical_top = thread_view.list_state.logical_scroll_top();
+            assert!(
+                logical_top.item_ix <= 1 && logical_top.offset_in_item <= px(1.),
+                "expected top of markdown source entry to be visible, got {logical_top:?}"
+            );
+        });
+
+        // Jumping back to the end again must scroll down to the bottom.
+        cx.simulate_keystrokes("g e");
+        cx.run_until_parked();
+
+        let returned_bottom_scroll_top = scroll_top(&thread_view, &cx);
+        assert!(
+            returned_bottom_scroll_top > max_scroll * 0.8,
+            "expected ge to scroll list back near bottom, got {returned_bottom_scroll_top:?} of {max_scroll:?}"
+        );
+    }
+
+    #[gpui::test]
     async fn test_toggle_input_output_focus_uses_active_message_editor(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_visible_panel(cx).await;
         cx.update(|_, cx| {
