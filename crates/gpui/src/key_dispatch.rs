@@ -2393,4 +2393,372 @@ mod tests {
         dispatch_up(cx, "tab");
         assert_eq!(*actions.borrow(), vec!["primary"]);
     }
+
+    #[crate::test]
+    fn test_held_key_modifier_repeat_transitions(cx: &mut crate::TestAppContext) {
+        use crate::{InteractiveElement, KeyUpEvent, ParentElement, div};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        actions!(
+            held_key_repeat_test,
+            [
+                NextEntry,
+                PrevEntry,
+                NextChat,
+                PrevChat,
+                StandaloneShift,
+                BoundOtherKey
+            ]
+        );
+
+        struct HeldKeyRepeatView {
+            focus_handle: FocusHandle,
+            secondary_focus_handle: FocusHandle,
+            actions: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for HeldKeyRepeatView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let actions_next_entry = self.actions.clone();
+                let actions_prev_entry = self.actions.clone();
+                let actions_next_chat = self.actions.clone();
+                let actions_prev_chat = self.actions.clone();
+                let actions_shift = self.actions.clone();
+                let actions_other = self.actions.clone();
+                div()
+                    .child(
+                        div()
+                            .track_focus(&self.focus_handle)
+                            .key_context("ChatThread")
+                            .on_action(move |_: &NextEntry, _, _| {
+                                actions_next_entry.borrow_mut().push("next-entry");
+                            })
+                            .on_action(move |_: &PrevEntry, _, _| {
+                                actions_prev_entry.borrow_mut().push("prev-entry");
+                            })
+                            .on_action(move |_: &NextChat, _, _| {
+                                actions_next_chat.borrow_mut().push("next-chat");
+                            })
+                            .on_action(move |_: &PrevChat, _, _| {
+                                actions_prev_chat.borrow_mut().push("prev-chat");
+                            })
+                            .on_action(move |_: &StandaloneShift, _, _| {
+                                actions_shift.borrow_mut().push("standalone-shift");
+                            })
+                            .on_action(move |_: &BoundOtherKey, _, _| {
+                                actions_other.borrow_mut().push("other");
+                            }),
+                    )
+                    .child(
+                        div()
+                            .track_focus(&self.secondary_focus_handle)
+                            .key_context("OtherPanel"),
+                    )
+            }
+        }
+
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("tab", NextEntry, Some("ChatThread")),
+                KeyBinding::new("shift-tab", PrevEntry, Some("ChatThread")),
+                KeyBinding::new("tab", NextChat, Some("ChatThread && held_key_j")),
+                KeyBinding::new("shift-tab", PrevChat, Some("ChatThread && held_key_j")),
+                KeyBinding::new("shift", StandaloneShift, Some("ChatThread")),
+                KeyBinding::new("x", BoundOtherKey, Some("ChatThread")),
+            ]);
+        });
+
+        let (view, cx) = cx.add_window_view(|_, cx| HeldKeyRepeatView {
+            focus_handle: cx.focus_handle(),
+            secondary_focus_handle: cx.focus_handle(),
+            actions: Rc::new(RefCell::new(Vec::new())),
+        });
+        let (focus_handle, secondary_focus_handle, actions) = view.read_with(cx, |view, _| {
+            (
+                view.focus_handle.clone(),
+                view.secondary_focus_handle.clone(),
+                view.actions.clone(),
+            )
+        });
+        cx.update(|window, cx| {
+            window.focus(&focus_handle, cx);
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        });
+
+        fn dispatch_down(cx: &mut crate::VisualTestContext, key: &'static str, is_held: bool) {
+            let keystroke = Keystroke::parse(key).unwrap();
+            cx.update(move |window, cx| {
+                window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke,
+                        is_held,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+            });
+        }
+        fn dispatch_up(cx: &mut crate::VisualTestContext, key: &'static str) {
+            let keystroke = Keystroke::parse(key).unwrap();
+            cx.update(move |window, cx| {
+                window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            });
+        }
+        fn dispatch_modifiers(cx: &mut crate::VisualTestContext, modifiers: Modifiers) {
+            cx.update(move |window, cx| {
+                window.dispatch_event(
+                    PlatformInput::ModifiersChanged(crate::ModifiersChangedEvent {
+                        modifiers,
+                        capslock: crate::Capslock::default(),
+                    }),
+                    cx,
+                );
+            });
+        }
+
+        // 1. Hold `tab` (initial + 2 OS repeats at 30ms cadence), then add `j` mid-hold:
+        //    must jump immediately to `next-chat` with zero 500ms pause and keep repeating at 30ms.
+        dispatch_down(cx, "tab", false);
+        cx.executor().advance_clock(Duration::from_millis(500));
+        dispatch_down(cx, "tab", true);
+        cx.executor().advance_clock(Duration::from_millis(30));
+        dispatch_down(cx, "tab", true);
+        assert_eq!(
+            *actions.borrow(),
+            vec!["next-entry", "next-entry", "next-entry"]
+        );
+        actions.borrow_mut().clear();
+
+        // Press `j` while `tab` is repeating -> immediate shift to `next-chat`, then 30ms cadence.
+        cx.executor().advance_clock(Duration::from_millis(10));
+        dispatch_down(cx, "j", false);
+        assert_eq!(*actions.borrow(), vec!["next-chat"]);
+
+        // OS repeats of `j` must be absorbed without disturbing the 30ms repeat cadence.
+        cx.executor().advance_clock(Duration::from_millis(30));
+        dispatch_down(cx, "j", true);
+        cx.executor().advance_clock(Duration::from_millis(30));
+        dispatch_down(cx, "j", true);
+        assert_eq!(
+            *actions.borrow(),
+            vec!["next-chat", "next-chat", "next-chat"]
+        );
+        actions.borrow_mut().clear();
+
+        // 2. Release `j` while `tab` is still held -> seamlessly downshifts to 1-by-1 `next-entry`
+        //    without stopping (even when the OS emits no further `tab` repeats).
+        dispatch_up(cx, "j");
+        cx.executor().advance_clock(Duration::from_millis(60));
+        assert_eq!(*actions.borrow(), vec!["next-entry", "next-entry"]);
+        actions.borrow_mut().clear();
+
+        // 3. Re-press `j` mid-hold -> immediately shifts back up to `next-chat`.
+        dispatch_down(cx, "j", false);
+        assert_eq!(*actions.borrow(), vec!["next-chat"]);
+        cx.executor().advance_clock(Duration::from_millis(30));
+        assert_eq!(*actions.borrow(), vec!["next-chat", "next-chat"]);
+        actions.borrow_mut().clear();
+
+        // 4. Toggle Shift mid-hold -> flips direction without triggering a standalone Shift tap,
+        //    and stale-modifier OS repeats of `j` do not clobber the live Shift state.
+        dispatch_modifiers(cx, Modifiers::shift());
+        dispatch_down(cx, "j", true);
+        cx.executor().advance_clock(Duration::from_millis(30));
+        assert_eq!(*actions.borrow(), vec!["prev-chat"]);
+        dispatch_up(cx, "j");
+        cx.executor().advance_clock(Duration::from_millis(30));
+        assert_eq!(*actions.borrow(), vec!["prev-chat", "prev-entry"]);
+        dispatch_modifiers(cx, Modifiers::none());
+        cx.executor().advance_clock(Duration::from_millis(30));
+        assert_eq!(
+            *actions.borrow(),
+            vec!["prev-chat", "prev-entry", "next-entry"]
+        );
+        actions.borrow_mut().clear();
+
+        // 5. Releasing `tab` while `j` is held stops repeating immediately; holding `j` alone does nothing.
+        dispatch_down(cx, "j", false);
+        actions.borrow_mut().clear();
+        dispatch_up(cx, "tab");
+        cx.executor().advance_clock(Duration::from_millis(200));
+        dispatch_down(cx, "j", true);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert!(actions.borrow().is_empty());
+        dispatch_up(cx, "j");
+
+        // 6. Quick `tab` -> `j` chord before initial repeat delay jumps once immediately without
+        //    overshooting, then starts repeating once the 500ms initial delay elapses.
+        dispatch_down(cx, "tab", false);
+        cx.executor().advance_clock(Duration::from_millis(50));
+        dispatch_down(cx, "j", false);
+        assert_eq!(*actions.borrow(), vec!["next-entry", "next-chat"]);
+        actions.borrow_mut().clear();
+        cx.executor().advance_clock(Duration::from_millis(300));
+        assert!(actions.borrow().is_empty());
+        cx.executor().advance_clock(Duration::from_millis(150));
+        assert_eq!(*actions.borrow(), vec!["next-chat"]);
+        dispatch_up(cx, "tab");
+        dispatch_up(cx, "j");
+        actions.borrow_mut().clear();
+
+        // 7a. Hold `j` first, then hold `tab` (OS repeats), then release `j` when OS stops repeating:
+        //     watchdog seamlessly resumes base `next-entry` repeats at the measured 30ms cadence.
+        dispatch_down(cx, "j", false);
+        dispatch_down(cx, "tab", false);
+        cx.executor().advance_clock(Duration::from_millis(500));
+        dispatch_down(cx, "tab", true);
+        cx.executor().advance_clock(Duration::from_millis(30));
+        dispatch_down(cx, "tab", true);
+        assert_eq!(
+            *actions.borrow(),
+            vec!["next-chat", "next-chat", "next-chat"]
+        );
+        actions.borrow_mut().clear();
+
+        dispatch_up(cx, "j");
+        cx.executor().advance_clock(Duration::from_millis(55));
+        assert_eq!(*actions.borrow(), vec!["next-entry"]);
+        cx.executor().advance_clock(Duration::from_millis(60));
+        assert_eq!(
+            *actions.borrow(),
+            vec!["next-entry", "next-entry", "next-entry"]
+        );
+        dispatch_up(cx, "tab");
+        actions.borrow_mut().clear();
+
+        // 7b. Hold `j` first, then hold `tab`, then release `j` when OS DOES keep repeating `tab`:
+        //     OS repeat cancels the watchdog with zero double-firing.
+        dispatch_down(cx, "j", false);
+        dispatch_down(cx, "tab", false);
+        cx.executor().advance_clock(Duration::from_millis(500));
+        dispatch_down(cx, "tab", true);
+        cx.executor().advance_clock(Duration::from_millis(30));
+        dispatch_down(cx, "tab", true);
+        actions.borrow_mut().clear();
+
+        dispatch_up(cx, "j");
+        cx.executor().advance_clock(Duration::from_millis(30));
+        dispatch_down(cx, "tab", true);
+        cx.executor().advance_clock(Duration::from_millis(100));
+        assert_eq!(*actions.borrow(), vec!["next-entry"]);
+        dispatch_up(cx, "tab");
+        actions.borrow_mut().clear();
+
+        // 8. Unrelated key, focus change, or window deactivation cancels active repeat cleanly.
+        dispatch_down(cx, "tab", false);
+        cx.executor().advance_clock(Duration::from_millis(500));
+        dispatch_down(cx, "tab", true);
+        dispatch_down(cx, "j", false);
+        actions.borrow_mut().clear();
+        dispatch_down(cx, "x", false);
+        assert_eq!(*actions.borrow(), vec!["other"]);
+        actions.borrow_mut().clear();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert!(actions.borrow().is_empty());
+        dispatch_up(cx, "x");
+        dispatch_up(cx, "j");
+        dispatch_up(cx, "tab");
+
+        dispatch_down(cx, "tab", false);
+        cx.executor().advance_clock(Duration::from_millis(500));
+        dispatch_down(cx, "tab", true);
+        dispatch_down(cx, "j", false);
+        actions.borrow_mut().clear();
+        cx.update(|window, cx| {
+            window.focus(&secondary_focus_handle, cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert!(actions.borrow().is_empty());
+        dispatch_up(cx, "j");
+        dispatch_up(cx, "tab");
+
+        cx.update(|window, cx| {
+            window.focus(&focus_handle, cx);
+            window.draw(cx).clear(cx);
+        });
+        dispatch_down(cx, "tab", false);
+        cx.executor().advance_clock(Duration::from_millis(500));
+        dispatch_down(cx, "tab", true);
+        dispatch_down(cx, "j", false);
+        actions.borrow_mut().clear();
+        let platform_window = cx.test_window(cx.window_handle());
+        platform_window.simulate_active_status_change(false);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert!(actions.borrow().is_empty());
+        platform_window.simulate_active_status_change(true);
+        dispatch_up(cx, "j");
+        dispatch_up(cx, "tab");
+    }
+
+    #[crate::test]
+    fn test_held_key_modifier_does_not_intercept_text_input(cx: &mut crate::TestAppContext) {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("tab", TestAction, Some("Terminal")),
+                KeyBinding::new("tab", SecondaryTestAction, Some("Terminal && held_key_j")),
+            ]);
+        });
+
+        let accepts_text_input = Rc::new(Cell::new(true));
+        let action_count = Rc::new(Cell::new(0));
+        let text = Rc::new(RefCell::new(String::new()));
+        let (view, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView {
+            focus_handle: cx.focus_handle(),
+            accepts_text_input: accepts_text_input.clone(),
+            action_count: action_count.clone(),
+            text: text.clone(),
+        });
+        let focus_handle = view.read_with(cx, |view, _| view.focus_handle.clone());
+        cx.update(|window, cx| {
+            window.focus(&focus_handle, cx);
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        });
+
+        let tab_down = Keystroke::parse("tab").unwrap();
+        let j_down = Keystroke {
+            key: "j".to_string(),
+            key_char: Some("j".to_string()),
+            modifiers: Modifiers::none(),
+        };
+        let mut j_propagated = false;
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: tab_down.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            let result = window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: j_down.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            j_propagated = result.propagate;
+        });
+
+        // Because the focused input handler accepts text input, `j` must not be absorbed
+        // as a held-key modifier and no software repeat loop may start.
+        assert!(j_propagated);
+        assert_eq!(action_count.get(), 1);
+        cx.executor().advance_clock(Duration::from_millis(600));
+        assert_eq!(action_count.get(), 1);
+    }
 }

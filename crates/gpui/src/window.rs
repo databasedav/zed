@@ -1533,6 +1533,8 @@ pub struct Window {
     pending_input: Option<PendingInput>,
     pending_modifier: ModifierState,
     held_keys: BTreeSet<String>,
+    active_held_key_repeat: Option<ActiveHeldKeyRepeat>,
+    held_key_repeat_generation: u64,
     pub(crate) pending_input_observers: SingleSubscriberSet<AnyObserver>,
     prompt: Option<RenderablePromptHandle>,
     pub(crate) client_inset: Option<Pixels>,
@@ -1550,6 +1552,50 @@ pub struct Window {
 struct ModifierState {
     modifiers: Modifiers,
     saw_other_input: bool,
+}
+
+struct ActiveHeldKeyRepeat {
+    generation: u64,
+    key: String,
+    keystroke: Keystroke,
+    modifiers: Modifiers,
+    focus: Option<FocusId>,
+    pressed_at: Instant,
+    last_dispatch_at: Instant,
+    repeat_interval: Duration,
+    has_repeated: bool,
+    modifier_keys: BTreeSet<String>,
+    repeat_task: Option<Task<()>>,
+}
+
+impl ActiveHeldKeyRepeat {
+    fn keystroke_with_modifiers(&self, modifiers: Modifiers) -> Keystroke {
+        if modifiers == self.keystroke.modifiers {
+            self.keystroke.clone()
+        } else {
+            Keystroke {
+                key: self.keystroke.key.clone(),
+                key_char: None,
+                modifiers,
+            }
+        }
+    }
+
+    fn current_keystroke(&self) -> Keystroke {
+        self.keystroke_with_modifiers(self.modifiers)
+    }
+}
+
+fn bindings_match_same_actions(left: &[KeyBinding], right: &[KeyBinding]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|(left_binding, right_binding)| {
+                left_binding
+                    .action
+                    .partial_eq(right_binding.action.as_ref())
+            })
 }
 
 pub(crate) fn normalized_held_key(key: &str) -> Option<String> {
@@ -1679,6 +1725,11 @@ pub(crate) enum DrawPhase {
 }
 
 pub(crate) const PENDING_INPUT_TIMEOUT: Duration = Duration::from_secs(1);
+const DEFAULT_HELD_KEY_REPEAT_DELAY: Duration = Duration::from_millis(500);
+const DEFAULT_HELD_KEY_REPEAT_INTERVAL: Duration = Duration::from_millis(35);
+const MIN_MEASURED_KEY_REPEAT_INTERVAL: Duration = Duration::from_millis(16);
+const MAX_MEASURED_KEY_REPEAT_INTERVAL: Duration = Duration::from_millis(120);
+const HELD_KEY_REPEAT_WATCHDOG_SLACK: Duration = Duration::from_millis(25);
 
 /// Pending input for a potential multi-stroke key binding.
 pub struct PendingInputStatus<'a> {
@@ -2471,7 +2522,7 @@ impl Window {
                     .update(&mut cx, |_, window, cx| {
                         window.active.set(active);
                         if !active {
-                            window.held_keys.clear();
+                            window.clear_held_keys();
                         }
                         if active && let Some(tabs) = window.platform_window.tabbed_windows() {
                             SystemWindowTabController::sync_tab_group(cx, tabs);
@@ -2750,6 +2801,8 @@ impl Window {
             pending_input: None,
             pending_modifier: ModifierState::default(),
             held_keys: BTreeSet::new(),
+            active_held_key_repeat: None,
+            held_key_repeat_generation: 0,
             pending_input_observers: SingleSubscriberSet::new(),
             prompt: None,
             client_inset: None,
@@ -3018,7 +3071,7 @@ impl Window {
         self.focus = Some(handle.id);
         self.sync_native_view_focus();
         self.focus_generation = self.focus_generation.wrapping_add(1);
-        self.held_keys.clear();
+        self.clear_held_keys();
         self.clear_pending_keystrokes(cx);
 
         self.refresh();
@@ -3026,7 +3079,7 @@ impl Window {
 
     /// Remove focus from all elements within this context's window.
     pub fn blur(&mut self, cx: &mut App) {
-        self.held_keys.clear();
+        self.clear_held_keys();
         self.clear_pending_keystrokes(cx);
 
         if !self.focus_enabled {
@@ -6561,6 +6614,12 @@ impl Window {
         // Synthetic single-tap dispatches do not emit a follow-up KeyUpEvent, so do not leave them stuck.
         if !was_held && let Some(key) = held_key {
             self.held_keys.remove(&key);
+            if self.active_held_key_repeat.as_mut().is_some_and(|active| {
+                active.modifier_keys.remove(&key);
+                active.key == key
+            }) {
+                self.active_held_key_repeat = None;
+            }
         }
         if !result.propagate {
             return true;
@@ -7033,6 +7092,9 @@ impl Window {
         let mut current_held_key: Option<String> = None;
 
         if let Some(event) = event.downcast_ref::<ModifiersChangedEvent>() {
+            if let Some(active) = self.active_held_key_repeat.as_mut() {
+                active.modifiers = event.modifiers;
+            }
             if event.modifiers.number_of_modifiers() == 0
                 && self.pending_modifier.modifiers.number_of_modifiers() == 1
                 && !self.pending_modifier.saw_other_input
@@ -7080,6 +7142,7 @@ impl Window {
             && let Some(held_key) = normalized_held_key(&key_up_event.keystroke.key)
         {
             self.held_keys.remove(&held_key);
+            self.handle_held_key_up(&held_key, cx);
         }
 
         let Some(keystroke) = keystroke else {
@@ -7094,6 +7157,12 @@ impl Window {
             return;
         };
 
+        if self.active_held_key_repeat.as_ref().is_some_and(|active| {
+            active.focus != self.focus || !self.held_keys.contains(&active.key)
+        }) {
+            self.active_held_key_repeat = None;
+        }
+
         let focus_before_dispatch = self.focus;
         let held_key_contexts = self.held_key_context_identifiers(current_held_key.as_deref());
         let input_preference = self.input_preference(event, cx);
@@ -7106,6 +7175,7 @@ impl Window {
             cx,
         );
         if !cx.propagate_event {
+            self.active_held_key_repeat = None;
             if self.focus == focus_before_dispatch
                 && let Some(held_key) = current_held_key.as_ref()
             {
@@ -7122,6 +7192,62 @@ impl Window {
             return;
         }
 
+        if event.is::<KeyDownEvent>()
+            && let Some(pressed_key) = current_held_key.as_deref()
+            && self.active_held_key_repeat.is_some()
+        {
+            let repeat_relation = self.active_held_key_repeat.as_ref().map(|active| {
+                (
+                    active.key == pressed_key,
+                    active.modifier_keys.contains(pressed_key)
+                        && self.held_keys.contains(pressed_key),
+                )
+            });
+            match repeat_relation {
+                Some((true, _)) => {
+                    if let Some(active) = self.active_held_key_repeat.as_mut() {
+                        let now = cx.background_executor().now();
+                        let elapsed = now.saturating_duration_since(active.last_dispatch_at);
+                        if active.has_repeated
+                            && elapsed >= MIN_MEASURED_KEY_REPEAT_INTERVAL
+                            && elapsed <= MAX_MEASURED_KEY_REPEAT_INTERVAL
+                        {
+                            active.repeat_interval = elapsed;
+                        }
+                        active.has_repeated = true;
+                        active.last_dispatch_at = now;
+                        active.keystroke = keystroke.clone();
+                        active.modifiers = keystroke.modifiers;
+                        if active.repeat_task.take().is_some() {
+                            self.held_key_repeat_generation =
+                                self.held_key_repeat_generation.wrapping_add(1);
+                            active.generation = self.held_key_repeat_generation;
+                        }
+                    }
+                }
+                Some((false, true)) => {
+                    // Absorb OS auto-repeats of a held-key modifier without overwriting live
+                    // modifiers (some platforms resend press-time modifiers on auto-repeat).
+                    cx.propagate_event = false;
+                    return;
+                }
+                Some((false, false)) => {
+                    if self.try_activate_held_key_modifier(
+                        pressed_key,
+                        &keystroke,
+                        &dispatch_path,
+                        &held_key_contexts,
+                        cx,
+                    ) {
+                        cx.propagate_event = false;
+                        return;
+                    }
+                    self.active_held_key_repeat = None;
+                }
+                None => {}
+            }
+        }
+
         let mut currently_pending = self.pending_input.take().unwrap_or_default();
         if currently_pending.focus.is_some() && currently_pending.focus != self.focus {
             currently_pending = PendingInput::default();
@@ -7136,9 +7262,9 @@ impl Window {
 
         // Record the pressed key before dispatching actions so focus changes inside an action clear it cleanly.
         if self.focus == focus_before_dispatch
-            && let Some(held_key) = current_held_key
+            && let Some(held_key) = current_held_key.as_ref()
         {
-            self.held_keys.insert(held_key);
+            self.held_keys.insert(held_key.clone());
         }
 
         if !match_result.to_replay.is_empty() {
@@ -7147,6 +7273,9 @@ impl Window {
         }
 
         if !match_result.pending.is_empty() {
+            if event.is::<KeyDownEvent>() {
+                self.active_held_key_repeat = None;
+            }
             let previous_timeout = currently_pending.timeout.take();
             currently_pending.keystrokes = match_result.pending;
             currently_pending.focus = self.focus;
@@ -7192,6 +7321,14 @@ impl Window {
             for binding in match_result.bindings {
                 self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
                 if !cx.propagate_event {
+                    self.arm_or_update_held_key_repeat(
+                        event,
+                        &keystroke,
+                        current_held_key.as_deref(),
+                        focus_before_dispatch,
+                        &dispatch_path,
+                        cx,
+                    );
                     self.dispatch_keystroke_observers(
                         &keystroke,
                         input_preference,
@@ -7203,6 +7340,10 @@ impl Window {
                     return;
                 }
             }
+        }
+
+        if event.is::<KeyDownEvent>() {
+            self.active_held_key_repeat = None;
         }
 
         self.finish_dispatch_key_event(
@@ -7783,13 +7924,374 @@ impl Window {
         self.context_stack_with_held_keys(None)
     }
 
+    fn clear_held_keys(&mut self) {
+        self.held_keys.clear();
+        self.active_held_key_repeat = None;
+    }
+
+    fn accepts_text_input(&mut self, cx: &mut App) -> bool {
+        let Some(mut input_handler) = self.platform_window.take_input_handler() else {
+            return false;
+        };
+        let accepts = input_handler.accepts_text_input(self, cx);
+        self.platform_window.set_input_handler(input_handler);
+        accepts
+    }
+
+    fn arm_or_update_held_key_repeat(
+        &mut self,
+        event: &dyn Any,
+        keystroke: &Keystroke,
+        current_held_key: Option<&str>,
+        focus_before_dispatch: Option<FocusId>,
+        dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
+        cx: &App,
+    ) {
+        if !event.is::<KeyDownEvent>() || self.focus != focus_before_dispatch {
+            self.active_held_key_repeat = None;
+            return;
+        }
+
+        let Some(held_key) = current_held_key.filter(|key| self.held_keys.contains(*key)) else {
+            self.active_held_key_repeat = None;
+            return;
+        };
+
+        if self
+            .active_held_key_repeat
+            .as_ref()
+            .is_some_and(|active| active.key == held_key && active.focus == self.focus)
+        {
+            return;
+        }
+
+        let mut modifier_keys = BTreeSet::new();
+        if self.held_keys.len() > 1 {
+            let contexts_with_all = self.held_key_context_identifiers(Some(held_key));
+            let (bindings_with_all, _, _) = self.rendered_frame.dispatch_tree.bindings_for_input(
+                std::slice::from_ref(keystroke),
+                dispatch_path,
+                &contexts_with_all,
+            );
+            for other_key in self.held_keys.iter().filter(|key| key.as_str() != held_key) {
+                let contexts_without_other =
+                    self.held_key_context_identifiers_excluding(&[held_key, other_key.as_str()]);
+                let (bindings_without_other, _, _) =
+                    self.rendered_frame.dispatch_tree.bindings_for_input(
+                        std::slice::from_ref(keystroke),
+                        dispatch_path,
+                        &contexts_without_other,
+                    );
+                if !bindings_match_same_actions(&bindings_without_other, &bindings_with_all) {
+                    modifier_keys.insert(other_key.clone());
+                }
+            }
+        }
+
+        let now = cx.background_executor().now();
+        self.held_key_repeat_generation = self.held_key_repeat_generation.wrapping_add(1);
+        self.active_held_key_repeat = Some(ActiveHeldKeyRepeat {
+            generation: self.held_key_repeat_generation,
+            key: held_key.to_string(),
+            keystroke: keystroke.clone(),
+            modifiers: keystroke.modifiers,
+            focus: self.focus,
+            pressed_at: now,
+            last_dispatch_at: now,
+            repeat_interval: DEFAULT_HELD_KEY_REPEAT_INTERVAL,
+            has_repeated: false,
+            modifier_keys,
+            repeat_task: None,
+        });
+    }
+
+    fn try_activate_held_key_modifier(
+        &mut self,
+        pressed_key: &str,
+        keystroke: &Keystroke,
+        dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
+        held_key_contexts: &[SharedString],
+        cx: &mut App,
+    ) -> bool {
+        if self.pending_input.is_some() || self.accepts_text_input(cx) {
+            return false;
+        }
+
+        let (pressed_bindings, pressed_pending, _) =
+            self.rendered_frame.dispatch_tree.bindings_for_input(
+                std::slice::from_ref(keystroke),
+                dispatch_path,
+                held_key_contexts,
+            );
+        if pressed_pending || !pressed_bindings.is_empty() {
+            return false;
+        }
+
+        let Some((active_key, active_keystroke)) =
+            self.active_held_key_repeat.as_ref().map(|active| {
+                (
+                    active.key.clone(),
+                    active.keystroke_with_modifiers(keystroke.modifiers),
+                )
+            })
+        else {
+            return false;
+        };
+
+        let contexts_without =
+            self.held_key_context_identifiers_excluding(&[active_key.as_str(), pressed_key]);
+        let mut contexts_with = contexts_without.clone();
+        contexts_with.push(SharedString::from(format!("held_key_{pressed_key}")));
+
+        let (bindings_without, _, _) = self.rendered_frame.dispatch_tree.bindings_for_input(
+            std::slice::from_ref(&active_keystroke),
+            dispatch_path,
+            &contexts_without,
+        );
+        let (bindings_with, pending_with, _) =
+            self.rendered_frame.dispatch_tree.bindings_for_input(
+                std::slice::from_ref(&active_keystroke),
+                dispatch_path,
+                &contexts_with,
+            );
+        if pending_with
+            || bindings_with.is_empty()
+            || bindings_match_same_actions(&bindings_without, &bindings_with)
+        {
+            return false;
+        }
+
+        self.held_keys.insert(pressed_key.to_string());
+        self.held_key_repeat_generation = self.held_key_repeat_generation.wrapping_add(1);
+        let generation = self.held_key_repeat_generation;
+        if let Some(active) = self.active_held_key_repeat.as_mut() {
+            active.generation = generation;
+            active.modifiers = keystroke.modifiers;
+            active.modifier_keys.insert(pressed_key.to_string());
+            active.repeat_task = None;
+        }
+
+        // Dispatch immediately so adding a held-key modifier transitions without waiting for an OS repeat delay.
+        if self.dispatch_held_key_repeat_step(generation, false, cx) {
+            let now = cx.background_executor().now();
+            let initial_delay = self
+                .active_held_key_repeat
+                .as_ref()
+                .filter(|active| active.generation == generation)
+                .map(|active| {
+                    if active.has_repeated {
+                        active.repeat_interval
+                    } else {
+                        let elapsed = now.saturating_duration_since(active.pressed_at);
+                        DEFAULT_HELD_KEY_REPEAT_DELAY
+                            .saturating_sub(elapsed)
+                            .max(active.repeat_interval)
+                    }
+                });
+            if let Some(initial_delay) = initial_delay {
+                let repeat_task = self.spawn_held_key_repeat_task(generation, initial_delay, cx);
+                if let Some(active) = self
+                    .active_held_key_repeat
+                    .as_mut()
+                    .filter(|active| active.generation == generation)
+                {
+                    active.repeat_task = Some(repeat_task);
+                }
+            }
+        }
+
+        true
+    }
+
+    fn handle_held_key_up(&mut self, released_key: &str, cx: &App) {
+        let Some(active) = self.active_held_key_repeat.as_mut() else {
+            return;
+        };
+
+        if active.key == released_key
+            || active.focus != self.focus
+            || !self.held_keys.contains(&active.key)
+        {
+            self.active_held_key_repeat = None;
+            return;
+        }
+
+        let was_modifier_key = active.modifier_keys.remove(released_key);
+        if was_modifier_key && active.repeat_task.is_none() {
+            let now = cx.background_executor().now();
+            let base_delay = if active.has_repeated {
+                active.repeat_interval
+            } else {
+                let elapsed = now.saturating_duration_since(active.pressed_at);
+                DEFAULT_HELD_KEY_REPEAT_DELAY
+                    .saturating_sub(elapsed)
+                    .max(active.repeat_interval)
+            };
+            let watchdog_delay = base_delay + HELD_KEY_REPEAT_WATCHDOG_SLACK;
+            self.held_key_repeat_generation = self.held_key_repeat_generation.wrapping_add(1);
+            let generation = self.held_key_repeat_generation;
+            active.generation = generation;
+            let repeat_task = self.spawn_held_key_repeat_task(generation, watchdog_delay, cx);
+            if let Some(active) = self
+                .active_held_key_repeat
+                .as_mut()
+                .filter(|active| active.generation == generation)
+            {
+                active.repeat_task = Some(repeat_task);
+            }
+        }
+    }
+
+    fn spawn_held_key_repeat_task(
+        &self,
+        generation: u64,
+        initial_delay: Duration,
+        cx: &App,
+    ) -> Task<()> {
+        self.spawn(cx, async move |cx| {
+            let mut delay = initial_delay;
+            loop {
+                cx.background_executor.timer(delay).await;
+                let next_delay = cx
+                    .update(move |window, cx| window.handle_held_key_repeat_tick(generation, cx))
+                    .with_context(|| {
+                        format!(
+                            "handling held-key repeat tick for window {:?}",
+                            cx.window_handle().window_id()
+                        )
+                    })
+                    .log_err()
+                    .flatten();
+                let Some(interval) = next_delay else {
+                    break;
+                };
+                delay = interval;
+            }
+        })
+    }
+
+    fn handle_held_key_repeat_tick(
+        &mut self,
+        expected_generation: u64,
+        cx: &mut App,
+    ) -> Option<Duration> {
+        if !self.dispatch_held_key_repeat_step(expected_generation, true, cx) {
+            return None;
+        }
+
+        self.active_held_key_repeat
+            .as_ref()
+            .filter(|active| active.generation == expected_generation)
+            .map(|active| active.repeat_interval)
+    }
+
+    fn dispatch_held_key_repeat_step(
+        &mut self,
+        expected_generation: u64,
+        mark_repeated: bool,
+        cx: &mut App,
+    ) -> bool {
+        let Some((active_key, keystroke)) = self
+            .active_held_key_repeat
+            .as_ref()
+            .filter(|active| {
+                active.generation == expected_generation
+                    && active.focus == self.focus
+                    && self.held_keys.contains(&active.key)
+                    && self.pending_input.is_none()
+            })
+            .map(|active| (active.key.clone(), active.current_keystroke()))
+        else {
+            if self
+                .active_held_key_repeat
+                .as_ref()
+                .is_some_and(|active| active.generation == expected_generation)
+            {
+                self.active_held_key_repeat = None;
+            }
+            return false;
+        };
+
+        if self.invalidator.is_dirty() {
+            self.draw(cx).clear(cx);
+        }
+
+        let update_count_before = self.invalidator.update_count();
+        let focus_before_dispatch = self.focus;
+        let node_id = self.focus_node_id_in_rendered_frame(self.focus);
+        let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+        let held_key_contexts = self.held_key_context_identifiers(Some(&active_key));
+        let match_result = self.rendered_frame.dispatch_tree.dispatch_key(
+            SmallVec::new(),
+            keystroke.clone(),
+            &dispatch_path,
+            &held_key_contexts,
+        );
+        if !match_result.pending.is_empty() || match_result.bindings.is_empty() {
+            self.active_held_key_repeat = None;
+            return false;
+        }
+
+        self.pending_modifier.saw_other_input = true;
+        cx.propagate_event = true;
+        let mut handled = false;
+        for binding in match_result.bindings {
+            self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
+            if !cx.propagate_event {
+                self.dispatch_keystroke_observers(
+                    &keystroke,
+                    InputPreference::KeyBindings,
+                    Some(binding.action.as_ref()),
+                    match_result.context_stack,
+                    cx,
+                );
+                handled = true;
+                break;
+            }
+        }
+
+        if self.invalidator.update_count() > update_count_before {
+            self.input_rate_tracker.borrow_mut().record_input();
+        }
+
+        if !handled || self.focus != focus_before_dispatch {
+            self.active_held_key_repeat = None;
+            return false;
+        }
+
+        let now = cx.background_executor().now();
+        if let Some(active) = self
+            .active_held_key_repeat
+            .as_mut()
+            .filter(|active| active.generation == expected_generation)
+        {
+            active.last_dispatch_at = now;
+            if mark_repeated {
+                active.has_repeated = true;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn held_key_context_identifiers(
         &self,
         exclude_key: Option<&str>,
     ) -> SmallVec<[SharedString; 4]> {
+        match exclude_key {
+            Some(key) => self.held_key_context_identifiers_excluding(&[key]),
+            None => self.held_key_context_identifiers_excluding(&[]),
+        }
+    }
+
+    fn held_key_context_identifiers_excluding(
+        &self,
+        excluded_keys: &[&str],
+    ) -> SmallVec<[SharedString; 4]> {
         self.held_keys
             .iter()
-            .filter(|key| exclude_key != Some(key.as_str()))
+            .filter(|key| !excluded_keys.contains(&key.as_str()))
             .map(|key| SharedString::from(format!("held_key_{key}")))
             .collect()
     }
