@@ -79,6 +79,7 @@ const ZED_THREAD_HISTORY_META_KEY: &str = "zed_thread_history";
 const ZED_CROSS_THREAD_CONTROL_PLANE_META_KEY: &str = "zed_cross_thread_control_plane";
 const ZED_CREATE_THREAD_META_KEY: &str = "zed_create_thread";
 const ZED_RENAME_THREAD_META_KEY: &str = "zed_rename_thread";
+const ZED_REPARENT_THREAD_META_KEY: &str = "zed_reparent_thread";
 const ZED_MANAGE_THREAD_QUEUE_META_KEY: &str = "zed_manage_thread_queue";
 
 fn is_zero_usize(value: &usize) -> bool {
@@ -404,6 +405,12 @@ struct ZedCreateThreadRequest {
     base_ref: Option<String>,
     #[serde(default)]
     activate: bool,
+    #[serde(default)]
+    as_subagent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report_back: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
@@ -427,6 +434,25 @@ struct ZedRenameThreadRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
 #[serde(rename_all = "camelCase")]
 struct ZedRenameThreadResponse {
+    content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_zed/reparent_thread", response = ZedReparentThreadResponse)]
+#[serde(rename_all = "camelCase")]
+struct ZedReparentThreadRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<acp::SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_session_id: Option<acp::SessionId>,
+    target_thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_thread_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+struct ZedReparentThreadResponse {
     content: String,
 }
 
@@ -968,6 +994,10 @@ fn client_builder(
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
+            on_request!(handle_zed_reparent_thread),
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
             on_request!(handle_zed_manage_thread_queue),
             agent_client_protocol::on_receive_request!(),
         )
@@ -1035,6 +1065,7 @@ fn client_capabilities_for_agent(agent_id: &AgentId) -> acp::ClientCapabilities 
         (ZED_CROSS_THREAD_CONTROL_PLANE_META_KEY.into(), true.into()),
         (ZED_CREATE_THREAD_META_KEY.into(), true.into()),
         (ZED_RENAME_THREAD_META_KEY.into(), true.into()),
+        (ZED_REPARENT_THREAD_META_KEY.into(), true.into()),
         (ZED_MANAGE_THREAD_QUEUE_META_KEY.into(), true.into()),
         (ZED_TRUNCATE_SESSION_META_KEY.into(), true.into()),
         (ZED_VALIDATE_TYPST_META_KEY.into(), true.into()),
@@ -11760,6 +11791,10 @@ exit 7
             meta.get("zed_create_thread"),
             Some(&serde_json::Value::Bool(true))
         );
+        assert_eq!(
+            meta.get("zed_reparent_thread"),
+            Some(&serde_json::Value::Bool(true))
+        );
 
         let list_open_req = ZedListOpenThreadsRequest {
             session_id: Some(acp::SessionId::new("sess-1")),
@@ -11819,6 +11854,9 @@ exit 7
             worktree_name: Some("flaky-fix".to_string()),
             base_ref: Some("main".to_string()),
             activate: true,
+            as_subagent: true,
+            parent_thread_id: Some("parent-1".to_string()),
+            report_back: Some(true),
         };
         assert_eq!(create_req.method(), "_zed/create_thread");
         assert_eq!(
@@ -11835,6 +11873,9 @@ exit 7
                 "worktreeName": "flaky-fix",
                 "baseRef": "main",
                 "activate": true,
+                "asSubagent": true,
+                "parentThreadId": "parent-1",
+                "reportBack": true,
             })
         );
 
@@ -11852,6 +11893,23 @@ exit 7
                 "hostSessionId": "host-1",
                 "targetThreadId": "thread-42",
                 "title": "Concise Title",
+            })
+        );
+
+        let reparent_req = ZedReparentThreadRequest {
+            session_id: Some(acp::SessionId::new("sess-1")),
+            host_session_id: Some(acp::SessionId::new("host-1")),
+            target_thread_id: "thread-42".to_string(),
+            parent_thread_id: Some("thread-1".to_string()),
+        };
+        assert_eq!(reparent_req.method(), "_zed/reparent_thread");
+        assert_eq!(
+            reparent_req.to_untyped_message().unwrap().params,
+            serde_json::json!({
+                "sessionId": "sess-1",
+                "hostSessionId": "host-1",
+                "targetThreadId": "thread-42",
+                "parentThreadId": "thread-1",
             })
         );
 
@@ -13939,6 +13997,9 @@ fn handle_zed_create_thread(
         worktree_name: args.worktree_name,
         base_ref: args.base_ref,
         activate: args.activate,
+        as_subagent: args.as_subagent,
+        parent_thread_id: args.parent_thread_id,
+        report_back: args.report_back,
     };
 
     cx.spawn(async move |cx| {
@@ -13982,6 +14043,38 @@ fn handle_zed_rename_thread(
         respond_result(
             responder,
             result.map(|content| ZedRenameThreadResponse { content }),
+        );
+    })
+    .detach();
+}
+
+fn handle_zed_reparent_thread(
+    args: ZedReparentThreadRequest,
+    responder: Responder<ZedReparentThreadResponse>,
+    cx: &mut AsyncApp,
+    ctx: &ClientContext,
+) {
+    let bridge = match native_subagent_bridge(cx) {
+        Ok(bridge) => bridge,
+        Err(error) => return respond_err(responder, error),
+    };
+    let caller_thread = args.session_id.as_ref().and_then(|session_id| {
+        upgraded_session_thread_with_fallback(ctx, session_id, args.host_session_id.as_ref()).ok()
+    });
+    let request = crate::NativeReparentThreadRequest {
+        target_thread_id: args.target_thread_id,
+        parent_thread_id: args.parent_thread_id,
+    };
+
+    cx.spawn(async move |cx| {
+        let task = cx.update(|cx| bridge.reparent_thread(caller_thread, request, cx));
+        let cancellation = responder.cancellation();
+        let result = cancellation
+            .run_until_cancelled(async { task.await.map_err(agent_client_protocol::Error::from) })
+            .await;
+        respond_result(
+            responder,
+            result.map(|content| ZedReparentThreadResponse { content }),
         );
     })
     .detach();

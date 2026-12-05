@@ -593,6 +593,7 @@ pub struct ThreadMetadataStore {
     is_loaded: bool,
     conversation_subscriptions: HashMap<gpui::EntityId, Subscription>,
     pending_thread_ops_tx: async_channel::Sender<DbOperation>,
+    pending_parent_session_ids: HashMap<ThreadId, acp::SessionId>,
     title_edits: HashMap<ThreadId, ThreadTitleEdit>,
     title_writes: HashMap<ThreadId, Rc<futures::lock::Mutex<()>>>,
     in_flight_archives: HashMap<ThreadId, (Task<()>, async_channel::Sender<()>)>,
@@ -1168,6 +1169,22 @@ impl ThreadMetadataStore {
         false
     }
 
+    pub fn set_initial_parent_session_id(
+        &mut self,
+        thread_id: ThreadId,
+        parent_session_id: acp::SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.threads.contains_key(&thread_id) {
+            self.pending_parent_session_ids.remove(&thread_id);
+            self.reparent_thread(thread_id, Some(parent_session_id), cx)
+                .log_err();
+        } else {
+            self.pending_parent_session_ids
+                .insert(thread_id, parent_session_id);
+        }
+    }
+
     pub fn reparent_thread(
         &mut self,
         thread_id: ThreadId,
@@ -1194,6 +1211,40 @@ impl ThreadMetadataStore {
         });
         cx.notify();
         Ok(())
+    }
+
+    pub fn ensure_session_metadata(
+        &mut self,
+        session_id: acp::SessionId,
+        parent_session_id: Option<acp::SessionId>,
+        agent_id: AgentId,
+        title: Option<SharedString>,
+        worktree_paths: WorktreePaths,
+        remote_connection: Option<RemoteConnectionOptions>,
+        cx: &mut Context<Self>,
+    ) -> ThreadMetadata {
+        if let Some(existing) = self.entry_by_session(&session_id).cloned() {
+            return existing;
+        }
+        let now = Utc::now();
+        let archived = worktree_paths.is_empty();
+        let metadata = ThreadMetadata {
+            thread_id: ThreadId::new(),
+            session_id: Some(session_id),
+            parent_session_id,
+            agent_id,
+            title,
+            title_override: None,
+            created_at: Some(now),
+            interacted_at: None,
+            updated_at: now,
+            worktree_paths,
+            remote_connection,
+            archived,
+        };
+        self.save_internal(metadata.clone());
+        cx.notify();
+        metadata
     }
 
     pub fn archive(
@@ -1520,6 +1571,7 @@ impl ThreadMetadataStore {
             }
         }
         self.threads.remove(&thread_id);
+        self.pending_parent_session_ids.remove(&thread_id);
         self.title_edits.remove(&thread_id);
         self.pending_thread_ops_tx
             .try_send(DbOperation::Delete(thread_id))
@@ -1611,6 +1663,7 @@ impl ThreadMetadataStore {
             is_loaded: false,
             conversation_subscriptions: HashMap::default(),
             pending_thread_ops_tx: tx,
+            pending_parent_session_ids: HashMap::default(),
             title_edits: HashMap::default(),
             title_writes: HashMap::default(),
             in_flight_archives: HashMap::default(),
@@ -1716,7 +1769,9 @@ impl ThreadMetadataStore {
             crate::draft_prompt_store::delete(thread_id, cx).detach_and_log_err(cx);
         }
 
-        let parent_session_id = existing_thread.and_then(|t| t.parent_session_id.clone());
+        let existing_parent_session_id = existing_thread.and_then(|t| t.parent_session_id.clone());
+        let pending_parent_session_id = self.pending_parent_session_ids.remove(&thread_id);
+        let parent_session_id = existing_parent_session_id.or(pending_parent_session_id);
         let root_session_id = session_id.clone();
 
         let metadata = ThreadMetadata {

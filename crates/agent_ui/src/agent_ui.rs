@@ -1073,6 +1073,9 @@ impl agent_servers::NativeSubagentBridge for AgentUiNativeSubagentBridge {
             worktree_name: request.worktree_name,
             base_ref: request.base_ref,
             activate: request.activate,
+            as_subagent: request.as_subagent,
+            parent_thread_id: request.parent_thread_id,
+            report_back: request.report_back,
         };
         let task =
             thread_control_plane::create_thread(caller_session_id, None, sibling_request, cx);
@@ -1081,6 +1084,7 @@ impl agent_servers::NativeSubagentBridge for AgentUiNativeSubagentBridge {
             let output = agent::CreateThreadToolOutput::Success {
                 thread_id: info.thread_id,
                 session_id: info.session_id,
+                parent_session_id: info.parent_session_id,
                 title: info.title.to_string(),
                 agent_id: info.agent_id,
                 agent_label: info.agent_label,
@@ -1088,6 +1092,7 @@ impl agent_servers::NativeSubagentBridge for AgentUiNativeSubagentBridge {
                 workspace_paths: info.workspace_paths,
                 link: info.link,
                 activated: info.activated,
+                report_back: info.report_back,
                 warning: info.warning,
             };
             Ok(serde_json::to_string_pretty(&output)?)
@@ -1107,6 +1112,25 @@ impl agent_servers::NativeSubagentBridge for AgentUiNativeSubagentBridge {
             title: request.title,
         };
         let task = thread_control_plane::rename_thread(caller_session_id, input, cx);
+        cx.spawn(async move |_cx| {
+            let output = task.await?;
+            Ok(serde_json::to_string_pretty(&output)?)
+        })
+    }
+
+    fn reparent_thread(
+        &self,
+        caller_acp_thread: Option<Entity<acp_thread::AcpThread>>,
+        request: agent_servers::NativeReparentThreadRequest,
+        cx: &mut App,
+    ) -> gpui::Task<anyhow::Result<String>> {
+        let caller_session_id =
+            caller_acp_thread.map(|thread| thread.read(cx).session_id().clone());
+        let input = agent::ReparentThreadToolInput {
+            target_thread_id: request.target_thread_id,
+            parent_thread_id: request.parent_thread_id,
+        };
+        let task = thread_control_plane::reparent_thread(caller_session_id, input, cx);
         cx.spawn(async move |_cx| {
             let output = task.await?;
             Ok(serde_json::to_string_pretty(&output)?)

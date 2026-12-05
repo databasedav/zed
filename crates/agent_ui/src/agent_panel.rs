@@ -1091,6 +1091,9 @@ pub struct CreateThreadOptions {
     /// freshly-created sibling worktree). When `None`, the thread inherits
     /// the project's default path list.
     pub work_dirs: Option<PathList>,
+    /// Optional parent session ID to attach immediately so the newly created
+    /// thread nests under its parent in the sidebar from its first save.
+    pub parent_session_id: Option<acp_v2::SessionId>,
 }
 
 pub(crate) struct AgentThread {
@@ -3462,6 +3465,13 @@ impl AgentPanel {
             self.set_selected_agent_and_persist(original, cx);
         }
         let thread_id = thread.conversation_view.read(cx).thread_id;
+        if let Some(parent_session_id) = options.parent_session_id
+            && let Some(store) = ThreadMetadataStore::try_global(cx)
+        {
+            store.update(cx, |store, cx| {
+                store.set_initial_parent_session_id(thread_id, parent_session_id, cx);
+            });
+        }
         let conversation_view = thread.conversation_view.clone();
         self.insert_retained_thread(thread_id, thread.conversation_view, cx);
         (thread_id, conversation_view)
@@ -5218,13 +5228,19 @@ impl AgentPanelSiblingHost {
 impl agent::SiblingThreadHost for AgentPanelSiblingHost {
     fn create_sibling_thread(
         &self,
+        caller_session_id: Option<acp_v2::SessionId>,
         request: agent::SiblingThreadRequest,
         cx: &mut gpui::AsyncApp,
     ) -> Task<Result<agent::SiblingThreadInfo>> {
         let panel = self.panel.clone();
         let window = self.window;
         cx.update(|cx| {
-            crate::thread_control_plane::create_thread(None, Some((panel, window)), request, cx)
+            crate::thread_control_plane::create_thread(
+                caller_session_id,
+                Some((panel, window)),
+                request,
+                cx,
+            )
         })
     }
 

@@ -1431,6 +1431,7 @@ mod tests {
             "query_subagent",
             "query_thread_history",
             "rename_thread",
+            "reparent_thread",
             "spawn_agent",
         ];
 

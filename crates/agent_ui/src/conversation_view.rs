@@ -1024,7 +1024,7 @@ pub struct ConnectedServerState {
     pub(crate) threads: HashMap<acp_v2::SessionId, Entity<ThreadView>>,
     loading_subagent_sessions: HashSet<acp_v2::SessionId>,
     connection: Rc<dyn AgentConnection>,
-    conversation: Entity<Conversation>,
+    pub(crate) conversation: Entity<Conversation>,
     _connection_entry_subscription: Subscription,
     _request_elicitation_subscription: Option<Subscription>,
     session_load_in_progress: bool,

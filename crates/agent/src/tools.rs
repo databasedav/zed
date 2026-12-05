@@ -27,6 +27,7 @@ mod query_thread_history_tool;
 mod read_file_tool;
 mod rename_thread_tool;
 mod rename_tool;
+mod reparent_thread_tool;
 mod skill_tool;
 mod spawn_agent_tool;
 mod symbol_locator;
@@ -102,6 +103,7 @@ pub use query_thread_history_tool::*;
 pub use read_file_tool::*;
 pub use rename_thread_tool::*;
 pub use rename_tool::*;
+pub use reparent_thread_tool::*;
 pub use skill_tool::*;
 pub use spawn_agent_tool::*;
 pub use symbol_locator::*;
@@ -234,6 +236,7 @@ tools! {
     ReadFileTool,
     RenameThreadTool,
     RenameTool,
+    ReparentThreadTool,
     SkillTool,
     SpawnAgentTool,
     TerminalTool,

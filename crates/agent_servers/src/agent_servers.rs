@@ -13,9 +13,9 @@ use http_client::read_no_proxy_from_env;
 pub use native_subagent_bridge::{
     GlobalNativeSubagentBridge, NativeAvailableAgentInfo, NativeCreateThreadRequest,
     NativeListOpenThreadsRequest, NativeManageThreadQueueRequest, NativeMessageThreadRequest,
-    NativeRenameThreadRequest, NativeSubagentBridge, NativeSubagentFinishedEvent,
-    NativeSubagentModelInfo, NativeSubagentQueryRequest, NativeSubagentSpawnRequest,
-    NativeSubagentSpawnResponse, NativeThreadHistoryQueryRequest,
+    NativeRenameThreadRequest, NativeReparentThreadRequest, NativeSubagentBridge,
+    NativeSubagentFinishedEvent, NativeSubagentModelInfo, NativeSubagentQueryRequest,
+    NativeSubagentSpawnRequest, NativeSubagentSpawnResponse, NativeThreadHistoryQueryRequest,
 };
 use project::{AgentId, Project, agent_server_store::AgentServerStore};
 

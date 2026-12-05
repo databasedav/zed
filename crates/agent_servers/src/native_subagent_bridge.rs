@@ -189,12 +189,25 @@ pub struct NativeCreateThreadRequest {
     pub base_ref: Option<String>,
     #[serde(default)]
     pub activate: bool,
+    #[serde(default)]
+    pub as_subagent: bool,
+    #[serde(default)]
+    pub parent_thread_id: Option<String>,
+    #[serde(default)]
+    pub report_back: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NativeRenameThreadRequest {
     pub target_thread_id: String,
     pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeReparentThreadRequest {
+    pub target_thread_id: String,
+    #[serde(default)]
+    pub parent_thread_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,6 +292,17 @@ pub trait NativeSubagentBridge: 'static {
     ) -> Task<Result<String>> {
         Task::ready(Err(anyhow::anyhow!(
             "Renaming threads is not supported by this bridge"
+        )))
+    }
+
+    fn reparent_thread(
+        &self,
+        _caller_acp_thread: Option<Entity<AcpThread>>,
+        _request: NativeReparentThreadRequest,
+        _cx: &mut App,
+    ) -> Task<Result<String>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "Reparenting threads is not supported by this bridge"
         )))
     }
 

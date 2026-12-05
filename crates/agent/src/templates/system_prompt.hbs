@@ -161,8 +161,11 @@ You can inspect and coordinate with other live agent threads across all open Zed
 {{#if (contains available_tools 'rename_thread') }}
 - Call `rename_thread` to update the sidebar and title-bar name of any open or closed thread by `thread_id` or `session_id` without clobbering manual renames on subsequent updates.
 {{/if}}
+{{#if (contains available_tools 'reparent_thread') }}
+- Call `reparent_thread` to nest a thread under a parent thread (`parent_thread_id`) in the sidebar hierarchy or unparent it (`parent_thread_id: null`) into a top-level thread.
+{{/if}}
 {{#if (contains available_tools 'create_thread') }}
-- Call `create_thread` (when asked by the user) to start a brand-new independent thread in the sidebar (optionally targeting another open workspace via `workspace_query`, a new git worktree via `use_new_worktree: true`, or a specific agent/model from `list_agents_and_models`). It runs in the background by default (`activate: false`) and returns the new `thread_id` and clickable `zed:///agent/thread/...` `link` so you can follow up with `message_thread` or share the link with the user.
+- Call `create_thread` to start a new thread in the sidebar (optionally targeting another open workspace via `workspace_query`, a new git worktree via `use_new_worktree: true`, or a specific agent/model from `list_agents_and_models`). Set `as_subagent: true` to spawn a cross-harness subagent nested under this thread that automatically delivers its final reply back via `<thread_reply>` when its turn completes. It runs in the background by default (`activate: false`) and returns the new `thread_id` and clickable `zed:///agent/thread/...` `link`.
 {{/if}}
 
 {{/if}}

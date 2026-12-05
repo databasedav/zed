@@ -99,6 +99,23 @@ pub struct CreateThreadToolInput {
     /// Defaults to `false` so the thread runs in the background without stealing focus.
     #[serde(default)]
     pub activate: bool,
+
+    /// If true, parent the new thread under `parent_thread_id` (or the calling thread
+    /// when omitted) so it nests in the sidebar as a cross-harness subagent and
+    /// defaults `report_back` to `true`.
+    #[serde(default)]
+    pub as_subagent: bool,
+
+    /// Optional explicit parent thread identifier (`thread_id` UUID or ACP `session_id`)
+    /// to nest the new thread under in the sidebar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<String>,
+
+    /// When true (the default whenever `as_subagent` is true or `parent_thread_id` is set),
+    /// automatically deliver the new thread's final assistant reply back to the parent
+    /// thread asynchronously as a `<thread_reply>` once its initial turn finishes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_back: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +125,8 @@ pub enum CreateThreadToolOutput {
         thread_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_session_id: Option<String>,
         title: String,
         agent_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,6 +137,8 @@ pub enum CreateThreadToolOutput {
         workspace_paths: Vec<String>,
         link: String,
         activated: bool,
+        #[serde(default)]
+        report_back: bool,
         /// A non-fatal heads-up about the created thread (e.g., the project's
         /// worktree layout was unusual and the new worktree may not match
         /// expectations). Present only when there's something to flag.
@@ -203,6 +224,9 @@ impl AgentTool for CreateThreadTool {
                 worktree_name: input.worktree_name,
                 base_ref: input.base_ref,
                 activate: input.activate,
+                as_subagent: input.as_subagent,
+                parent_thread_id: input.parent_thread_id,
+                report_back: input.report_back,
             };
 
             let task = self.environment.create_sibling_thread(request, cx);
@@ -210,6 +234,7 @@ impl AgentTool for CreateThreadTool {
                 Ok(info) => Ok(CreateThreadToolOutput::Success {
                     thread_id: info.thread_id,
                     session_id: info.session_id,
+                    parent_session_id: info.parent_session_id,
                     title: info.title.to_string(),
                     agent_id: info.agent_id,
                     agent_label: info.agent_label,
@@ -217,6 +242,7 @@ impl AgentTool for CreateThreadTool {
                     workspace_paths: info.workspace_paths,
                     link: info.link,
                     activated: info.activated,
+                    report_back: info.report_back,
                     warning: info.warning,
                 }),
                 Err(error) => Err(CreateThreadToolOutput::Error {

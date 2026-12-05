@@ -4,8 +4,8 @@ use crate::{
     DiagnosticsTool, EditFileTool, FetchTool, FindPathTool, FindReferencesTool, GetCodeActionsTool,
     GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool, ListDirectoryTool, ListOpenThreadsTool,
     ManageThreadQueueTool, MessageThreadTool, MovePathTool, ProjectSnapshot, QuerySubagentTool,
-    QueryThreadHistoryTool, ReadFileTool, RenameThreadTool, RenameTool, SandboxedTerminalTool,
-    SpawnAgentTool, SystemPromptTemplate, Template, Templates, TerminalTool,
+    QueryThreadHistoryTool, ReadFileTool, RenameThreadTool, RenameTool, ReparentThreadTool,
+    SandboxedTerminalTool, SpawnAgentTool, SystemPromptTemplate, Template, Templates, TerminalTool,
     ToolPermissionDecision, WebSearchTool, WriteFileTool, decide_permission_from_settings,
 };
 use acp_thread::{AgentModelId, ClientUserMessageId, MentionUri, ProcessOutput};
@@ -1035,6 +1035,16 @@ pub trait ThreadEnvironment {
         )))
     }
 
+    fn reparent_thread(
+        &self,
+        _input: crate::ReparentThreadToolInput,
+        _cx: &mut App,
+    ) -> Task<Result<crate::ReparentThreadToolOutput>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "Reparenting threads is not supported in this environment"
+        )))
+    }
+
     fn manage_thread_queue(
         &self,
         _input: crate::ManageThreadQueueToolInput,
@@ -1095,6 +1105,14 @@ pub struct SiblingThreadRequest {
     /// Whether to bring the new thread and its window to the foreground.
     /// Defaults to `false` (runs in the background without stealing focus).
     pub activate: bool,
+    /// If true, parent the created thread under `parent_thread_id` (or the calling thread)
+    /// so it nests in the sidebar as a cross-harness subagent and defaults `report_back` to `true`.
+    pub as_subagent: bool,
+    /// Optional explicit parent thread identifier (`thread_id` UUID or ACP `session_id`).
+    pub parent_thread_id: Option<String>,
+    /// Whether to automatically deliver the child thread's final reply back to the parent
+    /// thread once its initial turn completes. Defaults to `true` when parented.
+    pub report_back: Option<bool>,
 }
 
 /// Information returned when a sibling thread is successfully created.
@@ -1104,6 +1122,8 @@ pub struct SiblingThreadInfo {
     pub thread_id: String,
     /// Optional active ACP session ID, when available immediately upon creation.
     pub session_id: Option<String>,
+    /// Optional parent session ID when the created thread was parented as a subagent.
+    pub parent_session_id: Option<String>,
     /// The title assigned to the thread.
     pub title: SharedString,
     /// The agent ID used for the thread.
@@ -1118,6 +1138,8 @@ pub struct SiblingThreadInfo {
     pub link: String,
     /// Whether the new thread was activated in the foreground.
     pub activated: bool,
+    /// Whether automatic completion report-back to the parent thread was attached.
+    pub report_back: bool,
     /// An optional, non-fatal heads-up about the created thread that the
     /// caller should relay or take into account (e.g., the project had an
     /// unusual worktree layout that affected how the new worktree was set
@@ -2780,6 +2802,7 @@ impl Thread {
         self.add_tool(MessageThreadTool::new(environment.clone()));
         self.add_tool(ManageThreadQueueTool::new(environment.clone()));
         self.add_tool(RenameThreadTool::new(environment.clone()));
+        self.add_tool(ReparentThreadTool::new(environment.clone()));
         self.add_tool(CreateThreadTool::new(environment.clone()));
         self.add_tool(ListAgentsAndModelsTool::new(environment));
     }

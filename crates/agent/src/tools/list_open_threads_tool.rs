@@ -61,6 +61,8 @@ pub struct OpenThreadSummary {
     pub thread_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
     pub title: String,
     pub agent_id: String,
     pub agent_label: String,

@@ -551,6 +551,7 @@ impl LanguageModels {
 pub trait SiblingThreadHost {
     fn create_sibling_thread(
         &self,
+        caller_session_id: Option<acp_v2::SessionId>,
         request: SiblingThreadRequest,
         cx: &mut AsyncApp,
     ) -> Task<Result<SiblingThreadInfo>>;
@@ -559,8 +560,8 @@ pub trait SiblingThreadHost {
 }
 
 /// UI-side bridge implementing Zed's live cross-thread control plane (`list_open_threads`,
-/// `message_thread`, `manage_thread_queue`, `rename_thread`, and `create_thread`) across all open
-/// windows, workspaces, and agent backends.
+/// `message_thread`, `manage_thread_queue`, `rename_thread`, `reparent_thread`, and
+/// `create_thread`) across all open windows, workspaces, and agent backends.
 pub trait ThreadControlPlaneHost {
     fn list_open_threads(
         &self,
@@ -584,6 +585,17 @@ pub trait ThreadControlPlaneHost {
     ) -> Task<Result<crate::RenameThreadToolOutput>> {
         Task::ready(Err(anyhow!(
             "Renaming threads through the cross-thread control plane is not supported in this environment."
+        )))
+    }
+
+    fn reparent_thread(
+        &self,
+        _caller_session_id: Option<acp_v2::SessionId>,
+        _input: crate::ReparentThreadToolInput,
+        _cx: &mut App,
+    ) -> Task<Result<crate::ReparentThreadToolOutput>> {
+        Task::ready(Err(anyhow!(
+            "Reparenting threads through the cross-thread control plane is not supported in this environment."
         )))
     }
 
@@ -5524,6 +5536,32 @@ impl ThreadEnvironment for NativeThreadEnvironment {
         }
     }
 
+    fn reparent_thread(
+        &self,
+        input: crate::ReparentThreadToolInput,
+        cx: &mut App,
+    ) -> Task<Result<crate::ReparentThreadToolOutput>> {
+        let caller_session_id = self
+            .thread
+            .upgrade()
+            .map(|thread| thread.read(cx).id().clone());
+        let host = self
+            .agent
+            .read_with(cx, |agent, _| agent.thread_control_plane_host())
+            .ok()
+            .flatten()
+            .or_else(|| {
+                cx.try_global::<GlobalThreadControlPlaneHost>()
+                    .map(|global| global.0.clone())
+            });
+        match host {
+            Some(host) => host.reparent_thread(caller_session_id, input, cx),
+            None => Task::ready(Err(anyhow!(
+                "Cross-thread control plane is not registered in this environment."
+            ))),
+        }
+    }
+
     fn manage_thread_queue(
         &self,
         input: crate::ManageThreadQueueToolInput,
@@ -5555,6 +5593,11 @@ impl ThreadEnvironment for NativeThreadEnvironment {
         request: SiblingThreadRequest,
         cx: &mut AsyncApp,
     ) -> Task<Result<SiblingThreadInfo>> {
+        let caller_session_id = cx.update(|cx| {
+            self.thread
+                .upgrade()
+                .map(|thread| thread.read(cx).id().clone())
+        });
         let sibling_host = match self
             .agent
             .read_with(cx, |agent, _| agent.sibling_thread_host())
@@ -5563,24 +5606,18 @@ impl ThreadEnvironment for NativeThreadEnvironment {
             Err(err) => return Task::ready(Err(err)),
         };
         if let Some(host) = sibling_host {
-            return host.create_sibling_thread(request, cx);
+            return host.create_sibling_thread(caller_session_id, request, cx);
         }
 
-        let (caller_session_id, control_plane_host) = cx.update(|cx| {
-            let caller_session_id = self
-                .thread
-                .upgrade()
-                .map(|thread| thread.read(cx).id().clone());
-            let host = self
-                .agent
+        let control_plane_host = cx.update(|cx| {
+            self.agent
                 .read_with(cx, |agent, _| agent.thread_control_plane_host())
                 .ok()
                 .flatten()
                 .or_else(|| {
                     cx.try_global::<GlobalThreadControlPlaneHost>()
                         .map(|global| global.0.clone())
-                });
-            (caller_session_id, host)
+                })
         });
         match control_plane_host {
             Some(host) => cx.update(|cx| host.create_thread(caller_session_id, request, cx)),
