@@ -26557,6 +26557,18 @@ pub(crate) mod tests {
                     cx,
                 )
                 .expect("tool call");
+            let mut peer_message_call = acp_v1::ToolCall::new("msg-peer-1", "Message thread")
+                .kind(acp_v1::ToolKind::Other)
+                .status(acp_v1::ToolCallStatus::Completed)
+                .raw_input(serde_json::json!({
+                    "target_thread_id": "peer-thread-1",
+                    "message": "Ping peer thread",
+                    "delivery_mode": "steer",
+                }));
+            peer_message_call.meta = Some(acp_thread::meta_with_tool_name("message_thread"));
+            thread
+                .handle_session_update(acp_v1::SessionUpdate::ToolCall(peer_message_call), cx)
+                .expect("peer message tool call");
             thread
                 .handle_session_update(
                     acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
@@ -26565,6 +26577,38 @@ pub(crate) mod tests {
                     cx,
                 )
                 .expect("first assistant message");
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk::new(
+                        "<thread_reply from_thread_id=\"peer-thread-1\" from_title=\"Peer Thread\" from_agent=\"zed\" hop=\"2\" max_hops=\"4\">\nPeer reply body\n</thread_reply>".into(),
+                    )),
+                    cx,
+                )
+                .expect("incoming thread reply");
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::AgentThoughtChunk(acp_v1::ContentChunk::new(
+                        "Thinking after peer reply".into(),
+                    )),
+                    cx,
+                )
+                .expect("thought after peer reply");
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk::new(
+                        "<subagent_result session_id=\"sub-1\" label=\"Worker\" status=\"completed\">\nSubagent done\n</subagent_result>".into(),
+                    )),
+                    cx,
+                )
+                .expect("incoming subagent result");
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                        "Second reply".into(),
+                    )),
+                    cx,
+                )
+                .expect("second assistant message");
             thread
                 .handle_session_update(
                     acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk::new(
@@ -26609,47 +26653,31 @@ pub(crate) mod tests {
             });
         }
 
-        // Hold `j` and press `tab` to jump strictly between chat messages (skipping tool call at index 1).
+        // Hold `j` and press `tab` to jump strictly between user/assistant chat messages,
+        // skipping regular tool calls (1), outgoing `message_thread` cards (2), incoming
+        // `<thread_reply>` cards (4), thought-only turns (5), and incoming `<subagent_result>`
+        // cards (6). Entries: 0=First prompt, 3=First reply, 7=Second reply, 8=Second prompt.
         dispatch_down(cx, "j");
-        dispatch_down(cx, "tab");
-        dispatch_up(cx, "tab");
-        assert_eq!(
-            thread_view.read_with(cx, |view, _| view.selected_transcript_entry_for_tests()),
-            Some(0),
-            "first held-j + tab should select initial user message"
-        );
+        for expected in [0, 3, 7, 8] {
+            dispatch_down(cx, "tab");
+            dispatch_up(cx, "tab");
+            assert_eq!(
+                thread_view.read_with(cx, |view, _| view.selected_transcript_entry_for_tests()),
+                Some(expected),
+                "held-j + tab should select chat message entry {expected}"
+            );
+        }
 
-        dispatch_down(cx, "tab");
-        dispatch_up(cx, "tab");
-        assert_eq!(
-            thread_view.read_with(cx, |view, _| view.selected_transcript_entry_for_tests()),
-            Some(2),
-            "second held-j + tab should skip tool call at index 1 and select assistant reply at index 2"
-        );
-
-        dispatch_down(cx, "tab");
-        dispatch_up(cx, "tab");
-        assert_eq!(
-            thread_view.read_with(cx, |view, _| view.selected_transcript_entry_for_tests()),
-            Some(3),
-            "third held-j + tab should select second user message at index 3"
-        );
-
-        // Hold `j` and press `shift-tab` to walk backwards skipping the tool call.
-        dispatch_down(cx, "shift-tab");
-        dispatch_up(cx, "shift-tab");
-        assert_eq!(
-            thread_view.read_with(cx, |view, _| view.selected_transcript_entry_for_tests()),
-            Some(2),
-        );
-
-        dispatch_down(cx, "shift-tab");
-        dispatch_up(cx, "shift-tab");
-        assert_eq!(
-            thread_view.read_with(cx, |view, _| view.selected_transcript_entry_for_tests()),
-            Some(0),
-            "held-j + shift-tab should skip tool call at index 1 back to index 0"
-        );
+        // Hold `j` and press `shift-tab` to walk backwards skipping tool calls and inter-agent tiles.
+        for expected in [7, 3, 0] {
+            dispatch_down(cx, "shift-tab");
+            dispatch_up(cx, "shift-tab");
+            assert_eq!(
+                thread_view.read_with(cx, |view, _| view.selected_transcript_entry_for_tests()),
+                Some(expected),
+                "held-j + shift-tab should select chat message entry {expected}"
+            );
+        }
 
         // Releasing `j` restores normal non-held-j behavior.
         dispatch_up(cx, "j");

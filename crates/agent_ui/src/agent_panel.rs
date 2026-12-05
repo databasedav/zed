@@ -10939,17 +10939,17 @@ mod tests {
         cx.run_until_parked();
         assert_transcript_selection(&thread_view, 8, &cx);
 
-        // Alt+Shift+Tab navigates up across assistant/user replies and agent message cards
-        // while skipping regular tool calls and thinking blocks.
-        for expected_entry_index in [5, 4, 3, 0, 0] {
-            cx.simulate_keystrokes("alt-shift-tab");
+        // Holding `j` + Shift+Tab navigates up across assistant/user replies while skipping
+        // regular tool calls, thinking blocks, and inter-agent message cards.
+        for expected_entry_index in [5, 4, 0, 0] {
+            simulate_held_j_keystroke(&mut cx, "shift-tab");
             cx.run_until_parked();
             assert_transcript_selection(&thread_view, expected_entry_index, &cx);
         }
 
-        // Alt+Tab navigates down symmetrically across the same chat messages.
-        for expected_entry_index in [3, 4, 5, 8, 8] {
-            cx.simulate_keystrokes("alt-tab");
+        // Holding `j` + Tab navigates down symmetrically across the same chat messages.
+        for expected_entry_index in [4, 5, 8, 8] {
+            simulate_held_j_keystroke(&mut cx, "tab");
             cx.run_until_parked();
             assert_transcript_selection(&thread_view, expected_entry_index, &cx);
         }
@@ -10959,12 +10959,12 @@ mod tests {
         cx.run_until_parked();
         assert_transcript_selection(&thread_view, 7, &cx);
 
-        cx.simulate_keystrokes("alt-shift-tab");
+        simulate_held_j_keystroke(&mut cx, "shift-tab");
         cx.run_until_parked();
         assert_transcript_selection(&thread_view, 5, &cx);
 
-        // Moving selection off the agent message card onto a regular tool call leaves
-        // focus cleanly on the thread view without sticky card focus.
+        // Moving entry-level selection across the inter-agent message card onto a regular
+        // tool call leaves focus cleanly on the thread view without sticky card focus.
         thread_view.update_in(&mut cx, |view, window, cx| {
             view.select_previous_transcript_entry_for_tests(window, cx);
             view.select_previous_transcript_entry_for_tests(window, cx);
@@ -10978,11 +10978,11 @@ mod tests {
             "selection outline should track the currently selected entry",
         );
 
-        cx.simulate_keystrokes("alt-tab");
+        simulate_held_j_keystroke(&mut cx, "tab");
         cx.run_until_parked();
-        assert_transcript_selection(&thread_view, 3, &cx);
+        assert_transcript_selection(&thread_view, 4, &cx);
 
-        // Alt+Tab / Alt+Shift+Tab must remain inactive for transcript navigation while
+        // Held `j` + Tab / Shift+Tab must remain inactive for transcript navigation while
         // the message editor has focus, and leaving transcript focus clears the outline.
         cx.focus(&message_editor);
         cx.run_until_parked();
@@ -10990,12 +10990,12 @@ mod tests {
             cx.debug_bounds("transcript-selection-outline").is_none(),
             "selection outline should disappear when focus leaves the transcript",
         );
-        cx.simulate_keystrokes("alt-shift-tab");
+        simulate_held_j_keystroke(&mut cx, "shift-tab");
         cx.run_until_parked();
-        assert_transcript_selection(&thread_view, 3, &cx);
-        cx.simulate_keystrokes("alt-tab");
+        assert_transcript_selection(&thread_view, 4, &cx);
+        simulate_held_j_keystroke(&mut cx, "tab");
         cx.run_until_parked();
-        assert_transcript_selection(&thread_view, 3, &cx);
+        assert_transcript_selection(&thread_view, 4, &cx);
     }
 
     #[gpui::test]
@@ -11057,10 +11057,10 @@ mod tests {
         );
         assert!(painted_bounds.size.height > px(0.));
 
-        cx.simulate_keystrokes("alt-shift-tab");
+        simulate_held_j_keystroke(&mut cx, "shift-tab");
         cx.run_until_parked();
         assert_transcript_selection(&thread_view, 0, &cx);
-        cx.simulate_keystrokes("alt-tab");
+        simulate_held_j_keystroke(&mut cx, "tab");
         cx.run_until_parked();
         assert_transcript_selection(&thread_view, 1, &cx);
 
@@ -11085,6 +11085,41 @@ mod tests {
             "painted selection outline ({painted_bounds:?}) must stay inside viewport ({viewport_bounds:?})",
         );
         assert!(painted_bounds.size.height > px(0.));
+    }
+
+    fn simulate_held_j_keystroke(cx: &mut VisualTestContext, key: &'static str) {
+        let hold_keystroke = gpui::Keystroke::parse("j").expect("valid j keystroke");
+        let trigger_keystroke = gpui::Keystroke::parse(key).expect("valid trigger keystroke");
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke: hold_keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke: trigger_keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                    keystroke: trigger_keystroke,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                    keystroke: hold_keystroke,
+                }),
+                cx,
+            );
+        });
     }
 
     fn assert_transcript_selection(

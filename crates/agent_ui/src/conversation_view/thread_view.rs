@@ -2,7 +2,7 @@ use crate::{
     CycleResponseSpeed, DEFAULT_THREAD_TITLE, SelectPermissionGranularity,
     conversation_view::agent_message_card::{
         AgentMessageAccent, AgentMessageBadge, AgentMessageBadgeTone, AgentMessageCardModel,
-        AgentMessageCounterpart,
+        AgentMessageCounterpart, is_user_message_agent_card,
     },
     conversation_view::thread_search_bar::{ThreadSearchBar, ThreadSearchBarEvent},
     entry_view_state::TERMINAL_CONTENT_TOP_PADDING,
@@ -13069,21 +13069,22 @@ impl ThreadView {
         }
     }
 
-    fn is_navigable_chat_message_entry(entry: &AgentThreadEntry, cx: &App) -> bool {
+    fn is_navigable_chat_message_entry(
+        entry: &AgentThreadEntry,
+        is_subagent_thread: bool,
+        cx: &App,
+    ) -> bool {
         match entry {
-            AgentThreadEntry::UserMessage(message) => !message.content.source_blocks().is_empty(),
+            AgentThreadEntry::UserMessage(message) => {
+                !message.content.source_blocks().is_empty()
+                    && !is_user_message_agent_card(message, is_subagent_thread, cx)
+            }
             AgentThreadEntry::AssistantMessage(message) => message.chunks.iter().any(|chunk| {
                 matches!(
                     chunk,
                     AssistantMessageChunk::Message { block, .. } if block.visible_content(cx)
                 )
             }),
-            AgentThreadEntry::SessionMessage(_) => true,
-            AgentThreadEntry::ToolCall(tool_call) => {
-                tool_call.is_subagent_steer()
-                    || tool_call.is_message_thread()
-                    || tool_call.is_create_thread()
-            }
             _ => false,
         }
     }
@@ -13155,7 +13156,11 @@ impl ThreadView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_previous_transcript_entry_matching(Self::is_navigable_chat_message_entry, cx);
+        let is_subagent = self.is_subagent();
+        self.select_previous_transcript_entry_matching(
+            |entry, cx| Self::is_navigable_chat_message_entry(entry, is_subagent, cx),
+            cx,
+        );
     }
 
     fn select_next_chat_message(
@@ -13164,7 +13169,11 @@ impl ThreadView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_next_transcript_entry_matching(Self::is_navigable_chat_message_entry, cx);
+        let is_subagent = self.is_subagent();
+        self.select_next_transcript_entry_matching(
+            |entry, cx| Self::is_navigable_chat_message_entry(entry, is_subagent, cx),
+            cx,
+        );
     }
 
     fn select_transcript_entry(&mut self, entry_index: usize, cx: &mut Context<Self>) {

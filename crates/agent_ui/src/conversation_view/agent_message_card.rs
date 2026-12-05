@@ -1029,6 +1029,22 @@ impl AgentMessageCardModel {
     }
 }
 
+pub(crate) fn is_user_message_agent_card(
+    message: &UserMessage,
+    is_subagent_thread: bool,
+    cx: &App,
+) -> bool {
+    let raw_text = message.content.to_markdown(cx);
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    is_subagent_thread
+        || message.agent_message_info().is_some()
+        || parse_agent_message_xml(trimmed).is_some()
+}
+
 pub(crate) fn extract_user_message_card_body(
     message: &UserMessage,
     is_subagent_thread: bool,
