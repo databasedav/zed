@@ -13,19 +13,19 @@ use crate::{
     Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
     Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
     GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
-    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    KeyContext, KeyDownEvent, KeyEvent, KeyUpEvent, Keystroke, KeystrokeEvent, LayoutId,
+    LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
+    MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
+    Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
+    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
+    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
+    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -55,6 +55,7 @@ use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
     cmp,
+    collections::BTreeSet,
     fmt::{Debug, Display},
     hash::{Hash, Hasher},
     marker::PhantomData,
@@ -1531,6 +1532,7 @@ pub struct Window {
     pub(crate) focus_generation: u64,
     pending_input: Option<PendingInput>,
     pending_modifier: ModifierState,
+    held_keys: BTreeSet<String>,
     pub(crate) pending_input_observers: SingleSubscriberSet<AnyObserver>,
     prompt: Option<RenderablePromptHandle>,
     pub(crate) client_inset: Option<Pixels>,
@@ -1548,6 +1550,19 @@ pub struct Window {
 struct ModifierState {
     modifiers: Modifiers,
     saw_other_input: bool,
+}
+
+pub(crate) fn normalized_held_key(key: &str) -> Option<String> {
+    let lowered = key.to_ascii_lowercase();
+    if !lowered.is_empty()
+        && lowered
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        Some(lowered)
+    } else {
+        None
+    }
 }
 
 /// Tracks input event timestamps to determine if input is arriving at a high rate.
@@ -2455,6 +2470,9 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, cx| {
                         window.active.set(active);
+                        if !active {
+                            window.held_keys.clear();
+                        }
                         if active && let Some(tabs) = window.platform_window.tabbed_windows() {
                             SystemWindowTabController::sync_tab_group(cx, tabs);
                         }
@@ -2731,6 +2749,7 @@ impl Window {
             focus_generation: 0,
             pending_input: None,
             pending_modifier: ModifierState::default(),
+            held_keys: BTreeSet::new(),
             pending_input_observers: SingleSubscriberSet::new(),
             prompt: None,
             client_inset: None,
@@ -2999,6 +3018,7 @@ impl Window {
         self.focus = Some(handle.id);
         self.sync_native_view_focus();
         self.focus_generation = self.focus_generation.wrapping_add(1);
+        self.held_keys.clear();
         self.clear_pending_keystrokes(cx);
 
         self.refresh();
@@ -3006,6 +3026,7 @@ impl Window {
 
     /// Remove focus from all elements within this context's window.
     pub fn blur(&mut self, cx: &mut App) {
+        self.held_keys.clear();
         self.clear_pending_keystrokes(cx);
 
         if !self.focus_enabled {
@@ -6523,6 +6544,12 @@ impl Window {
     /// You can create a keystroke with Keystroke::parse("").
     pub fn dispatch_keystroke(&mut self, keystroke: Keystroke, cx: &mut App) -> bool {
         let keystroke = keystroke.with_simulated_ime();
+        let held_key = (!keystroke.is_modifier_key())
+            .then(|| normalized_held_key(&keystroke.key))
+            .flatten();
+        let was_held = held_key
+            .as_ref()
+            .is_some_and(|key| self.held_keys.contains(key));
         let result = self.dispatch_event(
             PlatformInput::KeyDown(KeyDownEvent {
                 keystroke: keystroke.clone(),
@@ -6531,6 +6558,10 @@ impl Window {
             }),
             cx,
         );
+        // Synthetic single-tap dispatches do not emit a follow-up KeyUpEvent, so do not leave them stuck.
+        if !was_held && let Some(key) = held_key {
+            self.held_keys.remove(&key);
+        }
         if !result.propagate {
             return true;
         }
@@ -6999,6 +7030,7 @@ impl Window {
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
 
         let mut keystroke: Option<Keystroke> = None;
+        let mut current_held_key: Option<String> = None;
 
         if let Some(event) = event.downcast_ref::<ModifiersChangedEvent>() {
             if event.modifiers.number_of_modifiers() == 0
@@ -7033,6 +7065,9 @@ impl Window {
         } else if let Some(key_down_event) = event.downcast_ref::<KeyDownEvent>() {
             self.pending_modifier.saw_other_input = true;
             keystroke = Some(key_down_event.keystroke.clone());
+            if !key_down_event.keystroke.is_modifier_key() {
+                current_held_key = normalized_held_key(&key_down_event.keystroke.key);
+            }
             if key_down_event.keystroke.key_char.is_some()
                 && matches!(
                     cx.cursor_hide_mode,
@@ -7041,6 +7076,10 @@ impl Window {
             {
                 cx.platform.hide_cursor_until_mouse_moves();
             }
+        } else if let Some(key_up_event) = event.downcast_ref::<KeyUpEvent>()
+            && let Some(held_key) = normalized_held_key(&key_up_event.keystroke.key)
+        {
+            self.held_keys.remove(&held_key);
         }
 
         let Some(keystroke) = keystroke else {
@@ -7055,22 +7094,29 @@ impl Window {
             return;
         };
 
+        let focus_before_dispatch = self.focus;
+        let held_key_contexts = self.held_key_context_identifiers(current_held_key.as_deref());
         let input_preference = self.input_preference(event, cx);
 
         cx.propagate_event = true;
         self.dispatch_keystroke_interceptors(
             &keystroke,
             input_preference,
-            self.context_stack(),
+            self.context_stack_with_held_keys(current_held_key.as_deref()),
             cx,
         );
         if !cx.propagate_event {
+            if self.focus == focus_before_dispatch
+                && let Some(held_key) = current_held_key.as_ref()
+            {
+                self.held_keys.insert(held_key.clone());
+            }
             self.finish_dispatch_key_event(
                 event,
                 Some(&keystroke),
                 input_preference,
                 dispatch_path,
-                self.context_stack(),
+                self.context_stack_with_held_keys(current_held_key.as_deref()),
                 cx,
             );
             return;
@@ -7085,7 +7131,15 @@ impl Window {
             currently_pending.keystrokes,
             keystroke.clone(),
             &dispatch_path,
+            &held_key_contexts,
         );
+
+        // Record the pressed key before dispatching actions so focus changes inside an action clear it cleanly.
+        if self.focus == focus_before_dispatch
+            && let Some(held_key) = current_held_key
+        {
+            self.held_keys.insert(held_key);
+        }
 
         if !match_result.to_replay.is_empty() {
             self.replay_pending_input(match_result.to_replay, cx);
@@ -7201,10 +7255,12 @@ impl Window {
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
 
-        let to_replay = self
-            .rendered_frame
-            .dispatch_tree
-            .flush_dispatch(currently_pending.keystrokes, &dispatch_path);
+        let held_key_contexts = self.held_key_context_identifiers(None);
+        let to_replay = self.rendered_frame.dispatch_tree.flush_dispatch(
+            currently_pending.keystrokes,
+            &dispatch_path,
+            &held_key_contexts,
+        );
 
         self.pending_input_changed(cx);
         self.replay_pending_input(to_replay, cx)
@@ -7724,13 +7780,30 @@ impl Window {
 
     /// Returns the current context stack.
     pub fn context_stack(&self) -> Vec<KeyContext> {
+        self.context_stack_with_held_keys(None)
+    }
+
+    pub(crate) fn held_key_context_identifiers(
+        &self,
+        exclude_key: Option<&str>,
+    ) -> SmallVec<[SharedString; 4]> {
+        self.held_keys
+            .iter()
+            .filter(|key| exclude_key != Some(key.as_str()))
+            .map(|key| SharedString::from(format!("held_key_{key}")))
+            .collect()
+    }
+
+    fn context_stack_with_held_keys(&self, exclude_key: Option<&str>) -> Vec<KeyContext> {
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_tree = &self.rendered_frame.dispatch_tree;
-        dispatch_tree
+        let context_stack = dispatch_tree
             .dispatch_path(node_id)
             .iter()
             .filter_map(move |&node_id| dispatch_tree.node(node_id).context.clone())
-            .collect()
+            .collect();
+        let extra_identifiers = self.held_key_context_identifiers(exclude_key);
+        crate::key_dispatch::context_stack_with_extra_identifiers(context_stack, &extra_identifiers)
     }
 
     /// Returns all available actions for the focused element.

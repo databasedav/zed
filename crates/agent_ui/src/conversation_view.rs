@@ -26513,4 +26513,152 @@ pub(crate) mod tests {
             "once a steer arrives, the agent messages shelf should appear in the subagent view",
         );
     }
+
+    #[gpui::test]
+    async fn test_held_j_tab_navigates_chat_messages(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            for asset_path in [
+                "keymaps/default-linux.json",
+                "keymaps/default-macos.json",
+                "keymaps/default-windows.json",
+            ] {
+                let bindings =
+                    settings::KeymapFile::load_asset_allow_partial_failure(asset_path, cx)
+                        .unwrap_or_else(|error| panic!("{asset_path} should load: {error:#}"));
+                if asset_path == "keymaps/default-linux.json" {
+                    cx.bind_keys(bindings);
+                }
+            }
+        });
+
+        let connection = StubAgentConnection::new();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk::new(
+                        "First prompt".into(),
+                    )),
+                    cx,
+                )
+                .expect("first user message");
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new("tool-1", "Read file")
+                            .status(acp_v1::ToolCallStatus::Completed),
+                    ),
+                    cx,
+                )
+                .expect("tool call");
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                        "First reply".into(),
+                    )),
+                    cx,
+                )
+                .expect("first assistant message");
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk::new(
+                        "Second prompt".into(),
+                    )),
+                    cx,
+                )
+                .expect("second user message");
+        });
+        cx.run_until_parked();
+
+        cx.focus(&thread_view);
+        thread_view.update(cx, |view, cx| {
+            view.list_state.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        fn dispatch_down(cx: &mut gpui::VisualTestContext, key: &'static str) {
+            let keystroke = gpui::Keystroke::parse(key).unwrap();
+            cx.update(move |window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                        keystroke,
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+            });
+        }
+        fn dispatch_up(cx: &mut gpui::VisualTestContext, key: &'static str) {
+            let keystroke = gpui::Keystroke::parse(key).unwrap();
+            cx.update(move |window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                    cx,
+                );
+            });
+        }
+
+        // Hold `j` and press `tab` to jump strictly between chat messages (skipping tool call at index 1).
+        dispatch_down(cx, "j");
+        dispatch_down(cx, "tab");
+        dispatch_up(cx, "tab");
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.selected_transcript_entry_for_tests()),
+            Some(0),
+            "first held-j + tab should select initial user message"
+        );
+
+        dispatch_down(cx, "tab");
+        dispatch_up(cx, "tab");
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.selected_transcript_entry_for_tests()),
+            Some(2),
+            "second held-j + tab should skip tool call at index 1 and select assistant reply at index 2"
+        );
+
+        dispatch_down(cx, "tab");
+        dispatch_up(cx, "tab");
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.selected_transcript_entry_for_tests()),
+            Some(3),
+            "third held-j + tab should select second user message at index 3"
+        );
+
+        // Hold `j` and press `shift-tab` to walk backwards skipping the tool call.
+        dispatch_down(cx, "shift-tab");
+        dispatch_up(cx, "shift-tab");
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.selected_transcript_entry_for_tests()),
+            Some(2),
+        );
+
+        dispatch_down(cx, "shift-tab");
+        dispatch_up(cx, "shift-tab");
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.selected_transcript_entry_for_tests()),
+            Some(0),
+            "held-j + shift-tab should skip tool call at index 1 back to index 0"
+        );
+
+        // Releasing `j` restores normal non-held-j behavior.
+        dispatch_up(cx, "j");
+        dispatch_down(cx, "tab");
+        dispatch_up(cx, "tab");
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.selected_transcript_entry_for_tests()),
+            Some(0),
+            "releasing j should stop matching held_key_j tab binding"
+        );
+    }
 }

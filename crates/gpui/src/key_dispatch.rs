@@ -51,7 +51,7 @@
 
 use crate::{
     Action, ActionRegistry, App, DispatchPhase, EntityId, FocusId, KeyBinding, KeyContext, Keymap,
-    Keystroke, ModifiersChangedEvent, Window,
+    Keystroke, ModifiersChangedEvent, SharedString, Window,
 };
 use gpui_util::collections::FxHashMap;
 use smallvec::SmallVec;
@@ -449,11 +449,15 @@ impl DispatchTree {
         &self,
         input: &[Keystroke],
         dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
+        extra_context_identifiers: &[SharedString],
     ) -> (SmallVec<[KeyBinding; 1]>, bool, Vec<KeyContext>) {
-        let context_stack: Vec<KeyContext> = dispatch_path
-            .iter()
-            .filter_map(|node_id| self.node(*node_id).context.clone())
-            .collect();
+        let context_stack = context_stack_with_extra_identifiers(
+            dispatch_path
+                .iter()
+                .filter_map(|node_id| self.node(*node_id).context.clone())
+                .collect(),
+            extra_context_identifiers,
+        );
 
         let (bindings, partial) = self
             .keymap
@@ -485,9 +489,11 @@ impl DispatchTree {
         mut input: SmallVec<[Keystroke; 1]>,
         keystroke: Keystroke,
         dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
+        extra_context_identifiers: &[SharedString],
     ) -> DispatchResult {
         input.push(keystroke.clone());
-        let (bindings, pending, context_stack) = self.bindings_for_input(&input, dispatch_path);
+        let (bindings, pending, context_stack) =
+            self.bindings_for_input(&input, dispatch_path, extra_context_identifiers);
 
         if pending {
             return DispatchResult {
@@ -510,9 +516,11 @@ impl DispatchTree {
         }
         input.pop();
 
-        let (suffix, mut to_replay) = self.replay_prefix(input, dispatch_path);
+        let (suffix, mut to_replay) =
+            self.replay_prefix(input, dispatch_path, extra_context_identifiers);
 
-        let mut result = self.dispatch_key(suffix, keystroke, dispatch_path);
+        let mut result =
+            self.dispatch_key(suffix, keystroke, dispatch_path, extra_context_identifiers);
         to_replay.extend(result.to_replay);
         result.to_replay = to_replay;
         result
@@ -524,11 +532,13 @@ impl DispatchTree {
         &mut self,
         input: SmallVec<[Keystroke; 1]>,
         dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
+        extra_context_identifiers: &[SharedString],
     ) -> SmallVec<[Replay; 1]> {
-        let (suffix, mut to_replay) = self.replay_prefix(input, dispatch_path);
+        let (suffix, mut to_replay) =
+            self.replay_prefix(input, dispatch_path, extra_context_identifiers);
 
         if !suffix.is_empty() {
-            to_replay.extend(self.flush_dispatch(suffix, dispatch_path))
+            to_replay.extend(self.flush_dispatch(suffix, dispatch_path, extra_context_identifiers))
         }
 
         to_replay
@@ -539,10 +549,12 @@ impl DispatchTree {
         &self,
         mut input: SmallVec<[Keystroke; 1]>,
         dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
+        extra_context_identifiers: &[SharedString],
     ) -> (SmallVec<[Keystroke; 1]>, SmallVec<[Replay; 1]>) {
         let mut to_replay: SmallVec<[Replay; 1]> = Default::default();
         for last in (0..input.len()).rev() {
-            let (bindings, _, _) = self.bindings_for_input(&input[0..=last], dispatch_path);
+            let (bindings, _, _) =
+                self.bindings_for_input(&input[0..=last], dispatch_path, extra_context_identifiers);
             if !bindings.is_empty() {
                 to_replay.push(Replay {
                     keystroke: input.drain(0..=last).next_back().unwrap(),
@@ -616,6 +628,29 @@ impl DispatchTree {
     pub fn active_node_id(&self) -> Option<DispatchNodeId> {
         self.node_stack.last().copied()
     }
+}
+
+pub(crate) fn context_stack_with_extra_identifiers(
+    mut context_stack: Vec<KeyContext>,
+    extra_identifiers: &[SharedString],
+) -> Vec<KeyContext> {
+    if extra_identifiers.is_empty() {
+        return context_stack;
+    }
+    if context_stack.is_empty() {
+        let mut context = KeyContext::default();
+        for identifier in extra_identifiers {
+            context.add(identifier.clone());
+        }
+        context_stack.push(context);
+    } else {
+        for context in &mut context_stack {
+            for identifier in extra_identifiers {
+                context.add(identifier.clone());
+            }
+        }
+    }
+    context_stack
 }
 
 #[cfg(test)]
@@ -1112,7 +1147,7 @@ mod tests {
             key: &'static str,
             path: &DispatchPath,
         ) -> DispatchResult {
-            tree.dispatch_key(pending, Keystroke::parse(key).unwrap(), path)
+            tree.dispatch_key(pending, Keystroke::parse(key).unwrap(), path, &[])
         }
 
         let dispatch_path: DispatchPath = SmallVec::new();
@@ -2196,5 +2231,166 @@ mod tests {
 
         cx.simulate_keystrokes("ctrl-b [");
         test.update(cx, |test, _| assert_eq!(test.text.borrow().as_str(), "["))
+    }
+
+    #[crate::test]
+    fn test_held_key_context_predicates(cx: &mut TestAppContext) {
+        use crate::{
+            InteractiveElement as _, KeyDownEvent, KeyUpEvent, ParentElement as _, PlatformInput,
+            Render, div,
+        };
+
+        struct HeldKeyView {
+            focus_handle: FocusHandle,
+            secondary_focus_handle: FocusHandle,
+            actions: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for HeldKeyView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let actions_primary = self.actions.clone();
+                let actions_secondary = self.actions.clone();
+                div()
+                    .key_context("OuterPanel")
+                    .child(
+                        div()
+                            .track_focus(&self.focus_handle)
+                            .key_context("ChatThread")
+                            .on_action(move |_: &TestAction, _, _| {
+                                actions_primary.borrow_mut().push("primary");
+                            })
+                            .on_action(move |_: &SecondaryTestAction, _, _| {
+                                actions_secondary.borrow_mut().push("secondary");
+                            }),
+                    )
+                    .child(
+                        div()
+                            .track_focus(&self.secondary_focus_handle)
+                            .key_context("OtherPanel"),
+                    )
+            }
+        }
+
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("tab", TestAction, Some("ChatThread")),
+                KeyBinding::new("shift-tab", TestAction, Some("ChatThread")),
+                KeyBinding::new("tab", SecondaryTestAction, Some("ChatThread && held_key_j")),
+                KeyBinding::new(
+                    "shift-tab",
+                    SecondaryTestAction,
+                    Some("ChatThread && held_key_j"),
+                ),
+                KeyBinding::new("j", SecondaryTestAction, Some("ChatThread && held_key_j")),
+            ]);
+        });
+
+        let (view, cx) = cx.add_window_view(|_, cx| HeldKeyView {
+            focus_handle: cx.focus_handle(),
+            secondary_focus_handle: cx.focus_handle(),
+            actions: Rc::new(RefCell::new(Vec::new())),
+        });
+        let (focus_handle, secondary_focus_handle, actions) = view.read_with(cx, |view, _| {
+            (
+                view.focus_handle.clone(),
+                view.secondary_focus_handle.clone(),
+                view.actions.clone(),
+            )
+        });
+        cx.update(|window, cx| {
+            window.focus(&focus_handle, cx);
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        });
+
+        fn dispatch_down(cx: &mut crate::VisualTestContext, key: &'static str, is_held: bool) {
+            let keystroke = Keystroke::parse(key).unwrap();
+            cx.update(move |window, cx| {
+                window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke,
+                        is_held,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+            });
+        }
+        fn dispatch_up(cx: &mut crate::VisualTestContext, key: &'static str) {
+            let keystroke = Keystroke::parse(key).unwrap();
+            cx.update(move |window, cx| {
+                window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            });
+        }
+
+        // Normal tab without holding `j` runs primary binding.
+        dispatch_down(cx, "tab", false);
+        dispatch_up(cx, "tab");
+        assert_eq!(*actions.borrow(), vec!["primary"]);
+        actions.borrow_mut().clear();
+
+        // Holding `j` does not trigger a `held_key_j` binding for `j` itself (even on repeat).
+        dispatch_down(cx, "j", false);
+        dispatch_down(cx, "j", true);
+        assert!(actions.borrow().is_empty());
+
+        // Pressing and repeating `tab` and `shift-tab` while `j` is held triggers the held-key binding.
+        dispatch_down(cx, "tab", false);
+        dispatch_down(cx, "tab", true);
+        dispatch_up(cx, "tab");
+        dispatch_down(cx, "shift-tab", false);
+        dispatch_up(cx, "shift-tab");
+        assert_eq!(
+            *actions.borrow(),
+            vec!["secondary", "secondary", "secondary"]
+        );
+        actions.borrow_mut().clear();
+
+        // Releasing `j` restores the normal binding.
+        dispatch_up(cx, "j");
+        dispatch_down(cx, "tab", false);
+        dispatch_up(cx, "tab");
+        assert_eq!(*actions.borrow(), vec!["primary"]);
+        actions.borrow_mut().clear();
+
+        // Holding Shift before pressing `j` (`shift-j`) still tracks `held_key_j`.
+        dispatch_down(cx, "shift-j", false);
+        dispatch_down(cx, "shift-tab", false);
+        dispatch_up(cx, "shift-tab");
+        dispatch_up(cx, "shift-j");
+        assert_eq!(*actions.borrow(), vec!["secondary"]);
+        actions.borrow_mut().clear();
+
+        // Focus changes clear held keys so they cannot stick across views.
+        dispatch_down(cx, "j", false);
+        cx.update(|window, cx| {
+            window.focus(&secondary_focus_handle, cx);
+            window.focus(&focus_handle, cx);
+            window.draw(cx).clear(cx);
+        });
+        dispatch_down(cx, "tab", false);
+        dispatch_up(cx, "tab");
+        assert_eq!(*actions.borrow(), vec!["primary"]);
+        actions.borrow_mut().clear();
+
+        // Window deactivation clears held keys even if KeyUp is delivered to another app.
+        dispatch_down(cx, "j", false);
+        let platform_window = cx.test_window(cx.window_handle());
+        platform_window.simulate_active_status_change(false);
+        platform_window.simulate_active_status_change(true);
+        dispatch_down(cx, "tab", false);
+        dispatch_up(cx, "tab");
+        assert_eq!(*actions.borrow(), vec!["primary"]);
+        actions.borrow_mut().clear();
+
+        // Synthetic single-tap `dispatch_keystroke` does not leave `held_key_j` stuck.
+        cx.simulate_keystrokes("j");
+        dispatch_down(cx, "tab", false);
+        dispatch_up(cx, "tab");
+        assert_eq!(*actions.borrow(), vec!["primary"]);
     }
 }

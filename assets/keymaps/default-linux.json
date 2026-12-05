@@ -290,8 +290,14 @@
     "use_key_equivalents": true,
     "bindings": {
       "enter": "agent::ToggleSelectedTranscriptEntry",
-      "alt-tab": "agent::SelectNextChatMessage",
-      "alt-shift-tab": "agent::SelectPreviousChatMessage",
+    },
+  },
+  {
+    "context": "AcpThread && !Editor && !Terminal && !menu && !Picker && !BufferSearchBar && held_key_j",
+    "use_key_equivalents": true,
+    "bindings": {
+      "tab": "agent::SelectNextChatMessage",
+      "shift-tab": "agent::SelectPreviousChatMessage",
     },
   },
   {

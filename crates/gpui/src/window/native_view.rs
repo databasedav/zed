@@ -346,6 +346,10 @@ impl Window {
         };
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+        let current_held_key = (!event.keystroke.is_modifier_key())
+            .then(|| super::normalized_held_key(&event.keystroke.key))
+            .flatten();
+        let held_key_contexts = self.held_key_context_identifiers(current_held_key.as_deref());
         let dispatch_tree = &self.rendered_frame.dispatch_tree;
         let pending = self.pending_input_keystrokes();
         let is_pending = pending.is_some();
@@ -353,13 +357,13 @@ impl Window {
             let mut input = pending.to_vec();
             input.push(event.keystroke.clone());
             let (bindings, is_pending, _) =
-                dispatch_tree.bindings_for_input(&input, &dispatch_path);
+                dispatch_tree.bindings_for_input(&input, &dispatch_path, &held_key_contexts);
             is_pending || !bindings.is_empty()
         });
         let is_reserved = !continues_pending && {
             let input = std::slice::from_ref(&event.keystroke);
             let (bindings, _, context_stack) =
-                dispatch_tree.bindings_for_input(input, &dispatch_path);
+                dispatch_tree.bindings_for_input(input, &dispatch_path, &held_key_contexts);
             let reserved_actions = view.reserved_actions.borrow();
             let is_reserved = |binding: &KeyBinding| {
                 reserved_actions.contains(&binding.action.as_any().type_id())
