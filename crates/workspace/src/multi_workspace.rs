@@ -53,6 +53,8 @@ actions!(
         NextThread,
         /// Activates the previous thread in sidebar order.
         PreviousThread,
+        /// Expands or collapses subagents for the active thread in the sidebar.
+        ToggleActiveThreadSubagents,
         /// Creates a new thread in the current workspace.
         NewThread,
         /// Moves the active project to a new window.
@@ -153,6 +155,9 @@ pub trait Sidebar: Focusable + Render + EventEmitter<SidebarEvent> + Sized {
     /// Activates the next or previous thread in sidebar order.
     fn cycle_thread(&mut self, _forward: bool, _window: &mut Window, _cx: &mut Context<Self>) {}
 
+    /// Expands or collapses subagents for the active thread in the sidebar.
+    fn toggle_active_thread_subagents(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
     /// Opens the modal that imports threads from external agents.
     fn import_threads(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 
@@ -183,6 +188,7 @@ pub trait SidebarHandle: 'static + Send + Sync {
     fn toggle_thread_switcher(&self, select_last: bool, window: &mut Window, cx: &mut App);
     fn cycle_project(&self, forward: bool, window: &mut Window, cx: &mut App);
     fn cycle_thread(&self, forward: bool, window: &mut Window, cx: &mut App);
+    fn toggle_active_thread_subagents(&self, window: &mut Window, cx: &mut App);
     fn import_threads(&self, window: &mut Window, cx: &mut App);
 
     fn is_threads_list_view_active(&self, cx: &App) -> bool;
@@ -264,6 +270,15 @@ impl<T: Sidebar> SidebarHandle for Entity<T> {
         window.defer(cx, move |window, cx| {
             entity.update(cx, |this, cx| {
                 this.cycle_thread(forward, window, cx);
+            });
+        });
+    }
+
+    fn toggle_active_thread_subagents(&self, window: &mut Window, cx: &mut App) {
+        let entity = self.clone();
+        window.defer(cx, move |window, cx| {
+            entity.update(cx, |this, cx| {
+                this.toggle_active_thread_subagents(window, cx);
             });
         });
     }
@@ -2347,6 +2362,13 @@ impl Render for MultiWorkspace {
                             }
                         }),
                     )
+                    .on_action(cx.listener(
+                        |this: &mut Self, _: &ToggleActiveThreadSubagents, window, cx| {
+                            if let Some(sidebar) = &this.sidebar {
+                                sidebar.toggle_active_thread_subagents(window, cx);
+                            }
+                        },
+                    ))
                     .when(self.project_group_keys().len() >= 2, |el| {
                         el.on_action(cx.listener(
                             |this: &mut Self, _: &MoveProjectToNewWindow, window, cx| {

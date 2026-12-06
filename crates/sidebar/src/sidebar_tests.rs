@@ -19031,3 +19031,219 @@ async fn test_parented_threads_collapse_by_default_expand_search_unparent_and_re
         ]
     );
 }
+
+#[gpui::test]
+async fn test_toggle_active_thread_subagents_from_parent_child_and_hidden_descendant(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let paths = PathList::new(&[std::path::PathBuf::from("/my-project")]);
+
+    let now = Utc::now();
+    let parent_sid = acp::SessionId::new(Arc::from("parent-sid"));
+    let other_sid = acp::SessionId::new(Arc::from("other-sid"));
+    let child_sid = acp::SessionId::new(Arc::from("child-sid"));
+    let leaf_child_sid = acp::SessionId::new(Arc::from("leaf-child-sid"));
+    let grandchild_sid = acp::SessionId::new(Arc::from("grandchild-sid"));
+
+    let parent_id = ThreadId::new();
+    let other_id = ThreadId::new();
+    let child_id = ThreadId::new();
+    let leaf_child_id = ThreadId::new();
+    let grandchild_id = ThreadId::new();
+
+    cx.update(|_window, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            let make = |thread_id, session_id, parent_session_id, title: &str, secs_ago: i64| {
+                let ts = now - chrono::Duration::seconds(secs_ago);
+                ThreadMetadata {
+                    thread_id,
+                    session_id: Some(session_id),
+                    parent_session_id,
+                    agent_id: AgentId::new("zed-agent"),
+                    title: Some(title.to_string().into()),
+                    title_override: None,
+                    updated_at: ts,
+                    created_at: Some(ts),
+                    interacted_at: Some(ts),
+                    worktree_paths: WorktreePaths::from_folder_paths(&paths),
+                    remote_connection: None,
+                    archived: false,
+                }
+            };
+            store.save(
+                make(parent_id, parent_sid.clone(), None, "Parent Thread", 1),
+                cx,
+            );
+            store.save(
+                make(other_id, other_sid.clone(), None, "Other Thread", 2),
+                cx,
+            );
+            store.save(
+                make(
+                    child_id,
+                    child_sid.clone(),
+                    Some(parent_sid.clone()),
+                    "Child With Grandchild",
+                    3,
+                ),
+                cx,
+            );
+            store.save(
+                make(
+                    leaf_child_id,
+                    leaf_child_sid.clone(),
+                    Some(parent_sid.clone()),
+                    "Leaf Child",
+                    4,
+                ),
+                cx,
+            );
+            store.save(
+                make(
+                    grandchild_id,
+                    grandchild_sid.clone(),
+                    Some(child_sid.clone()),
+                    "Grandchild",
+                    5,
+                ),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    let snapshot = |sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, _| {
+            sidebar
+                .contents
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    ListEntry::Thread(thread) => Some((
+                        thread.metadata.display_title().to_string(),
+                        thread.depth,
+                        thread.is_expanded_parent,
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+
+    let active_thread_id = |sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, _| match sidebar.active_entry.as_ref() {
+            Some(ActiveEntry::Thread { thread_id, .. }) => Some(*thread_id),
+            _ => None,
+        })
+    };
+
+    // Start with Parent Thread active and collapsed.
+    sidebar.update(cx, |sidebar, _| {
+        sidebar.active_entry = Some(ActiveEntry::Thread {
+            thread_id: parent_id,
+            session_id: Some(parent_sid.clone()),
+            workspace: workspace.clone(),
+        });
+    });
+
+    // 1. Toggle on collapsed parent expands its subagents and keeps active thread on parent.
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.toggle_active_thread_subagents_impl(window, cx);
+    });
+    assert_eq!(active_thread_id(&sidebar, cx), Some(parent_id));
+    assert_eq!(
+        snapshot(&sidebar, cx),
+        vec![
+            ("Parent Thread".to_string(), 0, true),
+            ("Child With Grandchild".to_string(), 1, false),
+            ("Leaf Child".to_string(), 1, false),
+            ("Other Thread".to_string(), 0, false),
+        ]
+    );
+
+    // 2. Tabbing forward (`cycle_thread_impl(true)`) enters the first child.
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.cycle_thread_impl(true, window, cx);
+    });
+    assert_eq!(active_thread_id(&sidebar, cx), Some(child_id));
+
+    // 3. Toggle on child that itself has grandchildren expands its grandchildren (stays on child).
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.toggle_active_thread_subagents_impl(window, cx);
+    });
+    assert_eq!(active_thread_id(&sidebar, cx), Some(child_id));
+    assert_eq!(
+        snapshot(&sidebar, cx),
+        vec![
+            ("Parent Thread".to_string(), 0, true),
+            ("Child With Grandchild".to_string(), 1, true),
+            ("Grandchild".to_string(), 2, false),
+            ("Leaf Child".to_string(), 1, false),
+            ("Other Thread".to_string(), 0, false),
+        ]
+    );
+
+    // 4. Tab into Grandchild (leaf) and toggle -> collapses Child and hops back up to Child.
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.cycle_thread_impl(true, window, cx);
+    });
+    assert_eq!(active_thread_id(&sidebar, cx), Some(grandchild_id));
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.toggle_active_thread_subagents_impl(window, cx);
+    });
+    assert_eq!(active_thread_id(&sidebar, cx), Some(child_id));
+    assert_eq!(
+        snapshot(&sidebar, cx),
+        vec![
+            ("Parent Thread".to_string(), 0, true),
+            ("Child With Grandchild".to_string(), 1, false),
+            ("Leaf Child".to_string(), 1, false),
+            ("Other Thread".to_string(), 0, false),
+        ]
+    );
+
+    // 5. Tab into Leaf Child and toggle -> collapses Parent and hops back up to Parent.
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.cycle_thread_impl(true, window, cx);
+    });
+    assert_eq!(active_thread_id(&sidebar, cx), Some(leaf_child_id));
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.toggle_active_thread_subagents_impl(window, cx);
+    });
+    assert_eq!(active_thread_id(&sidebar, cx), Some(parent_id));
+    assert_eq!(
+        snapshot(&sidebar, cx),
+        vec![
+            ("Parent Thread".to_string(), 0, false),
+            ("Other Thread".to_string(), 0, false),
+        ]
+    );
+
+    // 6. Toggle while active on a hidden descendant (parent collapsed) expands ancestor chain.
+    sidebar.update(cx, |sidebar, _| {
+        sidebar.active_entry = Some(ActiveEntry::Thread {
+            thread_id: grandchild_id,
+            session_id: Some(grandchild_sid.clone()),
+            workspace: workspace.clone(),
+        });
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.toggle_active_thread_subagents_impl(window, cx);
+    });
+    assert_eq!(active_thread_id(&sidebar, cx), Some(grandchild_id));
+    assert_eq!(
+        snapshot(&sidebar, cx),
+        vec![
+            ("Parent Thread".to_string(), 0, true),
+            ("Child With Grandchild".to_string(), 1, true),
+            ("Grandchild".to_string(), 2, false),
+            ("Leaf Child".to_string(), 1, false),
+            ("Other Thread".to_string(), 0, false),
+        ]
+    );
+}

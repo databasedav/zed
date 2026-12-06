@@ -73,7 +73,8 @@ use workspace::{
     CloseWindow, FocusWorkspaceSidebar, MoveProjectDown, MoveProjectUp, MultiWorkspace,
     MultiWorkspaceEvent, NextProject, NextThread, Open, OpenMode, PreviousProject, PreviousThread,
     ProjectGroupKey, RemovalIntent, SaveIntent, Sidebar as WorkspaceSidebar, SidebarSide, Toast,
-    ToggleWorkspaceSidebar, Workspace, notifications::NotificationId, sidebar_side_context_menu,
+    ToggleActiveThreadSubagents, ToggleWorkspaceSidebar, Workspace, notifications::NotificationId,
+    sidebar_side_context_menu,
 };
 
 use git_ui_core::worktree_labels::workspace_menu_worktree_labels;
@@ -8326,6 +8327,124 @@ impl Sidebar {
         self.cycle_thread_impl(false, window, cx);
     }
 
+    fn toggle_active_thread_subagents_impl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_ix = self.active_entry.as_ref().and_then(|active| {
+            self.contents
+                .entries
+                .iter()
+                .position(|entry| active.matches_entry(entry))
+        });
+
+        let Some(ix) = active_ix else {
+            let Some(ActiveEntry::Thread { thread_id, .. }) = self.active_entry.as_ref() else {
+                return;
+            };
+            let thread_id = *thread_id;
+            let ancestors = {
+                let store = ThreadMetadataStore::global(cx);
+                let store = store.read(cx);
+                let mut ancestors = Vec::new();
+                let mut visited = HashSet::new();
+                let mut cursor = store
+                    .entry(thread_id)
+                    .and_then(|entry| entry.parent_session_id.clone());
+                while let Some(parent_session_id) = cursor {
+                    if !visited.insert(parent_session_id.clone()) {
+                        break;
+                    }
+                    ancestors.push(parent_session_id.clone());
+                    cursor = store
+                        .entry_by_session(&parent_session_id)
+                        .and_then(|entry| entry.parent_session_id.clone());
+                }
+                ancestors
+            };
+            if ancestors.is_empty() {
+                return;
+            }
+            for ancestor_session_id in ancestors {
+                self.expanded_parent_threads.insert(ancestor_session_id);
+            }
+            self.update_entries(cx);
+            if let Some(revealed_ix) = self.active_entry.as_ref().and_then(|active| {
+                self.contents
+                    .entries
+                    .iter()
+                    .position(|entry| active.matches_entry(entry))
+            }) {
+                self.list_state.scroll_to_reveal_item(revealed_ix);
+            }
+            return;
+        };
+
+        match self.contents.entries.get(ix) {
+            Some(ListEntry::Thread(thread)) if thread.total_subagent_count > 0 => {
+                let was_expanded = thread.is_expanded_parent;
+                if let Some(session_id) = thread.metadata.session_id.clone() {
+                    self.toggle_parent_thread_expanded(session_id, cx);
+                    if !was_expanded {
+                        let parent_ix = self.active_entry.as_ref().and_then(|active| {
+                            self.contents
+                                .entries
+                                .iter()
+                                .position(|entry| active.matches_entry(entry))
+                        });
+                        if let Some(parent_ix) = parent_ix {
+                            let reveal_ix =
+                                (parent_ix + 1).min(self.contents.entries.len().saturating_sub(1));
+                            self.list_state.scroll_to_reveal_item(reveal_ix);
+                        }
+                    }
+                }
+            }
+            Some(ListEntry::Thread(thread)) if thread.depth > 0 => {
+                let target_depth = thread.depth - 1;
+                let parent = (0..ix).rev().find_map(|candidate_ix| {
+                    if let Some(ListEntry::Thread(candidate)) =
+                        self.contents.entries.get(candidate_ix)
+                        && candidate.depth == target_depth
+                    {
+                        Some((candidate.metadata.clone(), candidate.workspace.clone()))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((parent_metadata, parent_workspace)) = parent {
+                    if let Some(parent_session_id) = parent_metadata.session_id.clone() {
+                        self.set_parent_thread_expanded(parent_session_id, false, cx);
+                    }
+                    match parent_workspace {
+                        ThreadEntryWorkspace::Open(workspace) => {
+                            self.activate_thread(parent_metadata, &workspace, true, window, cx);
+                        }
+                        ThreadEntryWorkspace::Closed {
+                            folder_paths,
+                            project_group_key,
+                        } => {
+                            self.open_workspace_and_activate_thread(
+                                parent_metadata,
+                                folder_paths,
+                                &project_group_key,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_toggle_active_thread_subagents(
+        &mut self,
+        _: &ToggleActiveThreadSubagents,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_active_thread_subagents_impl(window, cx);
+    }
+
     fn render_no_results(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let has_query = self.has_filter_query(cx);
         let message = if has_query {
@@ -8969,6 +9088,10 @@ impl WorkspaceSidebar for Sidebar {
         self.cycle_thread_impl(forward, window, cx);
     }
 
+    fn toggle_active_thread_subagents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_active_thread_subagents_impl(window, cx);
+    }
+
     fn import_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // An open switcher may be previewing another workspace, and its
         // focus-loss handler would switch back once the modal takes focus,
@@ -9071,6 +9194,7 @@ impl Render for Sidebar {
             .on_action(cx.listener(Self::on_previous_project))
             .on_action(cx.listener(Self::on_next_thread))
             .on_action(cx.listener(Self::on_previous_thread))
+            .on_action(cx.listener(Self::on_toggle_active_thread_subagents))
             .on_action(cx.listener(|this, _: &OpenRecent, window, cx| {
                 this.recent_projects_popover_handle.toggle(window, cx);
             }))
