@@ -427,12 +427,14 @@ impl RenderOnce for ThreadItem {
             .collect();
 
         let has_worktree = !linked_worktrees.is_empty();
+        let has_badge = self.badge_slot.is_some();
 
         let has_metadata = has_project_name
             || has_project_paths
             || has_worktree
             || has_diff_stats
-            || has_timestamp;
+            || has_timestamp
+            || has_badge;
 
         let indent_level = self.indent_level;
         let guide_color = color.border_variant.opacity(0.6);
@@ -494,14 +496,6 @@ impl RenderOnce for ThreadItem {
                                 this.child(gradient_overlay)
                             }),
                     )
-                    .when_some(self.badge_slot, |this, slot| {
-                        this.child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .child(slot)
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-                        )
-                    })
                     .when(self.hovered, |this| {
                         this.when_some(self.action_slot, |this, slot| {
                             this.child(
@@ -531,6 +525,8 @@ impl RenderOnce for ThreadItem {
             .when(has_metadata, |this| {
                 this.child(
                     h_flex()
+                        .min_w_0()
+                        .w_full()
                         .gap_1p5()
                         .child(icon_container()) // Icon Spacing
                         .when(self.archived, |this| {
@@ -646,7 +642,18 @@ impl RenderOnce for ThreadItem {
                             this.child(
                                 Label::new(timestamp.clone())
                                     .size(LabelSize::Small)
-                                    .color(Color::Muted),
+                                    .color(Color::Muted)
+                                    .flex_shrink_0(),
+                            )
+                        })
+                        .when_some(self.badge_slot, |this, slot| {
+                            this.child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .child(slot)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    }),
                             )
                         }),
                 )
@@ -1092,5 +1099,95 @@ mod tests {
                 .map(|quad| quad.background)
                 .collect()
         })
+    }
+
+    #[gpui::test]
+    fn test_badge_slot_renders_on_second_row_and_isolates_clicks(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let (view, cx) = cx.add_window_view(|_, _| BadgeRowTestView {
+            thread_clicks: 0,
+            badge_clicks: 0,
+        });
+        let title_bounds = cx.debug_bounds("TITLE_SLOT").expect("title bounds");
+        let badge_bounds = cx.debug_bounds("BADGE_SLOT").expect("badge bounds");
+        let badge_only_bounds = cx
+            .debug_bounds("BADGE_ONLY_SLOT")
+            .expect("badge-only bounds");
+
+        assert!(
+            badge_bounds.top() >= title_bounds.bottom(),
+            "badge should render on the metadata second row below the title row (title={title_bounds:?}, badge={badge_bounds:?})"
+        );
+        assert!(
+            badge_only_bounds.size.width > px(0.) && badge_only_bounds.size.height > px(0.),
+            "badge should still render when no timestamp is present"
+        );
+
+        let badge_center = badge_bounds.center();
+        cx.simulate_mouse_move(badge_center, None, Modifiers::default());
+        cx.simulate_mouse_down(badge_center, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(badge_center, MouseButton::Left, Modifiers::default());
+        assert_eq!(view.read_with(cx, |view, _| view.badge_clicks), 1);
+        assert_eq!(view.read_with(cx, |view, _| view.thread_clicks), 0);
+
+        let title_center = title_bounds.center();
+        cx.simulate_mouse_move(title_center, None, Modifiers::default());
+        cx.simulate_mouse_down(title_center, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(title_center, MouseButton::Left, Modifiers::default());
+        assert_eq!(view.read_with(cx, |view, _| view.thread_clicks), 1);
+    }
+
+    struct BadgeRowTestView {
+        thread_clicks: usize,
+        badge_clicks: usize,
+    }
+
+    impl Render for BadgeRowTestView {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            v_flex()
+                .size_full()
+                .p(px(20.))
+                .gap_2()
+                .child(
+                    div().w(px(400.)).child(
+                        ThreadItem::new("thread-with-badge", "Thread title")
+                            .title_slot(
+                                div()
+                                    .debug_selector(|| "TITLE_SLOT".to_owned())
+                                    .child(Label::new("Thread title")),
+                            )
+                            .timestamp("4m")
+                            .badge_slot(
+                                h_flex()
+                                    .id("test-badge")
+                                    .debug_selector(|| "BADGE_SLOT".to_owned())
+                                    .px_1()
+                                    .py_0p5()
+                                    .child(Label::new("3 active").size(LabelSize::XSmall))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        cx.stop_propagation();
+                                        view.badge_clicks += 1;
+                                    })),
+                            )
+                            .on_click(cx.listener(|view, _, _, _| view.thread_clicks += 1)),
+                    ),
+                )
+                .child(
+                    div().w(px(400.)).child(
+                        ThreadItem::new("thread-badge-only", "Badge without timestamp").badge_slot(
+                            h_flex()
+                                .id("test-badge-only")
+                                .debug_selector(|| "BADGE_ONLY_SLOT".to_owned())
+                                .px_1()
+                                .py_0p5()
+                                .child(Label::new("1 active").size(LabelSize::XSmall)),
+                        ),
+                    ),
+                )
+        }
     }
 }
