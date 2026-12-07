@@ -1,6 +1,6 @@
 use crate::{
-    ItemHandle, MultiWorkspace, Pane, SidebarSide, ToggleWorkspaceSidebar,
-    sidebar_side_context_menu,
+    ItemHandle, MultiWorkspace, Pane, SidebarSide, ToggleCenterPane, ToggleWorkspaceSidebar,
+    Workspace, sidebar_side_context_menu,
 };
 use gpui::{
     Anchor, AnyView, App, Context, Decorations, Entity, FocusHandle, Focusable, IntoElement,
@@ -100,7 +100,9 @@ pub struct StatusBar {
     left_items: Vec<Box<dyn StatusItemViewHandle>>,
     right_items: Vec<Box<dyn StatusItemViewHandle>>,
     active_pane: Entity<Pane>,
+    workspace: WeakEntity<Workspace>,
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
+    center_pane_collapsed: bool,
     focus_handle: FocusHandle,
     _observe_active_pane: Subscription,
 }
@@ -213,6 +215,9 @@ impl StatusBar {
             .flex_shrink_0()
             .gap_1()
             .overflow_x_hidden()
+            .when(self.center_pane_collapsed, |this| {
+                this.child(self.render_center_pane_toggle(cx))
+            })
             .children(
                 self.right_items
                     .iter()
@@ -226,6 +231,31 @@ impl StatusBar {
                 sidebar.show_toggle && !sidebar.open && sidebar.side == SidebarSide::Right,
                 |this| this.child(self.render_sidebar_toggle(sidebar, cx)),
             )
+    }
+
+    fn render_center_pane_toggle(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+        let workspace = self.workspace.clone();
+        h_flex()
+            .gap_0p5()
+            .child(
+                Button::new("toggle-center-pane", "Show Editor")
+                    .start_icon(Icon::new(IconName::FileCode).size(IconSize::Small))
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Subtle)
+                    .tab_index(0isize)
+                    .aria_label("Show center pane")
+                    .tooltip(move |_, cx| {
+                        Tooltip::for_action("Show Center Pane", &ToggleCenterPane, cx)
+                    })
+                    .on_click(move |_, window, cx| {
+                        if let Some(workspace) = workspace.upgrade() {
+                            workspace.update(cx, |workspace, cx| {
+                                workspace.toggle_center_pane(window, cx);
+                            });
+                        }
+                    }),
+            )
+            .child(Divider::vertical().color(ui::DividerColor::Border))
     }
 
     fn render_sidebar_toggle(
@@ -325,6 +355,7 @@ pub fn add_hide_button_entry(menu: ContextMenu, hide: HideStatusItem) -> Context
 impl StatusBar {
     pub fn new(
         active_pane: &Entity<Pane>,
+        workspace: WeakEntity<Workspace>,
         multi_workspace: Option<WeakEntity<MultiWorkspace>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -333,7 +364,9 @@ impl StatusBar {
             left_items: Default::default(),
             right_items: Default::default(),
             active_pane: active_pane.clone(),
+            workspace,
             multi_workspace,
+            center_pane_collapsed: false,
             focus_handle: cx.focus_handle(),
             _observe_active_pane: cx.observe_in(active_pane, window, |this, _, window, cx| {
                 this.update_active_pane_item(window, cx)
@@ -341,6 +374,13 @@ impl StatusBar {
         };
         this.update_active_pane_item(window, cx);
         this
+    }
+
+    pub fn set_center_pane_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        if self.center_pane_collapsed != collapsed {
+            self.center_pane_collapsed = collapsed;
+            cx.notify();
+        }
     }
 
     pub fn set_multi_workspace(

@@ -490,6 +490,7 @@ impl Dock {
                 workspace.zoomed_position = None;
                 cx.emit(Event::ZoomChanged);
             }
+            workspace.handle_dock_changed(window, cx);
         })
         .detach();
 

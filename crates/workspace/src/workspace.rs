@@ -468,6 +468,8 @@ actions!(
         SuppressNotification,
         /// Toggles the bottom dock.
         ToggleBottomDock,
+        /// Toggles collapsing the center editor pane so open docks fill the window.
+        ToggleCenterPane,
         /// Toggles centered layout mode.
         ToggleCenteredLayout,
         /// Toggles edit prediction feature globally for all files.
@@ -1749,6 +1751,8 @@ pub struct Workspace {
     pane_history_timestamp: Arc<AtomicUsize>,
     bounds: Bounds<Pixels>,
     pub centered_layout: bool,
+    center_pane_collapsed: bool,
+    center_pane_restore_suppressed: bool,
     bounds_save_task_queued: Option<Task<()>>,
     on_prompt_for_new_path: Option<PromptForNewPath>,
     on_prompt_for_open_path: Option<PromptForOpenPath>,
@@ -2121,7 +2125,13 @@ impl Workspace {
             .flatten()
             .map(|mw| mw.downgrade());
         let status_bar = cx.new(|cx| {
-            let mut status_bar = StatusBar::new(&center_pane, multi_workspace.clone(), window, cx);
+            let mut status_bar = StatusBar::new(
+                &center_pane,
+                weak_handle.clone(),
+                multi_workspace.clone(),
+                window,
+                cx,
+            );
             status_bar.add_left_item(left_dock_buttons, window, cx);
             status_bar.add_right_item(right_dock_buttons, window, cx);
             status_bar.add_right_item(bottom_dock_buttons, window, cx);
@@ -2275,6 +2285,8 @@ impl Workspace {
             // This data will be incorrect, but it will be overwritten by the time it needs to be used.
             bounds: Default::default(),
             centered_layout: false,
+            center_pane_collapsed: false,
+            center_pane_restore_suppressed: false,
             bounds_save_task_queued: None,
             on_prompt_for_new_path: None,
             on_prompt_for_open_path: None,
@@ -2558,6 +2570,7 @@ impl Workspace {
                                         );
                                     });
                                 }
+                                workspace.maybe_restore_persisted_center_pane_collapsed(window, cx);
                                 cx.notify();
                             });
                         })
@@ -2682,12 +2695,13 @@ impl Workspace {
         }
     }
 
-    pub fn finish_dock_restoration(&self, cx: &mut App) {
+    pub fn finish_dock_restoration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for dock in [&self.left_dock, &self.bottom_dock, &self.right_dock] {
             dock.update(cx, |dock, _| {
                 dock.finish_restoration();
             });
         }
+        self.maybe_restore_persisted_center_pane_collapsed(window, cx);
     }
 
     /// Returns which dock currently has focus, or `None` if focus is in the
@@ -2854,6 +2868,36 @@ impl Workspace {
             .unwrap_or_default();
         let position = dock.position();
 
+        if self.center_pane_collapsed && position.axis() == Axis::Horizontal {
+            let bottom_dock_layout = WorkspaceSettings::get_global(cx).bottom_dock_layout;
+            let (left_sizing, right_sizing, _) =
+                self.collapsed_dock_layout_sizing(bottom_dock_layout, window, cx);
+            let this_sizing = match position {
+                DockPosition::Left => left_sizing,
+                DockPosition::Right => right_sizing,
+                DockPosition::Bottom => DockAxisSizing::Normal,
+            };
+            if this_sizing == DockAxisSizing::Fill {
+                let workspace_width = self.bounds.size.width;
+                if workspace_width <= Pixels::ZERO {
+                    return None;
+                }
+                let opposite_position = match position {
+                    DockPosition::Left => DockPosition::Right,
+                    DockPosition::Right => DockPosition::Left,
+                    DockPosition::Bottom => return None,
+                };
+                let opposite_dock = self.dock_at_position(opposite_position).read(cx);
+                let opposite_width = if opposite_dock.visible_panel().is_some() {
+                    self.dock_size(opposite_dock, window, cx)
+                        .unwrap_or(Pixels::ZERO)
+                } else {
+                    Pixels::ZERO
+                };
+                return Some((workspace_width - opposite_width).max(RESIZE_HANDLE_SIZE));
+            }
+        }
+
         let use_flex = panel.has_flexible_size(window, cx);
 
         if position.axis() == Axis::Horizontal
@@ -2865,19 +2909,18 @@ impl Workspace {
                 return None;
             }
             let flex = flex.max(0.001);
-            let center_column_count = self.center_full_height_column_count();
+            let center_column_count = self.effective_center_column_count(cx);
             let opposite = self.opposite_dock_panel_and_size_state(position, window, cx);
             if let Some(opposite_flex) = opposite.as_ref().and_then(|(_, s)| s.flex) {
-                let total_flex = flex + center_column_count + opposite_flex;
+                let total_flex = (flex + center_column_count + opposite_flex).max(0.001);
                 return Some((flex / total_flex * workspace_width).max(RESIZE_HANDLE_SIZE));
             } else {
                 let opposite_fixed = opposite
                     .map(|(panel, s)| s.size.unwrap_or_else(|| panel.default_size(window, cx)))
                     .unwrap_or_default();
                 let available = (workspace_width - opposite_fixed).max(RESIZE_HANDLE_SIZE);
-                return Some(
-                    (flex / (flex + center_column_count) * available).max(RESIZE_HANDLE_SIZE),
-                );
+                let total_flex = (flex + center_column_count).max(0.001);
+                return Some((flex / total_flex * available).max(RESIZE_HANDLE_SIZE));
             }
         }
 
@@ -2904,18 +2947,20 @@ impl Workspace {
             return None;
         }
 
-        let center_column_count = self.center_full_height_column_count();
+        let center_column_count = self.effective_center_column_count(cx);
         let opposite = self.opposite_dock_panel_and_size_state(position, window, cx);
         if let Some(opposite_flex) = opposite.as_ref().and_then(|(_, s)| s.flex) {
             let size = size.clamp(px(0.), workspace_width - px(1.));
             Some((size * (center_column_count + opposite_flex) / (workspace_width - size)).max(0.0))
-        } else {
+        } else if center_column_count > 0.0 {
             let opposite_width = opposite
                 .map(|(panel, s)| s.size.unwrap_or_else(|| panel.default_size(window, cx)))
                 .unwrap_or_default();
             let available = (workspace_width - opposite_width).max(RESIZE_HANDLE_SIZE);
             let remaining = (available - size).max(px(1.));
             Some((size * center_column_count / remaining).max(0.0))
+        } else {
+            None
         }
     }
 
@@ -2931,6 +2976,20 @@ impl Workspace {
             DockPosition::Bottom => return None,
         };
 
+        if self.center_pane_collapsed {
+            let bottom_dock_layout = WorkspaceSettings::get_global(cx).bottom_dock_layout;
+            let (left_sizing, right_sizing, _) =
+                self.collapsed_dock_layout_sizing(bottom_dock_layout, window, cx);
+            let opposite_sizing = match opposite_position {
+                DockPosition::Left => left_sizing,
+                DockPosition::Right => right_sizing,
+                DockPosition::Bottom => DockAxisSizing::Normal,
+            };
+            if opposite_sizing == DockAxisSizing::Fill {
+                return None;
+            }
+        }
+
         let opposite_dock = self.dock_at_position(opposite_position).read(cx);
         let panel = opposite_dock.visible_panel()?;
         let mut size_state = opposite_dock
@@ -2944,6 +3003,112 @@ impl Workspace {
 
     fn center_full_height_column_count(&self) -> f32 {
         self.center.full_height_column_count().max(1) as f32
+    }
+
+    fn effective_center_column_count(&self, cx: &App) -> f32 {
+        if !self.center_pane_collapsed {
+            return self.center_full_height_column_count();
+        }
+        let bottom_open = self.bottom_dock.read(cx).visible_panel().is_some();
+        let bottom_dock_layout = WorkspaceSettings::get_global(cx).bottom_dock_layout;
+        if !bottom_open || bottom_dock_layout == BottomDockLayout::Full {
+            0.0
+        } else {
+            1.0
+        }
+    }
+
+    fn collapsed_horizontal_pair_sizing(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> (DockAxisSizing, DockAxisSizing) {
+        let left_panel = self.left_dock.read(cx).visible_panel().cloned();
+        let right_panel = self.right_dock.read(cx).visible_panel().cloned();
+
+        match (left_panel, right_panel) {
+            (Some(_), None) => (DockAxisSizing::Fill, DockAxisSizing::Normal),
+            (None, Some(_)) => (DockAxisSizing::Normal, DockAxisSizing::Fill),
+            (None, None) => (DockAxisSizing::Normal, DockAxisSizing::Normal),
+            (Some(left), Some(right)) => {
+                let left_flex = left.has_flexible_size(window, cx);
+                let right_flex = right.has_flexible_size(window, cx);
+                match (left_flex, right_flex) {
+                    (true, true) => (DockAxisSizing::Normal, DockAxisSizing::Normal),
+                    (true, false) => (DockAxisSizing::Fill, DockAxisSizing::Normal),
+                    (false, true) => (DockAxisSizing::Normal, DockAxisSizing::Fill),
+                    (false, false) => {
+                        if left.supports_flexible_size(cx) && !right.supports_flexible_size(cx) {
+                            (DockAxisSizing::Fill, DockAxisSizing::Normal)
+                        } else {
+                            (DockAxisSizing::Normal, DockAxisSizing::Fill)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn collapsed_dock_layout_sizing(
+        &self,
+        bottom_dock_layout: BottomDockLayout,
+        window: &Window,
+        cx: &App,
+    ) -> (DockAxisSizing, DockAxisSizing, DockAxisSizing) {
+        let left_open = self.left_dock.read(cx).visible_panel().is_some();
+        let right_open = self.right_dock.read(cx).visible_panel().is_some();
+        let bottom_open = self.bottom_dock.read(cx).visible_panel().is_some();
+
+        if !bottom_open {
+            let (left, right) = self.collapsed_horizontal_pair_sizing(window, cx);
+            return (left, right, DockAxisSizing::Normal);
+        }
+
+        if !left_open && !right_open {
+            return (
+                DockAxisSizing::Normal,
+                DockAxisSizing::Normal,
+                DockAxisSizing::Fill,
+            );
+        }
+
+        match bottom_dock_layout {
+            BottomDockLayout::Full => {
+                let (left, right) = self.collapsed_horizontal_pair_sizing(window, cx);
+                (left, right, DockAxisSizing::Normal)
+            }
+            BottomDockLayout::Contained => (
+                DockAxisSizing::Normal,
+                DockAxisSizing::Normal,
+                DockAxisSizing::Fill,
+            ),
+            BottomDockLayout::LeftAligned => (
+                if left_open {
+                    DockAxisSizing::Fill
+                } else {
+                    DockAxisSizing::Normal
+                },
+                DockAxisSizing::Normal,
+                if left_open {
+                    DockAxisSizing::Normal
+                } else {
+                    DockAxisSizing::Fill
+                },
+            ),
+            BottomDockLayout::RightAligned => (
+                DockAxisSizing::Normal,
+                if right_open {
+                    DockAxisSizing::Fill
+                } else {
+                    DockAxisSizing::Normal
+                },
+                if right_open {
+                    DockAxisSizing::Normal
+                } else {
+                    DockAxisSizing::Fill
+                },
+            ),
+        }
     }
 
     pub fn default_dock_flex(&self, position: DockPosition) -> Option<f32> {
@@ -4851,12 +5016,234 @@ impl Workspace {
         }
 
         if focus_center {
-            self.active_pane
-                .update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx))
+            if self.center_pane_collapsed {
+                if let Some(focus_handle) = self.preferred_open_dock_focus_handle(cx) {
+                    window.focus(&focus_handle, cx);
+                } else {
+                    self.set_center_pane_collapsed_inner(false, true, true, window, cx);
+                }
+            } else {
+                self.active_pane
+                    .update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx));
+            }
+        } else if self.center_pane_collapsed && !self.has_visible_dock(cx) {
+            self.set_center_pane_collapsed_inner(false, true, true, window, cx);
         }
 
         cx.notify();
         self.serialize_workspace(window, cx);
+    }
+
+    pub fn is_center_pane_collapsed(&self) -> bool {
+        self.center_pane_collapsed
+    }
+
+    pub fn toggle_center_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_center_pane_collapsed(!self.center_pane_collapsed, window, cx);
+    }
+
+    pub fn set_center_pane_collapsed(
+        &mut self,
+        collapsed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_center_pane_collapsed_inner(collapsed, true, !collapsed, window, cx);
+    }
+
+    fn set_center_pane_collapsed_inner(
+        &mut self,
+        collapsed: bool,
+        persist: bool,
+        focus_center_on_reveal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.center_pane_restore_suppressed = true;
+        if collapsed {
+            if !self.has_visible_dock(cx) {
+                return;
+            }
+            if self.zoomed.is_some() {
+                for pane in &self.panes {
+                    pane.update(cx, |pane, cx| pane.set_zoomed(false, cx));
+                }
+                for dock in self.all_docks() {
+                    dock.update(cx, |dock, cx| dock.zoom_out(window, cx));
+                }
+                self.zoomed = None;
+                self.zoomed_position = None;
+                cx.emit(Event::ZoomChanged);
+            }
+            if !self.center_pane_collapsed {
+                self.center_pane_collapsed = true;
+                self.status_bar.update(cx, |status_bar, cx| {
+                    status_bar.set_center_pane_collapsed(true, cx);
+                });
+                if persist {
+                    self.persist_center_pane_collapsed(cx);
+                }
+            }
+            let focus_in_dock = self.focused_dock_position(window, cx).is_some();
+            let focus_in_sidebar = self
+                .sidebar_focus_handle
+                .as_ref()
+                .is_some_and(|handle| handle.contains_focused(window, cx));
+            if !focus_in_dock && !focus_in_sidebar {
+                if let Some(focus_handle) = self.preferred_open_dock_focus_handle(cx) {
+                    window.focus(&focus_handle, cx);
+                }
+            }
+            cx.notify();
+        } else {
+            if !self.center_pane_collapsed {
+                return;
+            }
+            self.center_pane_collapsed = false;
+            self.status_bar.update(cx, |status_bar, cx| {
+                status_bar.set_center_pane_collapsed(false, cx);
+            });
+            if persist {
+                self.persist_center_pane_collapsed(cx);
+            }
+            if focus_center_on_reveal {
+                let target_pane = self
+                    .last_active_center_pane
+                    .as_ref()
+                    .and_then(|pane| pane.upgrade())
+                    .unwrap_or_else(|| self.active_pane.clone());
+                let focus_handle = target_pane
+                    .read(cx)
+                    .active_item()
+                    .map(|item| item.item_focus_handle(cx))
+                    .unwrap_or_else(|| target_pane.read(cx).focus_handle(cx));
+                window.focus(&focus_handle, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_dock_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.center_pane_collapsed
+            && !self.restoring_workspace.get()
+            && !self.has_visible_dock(cx)
+        {
+            self.set_center_pane_collapsed_inner(false, true, true, window, cx);
+        }
+    }
+
+    fn has_visible_dock(&self, cx: &App) -> bool {
+        self.all_docks()
+            .into_iter()
+            .any(|dock| dock.read(cx).visible_panel().is_some())
+    }
+
+    fn preferred_open_dock_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
+        let docks = [&self.right_dock, &self.left_dock, &self.bottom_dock];
+        docks
+            .iter()
+            .find_map(|dock| {
+                let panel = dock.read(cx).visible_panel()?;
+                panel
+                    .supports_flexible_size(cx)
+                    .then(|| panel.activation_focus_handle(cx))
+            })
+            .or_else(|| {
+                docks.iter().find_map(|dock| {
+                    dock.read(cx)
+                        .visible_panel()
+                        .map(|panel| panel.activation_focus_handle(cx))
+                })
+            })
+    }
+
+    fn reveal_center_pane(&mut self, cx: &mut Context<Self>) {
+        if self.restoring_workspace.get() {
+            return;
+        }
+        self.center_pane_restore_suppressed = true;
+        if !self.center_pane_collapsed {
+            return;
+        }
+        self.center_pane_collapsed = false;
+        self.status_bar.update(cx, |status_bar, cx| {
+            status_bar.set_center_pane_collapsed(false, cx);
+        });
+        self.persist_center_pane_collapsed(cx);
+        cx.notify();
+    }
+
+    fn reveal_center_pane_in_app(&mut self, cx: &mut App) {
+        if self.restoring_workspace.get() {
+            return;
+        }
+        self.center_pane_restore_suppressed = true;
+        if !self.center_pane_collapsed {
+            return;
+        }
+        self.center_pane_collapsed = false;
+        self.status_bar.update(cx, |status_bar, cx| {
+            status_bar.set_center_pane_collapsed(false, cx);
+        });
+        self.persist_center_pane_collapsed(cx);
+        cx.notify(self.weak_self.entity_id());
+    }
+
+    fn persist_center_pane_collapsed(&self, cx: &mut App) {
+        let Some(workspace_id) = self
+            .database_id()
+            .map(|id| i64::from(id).to_string())
+            .or_else(|| self.session_id())
+        else {
+            return;
+        };
+
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        let value = if self.center_pane_collapsed {
+            "true".to_string()
+        } else {
+            "false".to_string()
+        };
+        cx.background_spawn(async move {
+            let scope = kvp.scoped(CENTER_PANE_COLLAPSED_STATE_KEY);
+            scope.write(workspace_id, value).await
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn load_persisted_center_pane_collapsed(&self, cx: &App) -> bool {
+        let Some(workspace_id) = self
+            .database_id()
+            .map(|id| i64::from(id).to_string())
+            .or_else(|| self.session_id())
+        else {
+            return false;
+        };
+
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        let scope = kvp.scoped(CENTER_PANE_COLLAPSED_STATE_KEY);
+        scope
+            .read(&workspace_id)
+            .log_err()
+            .flatten()
+            .is_some_and(|value| value == "true")
+    }
+
+    fn maybe_restore_persisted_center_pane_collapsed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.center_pane_restore_suppressed
+            || self.center_pane_collapsed
+            || self.zoomed.is_some()
+            || !self.has_visible_dock(cx)
+        {
+            return;
+        }
+        if self.load_persisted_center_pane_collapsed(cx) {
+            self.set_center_pane_collapsed_inner(true, false, false, window, cx);
+        }
     }
 
     fn active_dock(&self, window: &Window, cx: &Context<Self>) -> Option<&Entity<Dock>> {
@@ -4871,6 +5258,13 @@ impl Workspace {
             dock.update(cx, |dock, cx| {
                 dock.set_open(false, window, cx);
             });
+            if self.center_pane_collapsed {
+                if let Some(focus_handle) = self.preferred_open_dock_focus_handle(cx) {
+                    window.focus(&focus_handle, cx);
+                } else {
+                    self.set_center_pane_collapsed_inner(false, true, true, window, cx);
+                }
+            }
             return true;
         }
         false
@@ -4882,6 +5276,10 @@ impl Workspace {
             dock.update(cx, |dock, cx| {
                 dock.set_open(false, window, cx);
             });
+        }
+
+        if self.center_pane_collapsed {
+            self.set_center_pane_collapsed_inner(false, true, false, window, cx);
         }
 
         cx.focus_self(window);
@@ -4956,7 +5354,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<T>> {
-        let panel = self.focus_or_unfocus_panel::<T>(window, cx, &mut |_, _, _| true)?;
+        let panel = self.focus_or_unfocus_panel::<T>(window, cx, true, &mut |_, _, _| true)?;
         panel.to_any().downcast().ok()
     }
 
@@ -4969,14 +5367,28 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let close_on_toggle = WorkspaceSettings::get_global(cx).close_panel_on_toggle;
+        let defer_center_focus = self.center_pane_collapsed && close_on_toggle;
         let mut did_focus_panel = false;
-        self.focus_or_unfocus_panel::<T>(window, cx, &mut |panel, window, cx| {
-            did_focus_panel = !panel.panel_focus_handle(cx).contains_focused(window, cx);
-            did_focus_panel
-        });
+        self.focus_or_unfocus_panel::<T>(
+            window,
+            cx,
+            !defer_center_focus,
+            &mut |panel, window, cx| {
+                did_focus_panel = !panel.panel_focus_handle(cx).contains_focused(window, cx);
+                did_focus_panel
+            },
+        );
 
-        if !did_focus_panel && WorkspaceSettings::get_global(cx).close_panel_on_toggle {
+        if !did_focus_panel && close_on_toggle {
             self.close_panel::<T>(window, cx);
+            if self.center_pane_collapsed {
+                if let Some(focus_handle) = self.preferred_open_dock_focus_handle(cx) {
+                    window.focus(&focus_handle, cx);
+                } else {
+                    self.set_center_pane_collapsed_inner(false, true, true, window, cx);
+                }
+            }
         }
 
         telemetry::event!(
@@ -4989,10 +5401,16 @@ impl Workspace {
     }
 
     pub fn focus_center_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_center_pane(cx);
         if let Some(item) = self.active_item(cx) {
             item.item_focus_handle(cx).focus(window, cx);
         } else {
-            log::error!("Could not find a focus target when switching focus to the center panes",);
+            let center_pane = self
+                .last_active_center_pane
+                .as_ref()
+                .and_then(|pane| pane.upgrade())
+                .unwrap_or_else(|| self.center.first_pane());
+            center_pane.read(cx).focus_handle(cx).focus(window, cx);
         }
     }
 
@@ -5027,13 +5445,14 @@ impl Workspace {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
+        focus_center_on_unfocus: bool,
         should_focus: &mut dyn FnMut(&dyn PanelHandle, &mut Window, &mut Context<Dock>) -> bool,
     ) -> Option<Arc<dyn PanelHandle>> {
         let mut result_panel = None;
         let mut serialize = false;
+        let mut focus_center = false;
         for dock in self.all_docks() {
             if let Some(panel_index) = dock.read(cx).panel_index_for_type::<T>() {
-                let mut focus_center = false;
                 let panel = dock.update(cx, |dock, cx| {
                     dock.activate_panel(panel_index, window, cx);
 
@@ -5049,15 +5468,16 @@ impl Workspace {
                     panel
                 });
 
-                if focus_center {
-                    self.active_pane
-                        .update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx))
-                }
-
                 result_panel = panel;
                 serialize = true;
                 break;
             }
+        }
+
+        if focus_center && focus_center_on_unfocus {
+            self.reveal_center_pane(cx);
+            self.active_pane
+                .update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx))
         }
 
         if serialize {
@@ -5125,6 +5545,13 @@ impl Workspace {
                     None
                 }
             })
+            .or_else(|| {
+                if self.center_pane_collapsed {
+                    self.preferred_open_dock_focus_handle(cx)
+                } else {
+                    None
+                }
+            })
             .unwrap_or_else(|| self.active_pane.read(cx).focus_handle(cx))
     }
 
@@ -5156,8 +5583,24 @@ impl Workspace {
         }
 
         if focus_center {
-            self.active_pane
-                .update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx))
+            if self.center_pane_collapsed {
+                if let Some(focus_handle) = dock_to_reveal
+                    .and_then(|pos| {
+                        self.dock_at_position(pos)
+                            .read(cx)
+                            .active_panel()
+                            .map(|panel| panel.activation_focus_handle(cx))
+                    })
+                    .or_else(|| self.preferred_open_dock_focus_handle(cx))
+                {
+                    window.focus(&focus_handle, cx);
+                } else {
+                    self.set_center_pane_collapsed_inner(false, true, true, window, cx);
+                }
+            } else {
+                self.active_pane
+                    .update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx));
+            }
         }
 
         if self.zoomed_position != dock_to_reveal {
@@ -5202,6 +5645,7 @@ impl Workspace {
     ) -> bool {
         if let Some(center_pane) = self.last_active_center_pane.clone() {
             if let Some(center_pane) = center_pane.upgrade() {
+                self.reveal_center_pane(cx);
                 center_pane.update(cx, |pane, cx| {
                     pane.add_item(item, true, true, None, window, cx)
                 });
@@ -5243,6 +5687,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if self.panes.contains(&pane) {
+            self.reveal_center_pane_in_app(cx);
+        }
         pane.update(cx, |pane, cx| {
             pane.add_item(
                 item,
@@ -5370,7 +5817,7 @@ impl Workspace {
                 requested_pane
             };
 
-            pane.update_in(cx, |pane, window, cx| {
+            let item = pane.update_in(cx, |pane, window, cx| {
                 pane.open_item(
                     project_entry_id,
                     project_path,
@@ -5382,7 +5829,17 @@ impl Workspace {
                     cx,
                     build_item,
                 )
-            })
+            })?;
+            if let Some(pane) = pane.upgrade() {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        if workspace.panes.contains(&pane) {
+                            workspace.reveal_center_pane(cx);
+                        }
+                    })
+                    .log_err();
+            }
+            Ok(item)
         })
     }
 
@@ -5921,6 +6378,7 @@ impl Workspace {
                 .map(|ix| (pane.clone(), ix))
         });
         if let Some((pane, ix)) = result {
+            self.reveal_center_pane_in_app(cx);
             pane.update(cx, |pane, cx| {
                 pane.activate_item(ix, activate_pane, focus_item, window, cx)
             });
@@ -5936,6 +6394,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reveal_center_pane(cx);
         let panes = self.center.panes();
         if let Some(pane) = panes.get(action.0).map(|p| (*p).clone()) {
             window.focus(&pane.focus_handle(cx), cx);
@@ -5997,6 +6456,7 @@ impl Workspace {
     }
 
     pub fn activate_next_pane(&mut self, window: &mut Window, cx: &mut App) {
+        self.reveal_center_pane_in_app(cx);
         let panes = self.center.panes();
         if let Some(ix) = panes.iter().position(|pane| **pane == self.active_pane) {
             let next_ix = (ix + 1) % panes.len();
@@ -6006,6 +6466,7 @@ impl Workspace {
     }
 
     pub fn activate_previous_pane(&mut self, window: &mut Window, cx: &mut App) {
+        self.reveal_center_pane_in_app(cx);
         let panes = self.center.panes();
         if let Some(ix) = panes.iter().position(|pane| **pane == self.active_pane) {
             let prev_ix = cmp::min(ix.wrapping_sub(1), panes.len() - 1);
@@ -6015,6 +6476,7 @@ impl Workspace {
     }
 
     pub fn activate_last_pane(&mut self, window: &mut Window, cx: &mut App) {
+        self.reveal_center_pane_in_app(cx);
         let last_pane = self.center.last_pane();
         window.focus(&last_pane.focus_handle(cx), cx);
     }
@@ -6058,6 +6520,9 @@ impl Workspace {
         };
 
         let get_last_active_pane = || {
+            if self.center_pane_collapsed {
+                return None;
+            }
             let pane = self
                 .last_active_center_pane
                 .clone()
@@ -6070,6 +6535,8 @@ impl Workspace {
                 .upgrade()?;
             (pane.read(cx).items_len() != 0).then_some(pane)
         };
+
+        let bottom_dock_layout = WorkspaceSettings::get_global(cx).bottom_dock_layout;
 
         let try_dock =
             |dock: &Entity<Dock>| dock.read(cx).is_open().then(|| Target::Dock(dock.clone()));
@@ -6139,6 +6606,10 @@ impl Workspace {
             (Origin::LeftDock, SplitDirection::Right) => {
                 if let Some(last_active_pane) = get_last_active_pane() {
                     Some(Target::Pane(last_active_pane))
+                } else if self.center_pane_collapsed
+                    && bottom_dock_layout != BottomDockLayout::Contained
+                {
+                    try_dock(&self.right_dock).or_else(|| try_dock(&self.bottom_dock))
                 } else {
                     try_dock(&self.bottom_dock).or_else(|| try_dock(&self.right_dock))
                 }
@@ -6155,7 +6626,22 @@ impl Workspace {
             (Origin::LeftDock, SplitDirection::Down)
             | (Origin::RightDock, SplitDirection::Down) => try_dock(&self.bottom_dock),
 
-            (Origin::BottomDock, SplitDirection::Up) => get_last_active_pane().map(Target::Pane),
+            (Origin::BottomDock, SplitDirection::Up) => {
+                if let Some(last_active_pane) = get_last_active_pane() {
+                    Some(Target::Pane(last_active_pane))
+                } else if self.center_pane_collapsed {
+                    match bottom_dock_layout {
+                        BottomDockLayout::Full => {
+                            try_dock(&self.right_dock).or_else(|| try_dock(&self.left_dock))
+                        }
+                        BottomDockLayout::LeftAligned => try_dock(&self.left_dock),
+                        BottomDockLayout::RightAligned => try_dock(&self.right_dock),
+                        BottomDockLayout::Contained => None,
+                    }
+                } else {
+                    None
+                }
+            }
             (Origin::BottomDock, SplitDirection::Left) => {
                 let dock_target = try_dock(&self.left_dock);
                 if sidebar_on_right {
@@ -6176,6 +6662,10 @@ impl Workspace {
             (Origin::RightDock, SplitDirection::Left) => {
                 if let Some(last_active_pane) = get_last_active_pane() {
                     Some(Target::Pane(last_active_pane))
+                } else if self.center_pane_collapsed
+                    && bottom_dock_layout != BottomDockLayout::Contained
+                {
+                    try_dock(&self.left_dock).or_else(|| try_dock(&self.bottom_dock))
                 } else {
                     try_dock(&self.bottom_dock).or_else(|| try_dock(&self.left_dock))
                 }
@@ -6433,14 +6923,21 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let mut serialize_workspace = true;
+        let is_center_pane = self.panes.contains(pane);
         match event {
             pane::Event::AddItem { item } => {
+                if is_center_pane {
+                    self.reveal_center_pane(cx);
+                }
                 item.added_to_pane(self, pane.clone(), window, cx);
                 cx.emit(Event::ItemAdded {
                     item: item.boxed_clone(),
                 });
             }
             pane::Event::Split { direction, mode } => {
+                if is_center_pane {
+                    self.reveal_center_pane(cx);
+                }
                 match mode {
                     SplitMode::ClonePane => {
                         self.split_and_clone(pane.clone(), *direction, window, cx)
@@ -6467,6 +6964,9 @@ impl Workspace {
                 local,
                 focus_changed,
             } => {
+                if is_center_pane && (*local || *focus_changed) {
+                    self.reveal_center_pane(cx);
+                }
                 window.invalidate_character_coordinates();
 
                 pane.update(cx, |pane, _| {
@@ -6522,10 +7022,16 @@ impl Workspace {
                 });
             }
             pane::Event::Focus => {
+                if is_center_pane && self.center_pane_collapsed {
+                    self.reveal_center_pane(cx);
+                }
                 window.invalidate_character_coordinates();
                 self.handle_pane_focused(pane.clone(), window, cx);
             }
             pane::Event::ZoomIn => {
+                if is_center_pane {
+                    self.reveal_center_pane(cx);
+                }
                 if *pane == self.active_pane {
                     self.maximized_pane = None;
                     pane.update(cx, |pane, cx| pane.set_zoomed(true, cx));
@@ -6571,6 +7077,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<Pane> {
+        self.reveal_center_pane(cx);
         let new_pane = self.add_pane(window, cx);
         self.center
             .split(&pane_to_split, &new_pane, split_direction);
@@ -6585,6 +7092,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reveal_center_pane(cx);
         let Some(item) = pane.update(cx, |pane, cx| pane.take_active_item(window, cx)) else {
             return;
         };
@@ -8413,6 +8921,7 @@ impl Workspace {
                 }
 
                 workspace.restoring_workspace.set(false);
+                workspace.maybe_restore_persisted_center_pane_collapsed(window, cx);
                 cx.notify();
             })?;
 
@@ -8693,6 +9202,11 @@ impl Workspace {
                 }),
             )
             .on_action(cx.listener(Self::toggle_all_docks))
+            .on_action(cx.listener(
+                |workspace: &mut Workspace, _: &ToggleCenterPane, window, cx| {
+                    workspace.toggle_center_pane(window, cx);
+                },
+            ))
             .on_action(cx.listener(
                 |workspace: &mut Workspace, _: &ClearAllNotifications, _, cx| {
                     workspace.clear_all_notifications(cx);
@@ -9076,6 +9590,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reveal_center_pane(cx);
         if self.zoomed.is_some() {
             self.active_pane.update(cx, |pane, cx| {
                 pane.set_zoomed(false, cx);
@@ -9114,6 +9629,7 @@ impl Workspace {
         &self,
         position: DockPosition,
         dock: &Entity<Dock>,
+        sizing: DockAxisSizing,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Stateful<Div>> {
@@ -9144,6 +9660,7 @@ impl Workspace {
 
         let mut container = div()
             .id(dock_element_id)
+            .debug_selector(move || dock_element_id.to_string())
             .when(dock_is_open, |this| {
                 this.role(gpui::Role::Complementary)
                     .aria_label(dock_label)
@@ -9165,44 +9682,289 @@ impl Workspace {
             let size_state = dock.stored_panel_size_state(panel.as_ref());
             let min_size = panel.min_size(window, cx);
             if position.axis() == Axis::Horizontal {
-                let use_flexible = panel.has_flexible_size(window, cx);
-                let flex_grow = if use_flexible {
-                    size_state
-                        .and_then(|state| state.flex)
-                        .or_else(|| self.default_dock_flex(position))
-                } else {
-                    None
-                };
-                if let Some(grow) = flex_grow {
-                    let grow = (grow / self.center_full_height_column_count()).max(0.001);
+                if sizing == DockAxisSizing::Fill {
                     let style = container.style();
-                    style.flex_grow = Some(grow);
+                    style.flex_grow = Some(1.0);
                     style.flex_shrink = Some(1.0);
                     style.flex_basis = Some(relative(0.).into());
+                    container = container.h_full();
                 } else {
-                    let size = size_state
-                        .and_then(|state| state.size)
-                        .unwrap_or_else(|| panel.default_size(window, cx));
-                    container = container.w(size);
-                    // Allow the fixed-width dock to shrink when there isn't
-                    // enough space (e.g. when the sidebar is open). The
-                    // stored size is preserved so the dock expands back
-                    // when space becomes available.
-                    let style = container.style();
-                    style.flex_shrink = Some(1.0);
+                    let use_flexible = panel.has_flexible_size(window, cx);
+                    let flex_grow = if use_flexible {
+                        size_state
+                            .and_then(|state| state.flex)
+                            .or_else(|| self.default_dock_flex(position))
+                    } else {
+                        None
+                    };
+                    if let Some(grow) = flex_grow {
+                        let grow =
+                            (grow / self.effective_center_column_count(cx).max(1.0)).max(0.001);
+                        let style = container.style();
+                        style.flex_grow = Some(grow);
+                        style.flex_shrink = Some(1.0);
+                        style.flex_basis = Some(relative(0.).into());
+                    } else {
+                        let size = size_state
+                            .and_then(|state| state.size)
+                            .unwrap_or_else(|| panel.default_size(window, cx));
+                        container = container.w(size);
+                        // Allow the fixed-width dock to shrink when there isn't
+                        // enough space (e.g. when the sidebar is open). The
+                        // stored size is preserved so the dock expands back
+                        // when space becomes available.
+                        let style = container.style();
+                        style.flex_shrink = Some(1.0);
+                    }
                 }
                 if let Some(min) = min_size {
                     container = container.min_w(min);
+                }
+            } else if sizing == DockAxisSizing::Fill {
+                let style = container.style();
+                style.flex_grow = Some(1.0);
+                style.flex_shrink = Some(1.0);
+                style.flex_basis = Some(relative(0.).into());
+                container = container.w_full();
+                if let Some(min) = min_size {
+                    container = container.min_h(min);
                 }
             } else {
                 let size = size_state
                     .and_then(|state| state.size)
                     .unwrap_or_else(|| panel.default_size(window, cx));
-                container = container.h(size);
+                container = container.w_full().h(size);
             }
         }
 
         Some(container)
+    }
+
+    fn render_collapsed_center_docks(
+        &self,
+        bottom_dock_layout: BottomDockLayout,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Div {
+        let left_open = self.left_dock.read(cx).visible_panel().is_some();
+        let right_open = self.right_dock.read(cx).visible_panel().is_some();
+        let bottom_open = self.bottom_dock.read(cx).visible_panel().is_some();
+        let (left_sizing, right_sizing, bottom_sizing) =
+            self.collapsed_dock_layout_sizing(bottom_dock_layout, window, cx);
+
+        if !bottom_open {
+            return div()
+                .flex()
+                .flex_col()
+                .h_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .overflow_hidden()
+                        .children(self.render_dock(
+                            DockPosition::Left,
+                            &self.left_dock,
+                            left_sizing,
+                            window,
+                            cx,
+                        ))
+                        .children(self.render_dock(
+                            DockPosition::Right,
+                            &self.right_dock,
+                            right_sizing,
+                            window,
+                            cx,
+                        )),
+                )
+                .child(div().w_full().children(self.render_dock(
+                    DockPosition::Bottom,
+                    &self.bottom_dock,
+                    bottom_sizing,
+                    window,
+                    cx,
+                )));
+        }
+
+        if !left_open && !right_open {
+            return div()
+                .flex()
+                .flex_col()
+                .h_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_none()
+                        .children(self.render_dock(
+                            DockPosition::Left,
+                            &self.left_dock,
+                            left_sizing,
+                            window,
+                            cx,
+                        ))
+                        .children(self.render_dock(
+                            DockPosition::Right,
+                            &self.right_dock,
+                            right_sizing,
+                            window,
+                            cx,
+                        )),
+                )
+                .children(self.render_dock(
+                    DockPosition::Bottom,
+                    &self.bottom_dock,
+                    bottom_sizing,
+                    window,
+                    cx,
+                ));
+        }
+
+        match bottom_dock_layout {
+            BottomDockLayout::Full => div()
+                .flex()
+                .flex_col()
+                .h_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .overflow_hidden()
+                        .children(self.render_dock(
+                            DockPosition::Left,
+                            &self.left_dock,
+                            left_sizing,
+                            window,
+                            cx,
+                        ))
+                        .children(self.render_dock(
+                            DockPosition::Right,
+                            &self.right_dock,
+                            right_sizing,
+                            window,
+                            cx,
+                        )),
+                )
+                .child(div().w_full().children(self.render_dock(
+                    DockPosition::Bottom,
+                    &self.bottom_dock,
+                    bottom_sizing,
+                    window,
+                    cx,
+                ))),
+
+            BottomDockLayout::Contained => div()
+                .flex()
+                .flex_row()
+                .h_full()
+                .children(self.render_dock(
+                    DockPosition::Left,
+                    &self.left_dock,
+                    left_sizing,
+                    window,
+                    cx,
+                ))
+                .child(div().flex().flex_col().flex_1().overflow_hidden().children(
+                    self.render_dock(
+                        DockPosition::Bottom,
+                        &self.bottom_dock,
+                        bottom_sizing,
+                        window,
+                        cx,
+                    ),
+                ))
+                .children(self.render_dock(
+                    DockPosition::Right,
+                    &self.right_dock,
+                    right_sizing,
+                    window,
+                    cx,
+                )),
+
+            BottomDockLayout::LeftAligned => div()
+                .flex()
+                .flex_row()
+                .h_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .h_full()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .when(left_open, |this| this.flex_1().overflow_hidden())
+                                .when(!left_open, |this| this.flex_none())
+                                .children(self.render_dock(
+                                    DockPosition::Left,
+                                    &self.left_dock,
+                                    left_sizing,
+                                    window,
+                                    cx,
+                                )),
+                        )
+                        .children(self.render_dock(
+                            DockPosition::Bottom,
+                            &self.bottom_dock,
+                            bottom_sizing,
+                            window,
+                            cx,
+                        )),
+                )
+                .children(self.render_dock(
+                    DockPosition::Right,
+                    &self.right_dock,
+                    right_sizing,
+                    window,
+                    cx,
+                )),
+
+            BottomDockLayout::RightAligned => div()
+                .flex()
+                .flex_row()
+                .h_full()
+                .children(self.render_dock(
+                    DockPosition::Left,
+                    &self.left_dock,
+                    left_sizing,
+                    window,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .h_full()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .when(right_open, |this| this.flex_1().overflow_hidden())
+                                .when(!right_open, |this| this.flex_none())
+                                .children(self.render_dock(
+                                    DockPosition::Right,
+                                    &self.right_dock,
+                                    right_sizing,
+                                    window,
+                                    cx,
+                                )),
+                        )
+                        .children(self.render_dock(
+                            DockPosition::Bottom,
+                            &self.bottom_dock,
+                            bottom_sizing,
+                            window,
+                            cx,
+                        )),
+                ),
+        }
     }
 
     /// Returns the currently-visible major window regions ("parts"), in a stable
@@ -9238,15 +10000,17 @@ impl Workspace {
             &self.region_focus_handles.left_dock,
         ));
 
-        let center_pane = self
-            .last_active_center_pane
-            .as_ref()
-            .and_then(|pane| pane.upgrade())
-            .unwrap_or_else(|| self.center.first_pane());
-        parts.push(FocusablePart::landmark(
-            self.region_focus_handles.editor.clone(),
-            center_pane.read(cx).focus_handle(cx),
-        ));
+        if !self.center_pane_collapsed {
+            let center_pane = self
+                .last_active_center_pane
+                .as_ref()
+                .and_then(|pane| pane.upgrade())
+                .unwrap_or_else(|| self.center.first_pane());
+            parts.push(FocusablePart::landmark(
+                self.region_focus_handles.editor.clone(),
+                center_pane.read(cx).focus_handle(cx),
+            ));
+        }
 
         parts.extend(dock_part(
             &self.right_dock,
@@ -9355,6 +10119,7 @@ impl Workspace {
     ) -> impl IntoElement {
         div()
             .id("editor-region")
+            .debug_selector(|| "editor-region".to_string())
             .role(gpui::Role::Main)
             .aria_label("Editor")
             .when(window.is_a11y_active(), |this| {
@@ -9453,12 +10218,42 @@ impl Workspace {
 
     fn resize_left_dock(&mut self, new_size: Pixels, window: &mut Window, cx: &mut App) {
         let workspace_width = self.bounds.size.width;
+        let mut right_is_fill = false;
+        if self.center_pane_collapsed {
+            let bottom_dock_layout = WorkspaceSettings::get_global(cx).bottom_dock_layout;
+            let (left_sizing, right_sizing, _) =
+                self.collapsed_dock_layout_sizing(bottom_dock_layout, window, cx);
+            if left_sizing == DockAxisSizing::Fill {
+                if right_sizing == DockAxisSizing::Normal
+                    && self.right_dock.read(cx).visible_panel().is_some()
+                {
+                    let left_min = self
+                        .left_dock
+                        .read(cx)
+                        .visible_panel()
+                        .and_then(|panel| panel.min_size(window, cx))
+                        .unwrap_or(RESIZE_HANDLE_SIZE);
+                    let clamped_left = new_size.max(left_min);
+                    self.resize_right_dock(workspace_width - clamped_left, window, cx);
+                }
+                return;
+            }
+            right_is_fill = right_sizing == DockAxisSizing::Fill;
+        }
+
         let mut size = new_size.min(workspace_width - RESIZE_HANDLE_SIZE);
 
         self.right_dock.read_with(cx, |right_dock, cx| {
-            let right_dock_size = right_dock
-                .stored_active_panel_size(window, cx)
-                .unwrap_or(Pixels::ZERO);
+            let right_dock_size = if right_is_fill {
+                right_dock
+                    .visible_panel()
+                    .and_then(|panel| panel.min_size(window, cx))
+                    .unwrap_or(RESIZE_HANDLE_SIZE)
+            } else {
+                right_dock
+                    .stored_active_panel_size(window, cx)
+                    .unwrap_or(Pixels::ZERO)
+            };
             if right_dock_size + size > workspace_width {
                 size = workspace_width - right_dock_size
             }
@@ -9472,11 +10267,41 @@ impl Workspace {
 
     fn resize_right_dock(&mut self, new_size: Pixels, window: &mut Window, cx: &mut App) {
         let workspace_width = self.bounds.size.width;
+        let mut left_is_fill = false;
+        if self.center_pane_collapsed {
+            let bottom_dock_layout = WorkspaceSettings::get_global(cx).bottom_dock_layout;
+            let (left_sizing, right_sizing, _) =
+                self.collapsed_dock_layout_sizing(bottom_dock_layout, window, cx);
+            if right_sizing == DockAxisSizing::Fill {
+                if left_sizing == DockAxisSizing::Normal
+                    && self.left_dock.read(cx).visible_panel().is_some()
+                {
+                    let right_min = self
+                        .right_dock
+                        .read(cx)
+                        .visible_panel()
+                        .and_then(|panel| panel.min_size(window, cx))
+                        .unwrap_or(RESIZE_HANDLE_SIZE);
+                    let clamped_right = new_size.max(right_min);
+                    self.resize_left_dock(workspace_width - clamped_right, window, cx);
+                }
+                return;
+            }
+            left_is_fill = left_sizing == DockAxisSizing::Fill;
+        }
+
         let mut size = new_size.min(workspace_width - RESIZE_HANDLE_SIZE);
         self.left_dock.read_with(cx, |left_dock, cx| {
-            let left_dock_size = left_dock
-                .stored_active_panel_size(window, cx)
-                .unwrap_or(Pixels::ZERO);
+            let left_dock_size = if left_is_fill {
+                left_dock
+                    .visible_panel()
+                    .and_then(|panel| panel.min_size(window, cx))
+                    .unwrap_or(RESIZE_HANDLE_SIZE)
+            } else {
+                left_dock
+                    .stored_active_panel_size(window, cx)
+                    .unwrap_or(Pixels::ZERO)
+            };
             if left_dock_size + size > workspace_width {
                 size = workspace_width - left_dock_size
             }
@@ -9488,6 +10313,14 @@ impl Workspace {
     }
 
     fn resize_bottom_dock(&mut self, new_size: Pixels, window: &mut Window, cx: &mut App) {
+        if self.center_pane_collapsed {
+            let bottom_dock_layout = WorkspaceSettings::get_global(cx).bottom_dock_layout;
+            let (_, _, bottom_sizing) =
+                self.collapsed_dock_layout_sizing(bottom_dock_layout, window, cx);
+            if bottom_sizing == DockAxisSizing::Fill {
+                return;
+            }
+        }
         let size = new_size.min(self.bounds.bottom() - RESIZE_HANDLE_SIZE - self.bounds.top());
         self.bottom_dock.update(cx, |bottom_dock, cx| {
             bottom_dock.resize_panel_sizes(Some(size), None, window, cx);
@@ -10244,6 +11077,14 @@ impl Focusable for Workspace {
     }
 }
 
+const CENTER_PANE_COLLAPSED_STATE_KEY: &str = "workspace_center_pane_collapsed";
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DockAxisSizing {
+    Normal,
+    Fill,
+}
+
 #[derive(Clone)]
 struct DraggedDock(DockPosition);
 
@@ -10260,7 +11101,8 @@ impl Render for Workspace {
             log::info!("Rendered first frame");
         }
 
-        let pad_center_pane = self.centered_layout
+        let pad_center_pane = !self.center_pane_collapsed
+            && self.centered_layout
             && self.center.panes().len() == 1
             && self.active_item(cx).is_some();
         let pad_zoomed_pane =
@@ -10465,245 +11307,269 @@ impl Render for Workspace {
                                 ))
                             })
                             .child({
-                                match bottom_dock_layout {
-                                    BottomDockLayout::Full => div()
-                                        .flex()
-                                        .flex_col()
-                                        .h_full()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .flex_1()
-                                                .overflow_hidden()
-                                                .children(self.render_dock(
-                                                    DockPosition::Left,
-                                                    &self.left_dock,
-                                                    window,
-                                                    cx,
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .flex_1()
-                                                        .overflow_hidden()
-                                                        .child(
-                                                            h_flex()
-                                                                .flex_1()
-                                                                .when_some(
-                                                                    centered_paddings.0,
-                                                                    |this, p| {
-                                                                        this.child(p.border_r_1())
-                                                                    },
-                                                                )
-                                                                .child(self.render_center(
-                                                                    &pane_render_context,
-                                                                    window,
-                                                                    cx,
-                                                                ))
-                                                                .when_some(
-                                                                    centered_paddings.1,
-                                                                    |this, p| {
-                                                                        this.child(p.border_l_1())
-                                                                    },
-                                                                ),
-                                                        ),
-                                                )
-                                                .children(self.render_dock(
-                                                    DockPosition::Right,
-                                                    &self.right_dock,
-                                                    window,
-                                                    cx,
-                                                )),
-                                        )
-                                        .child(div().w_full().children(self.render_dock(
-                                            DockPosition::Bottom,
-                                            &self.bottom_dock,
-                                            window,
-                                            cx,
-                                        ))),
+                                if self.center_pane_collapsed {
+                                    self.render_collapsed_center_docks(
+                                        bottom_dock_layout,
+                                        window,
+                                        cx,
+                                    )
+                                } else {
+                                    match bottom_dock_layout {
+                                        BottomDockLayout::Full => div()
+                                            .flex()
+                                            .flex_col()
+                                            .h_full()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .flex_1()
+                                                    .overflow_hidden()
+                                                    .children(self.render_dock(
+                                                        DockPosition::Left,
+                                                        &self.left_dock,
+                                                        DockAxisSizing::Normal,
+                                                        window,
+                                                        cx,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .flex_1()
+                                                            .overflow_hidden()
+                                                            .child(
+                                                                h_flex()
+                                                                    .flex_1()
+                                                                    .when_some(
+                                                                        centered_paddings.0,
+                                                                        |this, p| {
+                                                                            this.child(
+                                                                                p.border_r_1(),
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                    .child(self.render_center(
+                                                                        &pane_render_context,
+                                                                        window,
+                                                                        cx,
+                                                                    ))
+                                                                    .when_some(
+                                                                        centered_paddings.1,
+                                                                        |this, p| {
+                                                                            this.child(
+                                                                                p.border_l_1(),
+                                                                            )
+                                                                        },
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .children(self.render_dock(
+                                                        DockPosition::Right,
+                                                        &self.right_dock,
+                                                        DockAxisSizing::Normal,
+                                                        window,
+                                                        cx,
+                                                    )),
+                                            )
+                                            .child(div().w_full().children(self.render_dock(
+                                                DockPosition::Bottom,
+                                                &self.bottom_dock,
+                                                DockAxisSizing::Normal,
+                                                window,
+                                                cx,
+                                            ))),
 
-                                    BottomDockLayout::LeftAligned => div()
-                                        .flex()
-                                        .flex_row()
-                                        .h_full()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .flex_1()
-                                                .h_full()
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_row()
-                                                        .flex_1()
-                                                        .children(self.render_dock(
-                                                            DockPosition::Left,
-                                                            &self.left_dock,
-                                                            window,
-                                                            cx,
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .flex_col()
-                                                                .flex_1()
-                                                                .overflow_hidden()
-                                                                .child(
-                                                                    h_flex()
-                                                                        .flex_1()
-                                                                        .when_some(
-                                                                            centered_paddings.0,
-                                                                            |this, p| {
-                                                                                this.child(
-                                                                                    p.border_r_1(),
-                                                                                )
-                                                                            },
-                                                                        )
-                                                                        .child(self.render_center(
-                                                                            &pane_render_context,
-                                                                            window,
-                                                                            cx,
-                                                                        ))
-                                                                        .when_some(
-                                                                            centered_paddings.1,
-                                                                            |this, p| {
-                                                                                this.child(
-                                                                                    p.border_l_1(),
-                                                                                )
-                                                                            },
-                                                                        ),
-                                                                ),
-                                                        ),
-                                                )
-                                                .child(div().w_full().children(self.render_dock(
-                                                    DockPosition::Bottom,
-                                                    &self.bottom_dock,
-                                                    window,
-                                                    cx,
-                                                ))),
-                                        )
-                                        .children(self.render_dock(
-                                            DockPosition::Right,
-                                            &self.right_dock,
-                                            window,
-                                            cx,
-                                        )),
-                                    BottomDockLayout::RightAligned => div()
-                                        .flex()
-                                        .flex_row()
-                                        .h_full()
-                                        .children(self.render_dock(
-                                            DockPosition::Left,
-                                            &self.left_dock,
-                                            window,
-                                            cx,
-                                        ))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .flex_1()
-                                                .h_full()
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_row()
-                                                        .flex_1()
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .flex_col()
-                                                                .flex_1()
-                                                                .overflow_hidden()
-                                                                .child(
-                                                                    h_flex()
-                                                                        .flex_1()
-                                                                        .when_some(
-                                                                            centered_paddings.0,
-                                                                            |this, p| {
-                                                                                this.child(
-                                                                                    p.border_r_1(),
-                                                                                )
-                                                                            },
-                                                                        )
-                                                                        .child(self.render_center(
-                                                                            &pane_render_context,
-                                                                            window,
-                                                                            cx,
-                                                                        ))
-                                                                        .when_some(
-                                                                            centered_paddings.1,
-                                                                            |this, p| {
-                                                                                this.child(
-                                                                                    p.border_l_1(),
-                                                                                )
-                                                                            },
-                                                                        ),
-                                                                ),
-                                                        )
-                                                        .children(self.render_dock(
-                                                            DockPosition::Right,
-                                                            &self.right_dock,
-                                                            window,
-                                                            cx,
-                                                        )),
-                                                )
-                                                .child(div().w_full().children(self.render_dock(
-                                                    DockPosition::Bottom,
-                                                    &self.bottom_dock,
-                                                    window,
-                                                    cx,
-                                                ))),
-                                        ),
-                                    BottomDockLayout::Contained => div()
-                                        .flex()
-                                        .flex_row()
-                                        .h_full()
-                                        .children(self.render_dock(
-                                            DockPosition::Left,
-                                            &self.left_dock,
-                                            window,
-                                            cx,
-                                        ))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .flex_1()
-                                                .overflow_hidden()
-                                                .child(
-                                                    h_flex()
-                                                        .flex_1()
-                                                        .when_some(
-                                                            centered_paddings.0,
-                                                            |this, p| this.child(p.border_r_1()),
-                                                        )
-                                                        .child(self.render_center(
-                                                            &pane_render_context,
-                                                            window,
-                                                            cx,
-                                                        ))
-                                                        .when_some(
-                                                            centered_paddings.1,
-                                                            |this, p| this.child(p.border_l_1()),
-                                                        ),
-                                                )
-                                                .children(self.render_dock(
-                                                    DockPosition::Bottom,
-                                                    &self.bottom_dock,
-                                                    window,
-                                                    cx,
-                                                )),
-                                        )
-                                        .children(self.render_dock(
-                                            DockPosition::Right,
-                                            &self.right_dock,
-                                            window,
-                                            cx,
-                                        )),
+                                        BottomDockLayout::LeftAligned => div()
+                                            .flex()
+                                            .flex_row()
+                                            .h_full()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .flex_1()
+                                                    .h_full()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .flex_1()
+                                                            .children(self.render_dock(
+                                                                DockPosition::Left,
+                                                                &self.left_dock,
+                                                                DockAxisSizing::Normal,
+                                                                window,
+                                                                cx,
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .flex_1()
+                                                                    .overflow_hidden()
+                                                                    .child(
+                                                                        h_flex()
+                                                                            .flex_1()
+                                                                            .when_some(
+                                                                                centered_paddings.0,
+                                                                                |this, p| {
+                                                                                    this.child(
+                                                                                        p.border_r_1(),
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                            .child(self.render_center(
+                                                                                &pane_render_context,
+                                                                                window,
+                                                                                cx,
+                                                                            ))
+                                                                            .when_some(
+                                                                                centered_paddings.1,
+                                                                                |this, p| {
+                                                                                    this.child(
+                                                                                        p.border_l_1(),
+                                                                                    )
+                                                                                },
+                                                                            ),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(div().w_full().children(self.render_dock(
+                                                        DockPosition::Bottom,
+                                                        &self.bottom_dock,
+                                                        DockAxisSizing::Normal,
+                                                        window,
+                                                        cx,
+                                                    ))),
+                                            )
+                                            .children(self.render_dock(
+                                                DockPosition::Right,
+                                                &self.right_dock,
+                                                DockAxisSizing::Normal,
+                                                window,
+                                                cx,
+                                            )),
+                                        BottomDockLayout::RightAligned => div()
+                                            .flex()
+                                            .flex_row()
+                                            .h_full()
+                                            .children(self.render_dock(
+                                                DockPosition::Left,
+                                                &self.left_dock,
+                                                DockAxisSizing::Normal,
+                                                window,
+                                                cx,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .flex_1()
+                                                    .h_full()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .flex_1()
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .flex_1()
+                                                                    .overflow_hidden()
+                                                                    .child(
+                                                                        h_flex()
+                                                                            .flex_1()
+                                                                            .when_some(
+                                                                                centered_paddings.0,
+                                                                                |this, p| {
+                                                                                    this.child(
+                                                                                        p.border_r_1(),
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                            .child(self.render_center(
+                                                                                &pane_render_context,
+                                                                                window,
+                                                                                cx,
+                                                                            ))
+                                                                            .when_some(
+                                                                                centered_paddings.1,
+                                                                                |this, p| {
+                                                                                    this.child(
+                                                                                        p.border_l_1(),
+                                                                                    )
+                                                                                },
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                            .children(self.render_dock(
+                                                                DockPosition::Right,
+                                                                &self.right_dock,
+                                                                DockAxisSizing::Normal,
+                                                                window,
+                                                                cx,
+                                                            )),
+                                                    )
+                                                    .child(div().w_full().children(self.render_dock(
+                                                        DockPosition::Bottom,
+                                                        &self.bottom_dock,
+                                                        DockAxisSizing::Normal,
+                                                        window,
+                                                        cx,
+                                                    ))),
+                                            ),
+                                        BottomDockLayout::Contained => div()
+                                            .flex()
+                                            .flex_row()
+                                            .h_full()
+                                            .children(self.render_dock(
+                                                DockPosition::Left,
+                                                &self.left_dock,
+                                                DockAxisSizing::Normal,
+                                                window,
+                                                cx,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .flex_1()
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_1()
+                                                            .when_some(
+                                                                centered_paddings.0,
+                                                                |this, p| this.child(p.border_r_1()),
+                                                            )
+                                                            .child(self.render_center(
+                                                                &pane_render_context,
+                                                                window,
+                                                                cx,
+                                                            ))
+                                                            .when_some(
+                                                                centered_paddings.1,
+                                                                |this, p| this.child(p.border_l_1()),
+                                                            ),
+                                                    )
+                                                    .children(self.render_dock(
+                                                        DockPosition::Bottom,
+                                                        &self.bottom_dock,
+                                                        DockAxisSizing::Normal,
+                                                        window,
+                                                        cx,
+                                                    )),
+                                            )
+                                            .children(self.render_dock(
+                                                DockPosition::Right,
+                                                &self.right_dock,
+                                                DockAxisSizing::Normal,
+                                                window,
+                                                cx,
+                                            )),
+                                    }
                                 }
                             })
                             .children(self.zoomed.as_ref().and_then(|view| {
@@ -17207,6 +18073,532 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    async fn test_toggle_center_pane_refuses_without_open_dock(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_center_pane(window, cx);
+            assert!(
+                !workspace.is_center_pane_collapsed(),
+                "cannot collapse center pane when no docks are open"
+            );
+
+            // Opening a dock with no panels still renders 0px, so collapse must still be refused.
+            workspace
+                .left_dock()
+                .update(cx, |dock, cx| dock.set_open(true, window, cx));
+            workspace.toggle_center_pane(window, cx);
+            assert!(
+                !workspace.is_center_pane_collapsed(),
+                "cannot collapse center pane when open dock has no visible panel"
+            );
+
+            let left_panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            workspace.add_panel(left_panel, window, cx);
+            workspace.left_dock().update(cx, |dock, cx| {
+                dock.activate_panel(0, window, cx);
+                dock.set_open(true, window, cx);
+            });
+            workspace.toggle_center_pane(window, cx);
+            assert!(workspace.is_center_pane_collapsed());
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("editor-region").is_none(),
+            "collapsed center pane should not render editor-region"
+        );
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_center_pane(window, cx);
+            assert!(!workspace.is_center_pane_collapsed());
+            assert!(
+                workspace
+                    .active_pane()
+                    .read(cx)
+                    .focus_handle(cx)
+                    .contains_focused(window, cx),
+                "reopening center pane via toggle should focus center pane"
+            );
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("editor-region").is_some(),
+            "restored center pane should render editor-region"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_toggle_center_pane_layout_expansion_and_resize(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let left_panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            let right_panel = cx.new(|cx| TestPanel::new_flexible(DockPosition::Right, 101, cx));
+            let bottom_panel = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 102, cx));
+            workspace.add_panel(left_panel, window, cx);
+            workspace.add_panel(right_panel, window, cx);
+            workspace.add_panel(bottom_panel, window, cx);
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+            workspace.toggle_dock(DockPosition::Right, window, cx);
+            workspace.toggle_center_pane(window, cx);
+        });
+        cx.run_until_parked();
+
+        // Left (fixed 300px) + Right (filling remaining width): zero dead gap.
+        let workspace_bounds = workspace.read_with(cx, |workspace, _| workspace.bounds);
+        assert!(workspace_bounds.size.width > px(500.));
+        assert!(cx.debug_bounds("editor-region").is_none());
+        let left_bounds = cx.debug_bounds("left-dock").expect("left dock rendered");
+        let right_bounds = cx.debug_bounds("right-dock").expect("right dock rendered");
+        assert!(
+            (left_bounds.size.width - px(300.)).abs() <= px(1.),
+            "fixed left dock should preserve its width: {left_bounds:?}"
+        );
+        assert!(
+            (left_bounds.size.width + right_bounds.size.width - workspace_bounds.size.width).abs()
+                <= px(1.),
+            "left + right should fill full workspace width: left={left_bounds:?}, right={right_bounds:?}, ws={workspace_bounds:?}"
+        );
+        assert!(
+            (left_bounds.right() - right_bounds.left()).abs() <= px(1.),
+            "left and right docks should sit flush side-by-side"
+        );
+
+        // Dragging the shared divider hits Right's left-edge handle (`resize_right_dock`):
+        // resizing Right to 420px should shrink/grow Left to `workspace_width - 420px`.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.resize_right_dock(px(420.), window, cx);
+        });
+        cx.run_until_parked();
+        let left_after = cx.debug_bounds("left-dock").expect("left dock rendered");
+        let right_after = cx.debug_bounds("right-dock").expect("right dock rendered");
+        assert!(
+            (right_after.size.width - px(420.)).abs() <= px(2.),
+            "right dock should expand/shrink cleanly to dragged width: {right_after:?}"
+        );
+        assert!(
+            (left_after.size.width + right_after.size.width - workspace_bounds.size.width).abs()
+                <= px(1.),
+            "left + right should still fill full workspace width after resize"
+        );
+
+        // Test all 4 BottomDockLayout modes with Left + Right + Bottom open.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_dock(DockPosition::Bottom, window, cx);
+        });
+        for layout in [
+            BottomDockLayout::Full,
+            BottomDockLayout::Contained,
+            BottomDockLayout::LeftAligned,
+            BottomDockLayout::RightAligned,
+        ] {
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.workspace.bottom_dock_layout = Some(layout);
+                    });
+                });
+            });
+            cx.run_until_parked();
+
+            let ws = workspace.read_with(cx, |workspace, _| workspace.bounds);
+            let left = cx.debug_bounds("left-dock").expect("left dock");
+            let right = cx.debug_bounds("right-dock").expect("right dock");
+            let bottom = cx.debug_bounds("bottom-dock").expect("bottom dock");
+            assert!(cx.debug_bounds("editor-region").is_none());
+
+            match layout {
+                BottomDockLayout::Full => {
+                    assert!((left.size.width + right.size.width - ws.size.width).abs() <= px(1.));
+                    assert!((bottom.size.width - ws.size.width).abs() <= px(1.));
+                    assert!(
+                        (left.size.height + bottom.size.height - ws.size.height).abs() <= px(1.)
+                    );
+                }
+                BottomDockLayout::Contained => {
+                    assert!(
+                        (left.size.width + bottom.size.width + right.size.width - ws.size.width)
+                            .abs()
+                            <= px(1.)
+                    );
+                    assert!((bottom.size.height - ws.size.height).abs() <= px(1.));
+                }
+                BottomDockLayout::LeftAligned => {
+                    assert!((left.size.width + right.size.width - ws.size.width).abs() <= px(1.));
+                    assert!((left.size.width - bottom.size.width).abs() <= px(1.));
+                    assert!(
+                        (left.size.height + bottom.size.height - ws.size.height).abs() <= px(1.)
+                    );
+                    assert!((right.size.height - ws.size.height).abs() <= px(1.));
+                }
+                BottomDockLayout::RightAligned => {
+                    assert!((left.size.width + right.size.width - ws.size.width).abs() <= px(1.));
+                    assert!((right.size.width - bottom.size.width).abs() <= px(1.));
+                    assert!(
+                        (right.size.height + bottom.size.height - ws.size.height).abs() <= px(1.)
+                    );
+                    assert!((left.size.height - ws.size.height).abs() <= px(1.));
+                }
+            }
+        }
+
+        // Bottom-only: bottom dock fills 100% width and height.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+            workspace.toggle_dock(DockPosition::Right, window, cx);
+            assert!(workspace.is_center_pane_collapsed());
+        });
+        cx.run_until_parked();
+        let ws = workspace.read_with(cx, |workspace, _| workspace.bounds);
+        let bottom = cx.debug_bounds("bottom-dock").expect("bottom dock");
+        assert!((bottom.size.width - ws.size.width).abs() <= px(1.));
+        assert!((bottom.size.height - ws.size.height).abs() <= px(1.));
+    }
+
+    #[gpui::test]
+    async fn test_toggle_center_pane_last_dock_guard_and_focus_transfer(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        let (left_panel, right_panel) = workspace.update_in(cx, |workspace, window, cx| {
+            let left_panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            let right_panel = cx.new(|cx| TestPanel::new_flexible(DockPosition::Right, 101, cx));
+            workspace.add_panel(left_panel.clone(), window, cx);
+            workspace.add_panel(right_panel.clone(), window, cx);
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+            workspace.toggle_dock(DockPosition::Right, window, cx);
+            // Focus center pane before collapsing.
+            window.focus(&workspace.active_pane().read(cx).focus_handle(cx), cx);
+            (left_panel, right_panel)
+        });
+        cx.run_until_parked();
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_center_pane(window, cx);
+            assert!(workspace.is_center_pane_collapsed());
+            // Focus must move off center pane into the preferred open dock (flexible right panel).
+            assert!(
+                right_panel.focus_handle(cx).contains_focused(window, cx),
+                "collapsing from center pane should transfer focus to preferred open dock"
+            );
+            assert_eq!(
+                workspace.fallback_focus_handle(window, cx),
+                right_panel.focus_handle(cx),
+                "fallback_focus_handle should point to an open dock while center is collapsed"
+            );
+
+            // Focus left dock, then close left dock: center stays collapsed and focus shifts to right dock.
+            window.focus(&left_panel.focus_handle(cx), cx);
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+            assert!(
+                workspace.is_center_pane_collapsed(),
+                "closing one of two docks should keep center collapsed"
+            );
+            assert!(
+                right_panel.focus_handle(cx).contains_focused(window, cx),
+                "closing focused left dock while right remains open should focus right dock"
+            );
+
+            // Closing the last open dock auto-reopens center pane and focuses it.
+            workspace.toggle_dock(DockPosition::Right, window, cx);
+            assert!(
+                !workspace.is_center_pane_collapsed(),
+                "closing the last open dock must automatically reopen center pane"
+            );
+            assert!(
+                workspace
+                    .active_pane()
+                    .read(cx)
+                    .focus_handle(cx)
+                    .contains_focused(window, cx),
+                "auto-reopened center pane should receive focus"
+            );
+        });
+        cx.run_until_parked();
+
+        // Also verify CloseAllDocks auto-reopens center pane.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+            workspace.toggle_dock(DockPosition::Right, window, cx);
+            workspace.toggle_center_pane(window, cx);
+            assert!(workspace.is_center_pane_collapsed());
+
+            workspace.close_all_docks(window, cx);
+            assert!(
+                !workspace.is_center_pane_collapsed(),
+                "CloseAllDocks must automatically reopen center pane"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_toggle_center_pane_auto_reveals_on_item_open_and_focus(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let right_panel = cx.new(|cx| TestPanel::new_flexible(DockPosition::Right, 100, cx));
+            workspace.add_panel(right_panel, window, cx);
+            workspace.toggle_dock(DockPosition::Right, window, cx);
+            workspace.toggle_center_pane(window, cx);
+            assert!(workspace.is_center_pane_collapsed());
+        });
+        cx.run_until_parked();
+
+        // Adding a center item auto-reveals center pane.
+        let item = cx.new(|cx| TestItem::new(cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_center(Box::new(item.clone()), window, cx);
+            assert!(
+                !workspace.is_center_pane_collapsed(),
+                "adding an item to center pane should auto-reveal it"
+            );
+        });
+
+        // Re-collapse, then activate an existing center item -> auto-reveals center pane.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_center_pane(window, cx);
+            assert!(workspace.is_center_pane_collapsed());
+            assert!(workspace.activate_item(&item, true, false, window, cx));
+            assert!(
+                !workspace.is_center_pane_collapsed(),
+                "activating an existing center item should auto-reveal center pane"
+            );
+        });
+
+        // Re-collapse, then invoke FocusCenterPane -> auto-reveals and focuses center.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_center_pane(window, cx);
+            assert!(workspace.is_center_pane_collapsed());
+            workspace.focus_center_pane(window, cx);
+            assert!(
+                !workspace.is_center_pane_collapsed(),
+                "FocusCenterPane should auto-reveal center pane"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_toggle_center_pane_zoom_and_persistence(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let workspace_id = WorkspaceId(4242);
+
+        let project1 = Project::test(fs.clone(), None, cx).await;
+        let (workspace, cx1) = cx.add_window_view(|window, cx| {
+            let mut workspace = Workspace::test_new(project1, window, cx);
+            workspace.set_database_id(workspace_id);
+            workspace
+        });
+
+        let right_panel = workspace.update_in(cx1, |workspace, window, cx| {
+            let left_panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            let right_panel = cx.new(|cx| TestPanel::new_flexible(DockPosition::Right, 101, cx));
+            workspace.add_panel(left_panel, window, cx);
+            workspace.add_panel(right_panel.clone(), window, cx);
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+            workspace.toggle_dock(DockPosition::Right, window, cx);
+            right_panel
+        });
+        cx1.run_until_parked();
+
+        // Zoom right panel, then collapse center: should unzoom right without closing it.
+        right_panel.update(cx1, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        cx1.run_until_parked();
+        workspace.update_in(cx1, |workspace, window, cx| {
+            assert_eq!(workspace.zoomed_position, Some(DockPosition::Right));
+            workspace.toggle_center_pane(window, cx);
+            assert!(workspace.is_center_pane_collapsed());
+            assert!(workspace.zoomed.is_none());
+            assert!(workspace.left_dock().read(cx).is_open());
+            assert!(
+                workspace.right_dock().read(cx).is_open(),
+                "collapsing center while a dock is zoomed must unzoom it without closing it"
+            );
+        });
+        cx1.run_until_parked();
+
+        // New workspace with same ID and NO open docks must refuse to restore collapsed state.
+        let project2 = Project::test(fs.clone(), None, cx).await;
+        let (workspace_no_docks, cx2) = cx.add_window_view(|window, cx| {
+            let mut workspace = Workspace::test_new(project2, window, cx);
+            workspace.set_database_id(workspace_id);
+            workspace
+        });
+        workspace_no_docks.update_in(cx2, |workspace, window, cx| {
+            workspace.finish_dock_restoration(window, cx);
+            assert!(
+                !workspace.is_center_pane_collapsed(),
+                "must not restore collapsed state if no docks are visible"
+            );
+        });
+
+        // New workspace with same ID and an open dock restores collapsed state cleanly.
+        let project3 = Project::test(fs, None, cx).await;
+        let (workspace_restored, cx3) = cx.add_window_view(|window, cx| {
+            let mut workspace = Workspace::test_new(project3, window, cx);
+            workspace.set_database_id(workspace_id);
+            workspace
+        });
+        workspace_restored.update_in(cx3, |workspace, window, cx| {
+            let right_panel = cx.new(|cx| TestPanel::new_flexible(DockPosition::Right, 100, cx));
+            workspace.add_panel(right_panel, window, cx);
+            workspace.toggle_dock(DockPosition::Right, window, cx);
+            workspace.finish_dock_restoration(window, cx);
+            assert!(
+                workspace.is_center_pane_collapsed(),
+                "should restore persisted collapsed center state when a dock is visible"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_toggle_center_pane_both_flexible_and_directional_navigation(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let (left_panel, right_panel, bottom_panel) =
+            workspace.update_in(cx, |workspace, window, cx| {
+                let left_panel = cx.new(|cx| TestPanel::new_flexible(DockPosition::Left, 100, cx));
+                let right_panel =
+                    cx.new(|cx| TestPanel::new_flexible(DockPosition::Right, 101, cx));
+                let bottom_panel = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 102, cx));
+                workspace.add_panel(left_panel.clone(), window, cx);
+                workspace.add_panel(right_panel.clone(), window, cx);
+                workspace.add_panel(bottom_panel.clone(), window, cx);
+                workspace.toggle_dock(DockPosition::Left, window, cx);
+                workspace.toggle_dock(DockPosition::Right, window, cx);
+                (left_panel, right_panel, bottom_panel)
+            });
+        cx.run_until_parked();
+
+        // Dispatch ToggleCenterPane through MultiWorkspace action root.
+        cx.dispatch_action(ToggleCenterPane);
+        cx.run_until_parked();
+
+        let ws = workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.is_center_pane_collapsed());
+            workspace.bounds
+        });
+        let left_bounds = cx.debug_bounds("left-dock").expect("left dock");
+        let right_bounds = cx.debug_bounds("right-dock").expect("right dock");
+        assert!(
+            (left_bounds.size.width + right_bounds.size.width - ws.size.width).abs() <= px(1.),
+            "two flexible docks should fill 100% width when center is collapsed"
+        );
+        assert!(
+            (left_bounds.size.width - right_bounds.size.width).abs() <= px(2.),
+            "two equal-flex docks should split workspace width evenly"
+        );
+
+        // Resizing left flexible dock directly updates ratio to exact pixel width.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.resize_left_dock(px(360.), window, cx);
+        });
+        cx.run_until_parked();
+        let left_after = cx.debug_bounds("left-dock").expect("left dock");
+        let right_after = cx.debug_bounds("right-dock").expect("right dock");
+        assert!(
+            (left_after.size.width - px(360.)).abs() <= px(2.),
+            "left flex dock should resize to exact target width: {left_after:?}"
+        );
+        assert!(
+            (left_after.size.width + right_after.size.width - ws.size.width).abs() <= px(1.),
+            "two flex docks should still fill 100% width after resize"
+        );
+
+        // Directional navigation jumps directly across collapsed center without reopening it.
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.bottom_dock_layout = Some(BottomDockLayout::Full);
+                });
+            });
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_dock(DockPosition::Bottom, window, cx);
+            window.focus(&left_panel.focus_handle(cx), cx);
+            workspace.activate_pane_in_direction(SplitDirection::Right, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(
+                right_panel.focus_handle(cx).contains_focused(window, cx),
+                "LeftDock -> Right should land directly on RightDock in Full layout"
+            );
+            assert!(workspace.is_center_pane_collapsed());
+            workspace.activate_pane_in_direction(SplitDirection::Left, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(
+                left_panel.focus_handle(cx).contains_focused(window, cx),
+                "RightDock -> Left should land directly on LeftDock in Full layout"
+            );
+            workspace.activate_pane_in_direction(SplitDirection::Down, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(
+                bottom_panel.focus_handle(cx).contains_focused(window, cx),
+                "LeftDock -> Down should land on BottomDock"
+            );
+            workspace.activate_pane_in_direction(SplitDirection::Up, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(
+                right_panel.focus_handle(cx).contains_focused(window, cx),
+                "BottomDock -> Up should land on upper dock when center is collapsed"
+            );
+            assert!(workspace.is_center_pane_collapsed());
+        });
+
+        // In Contained layout, bottom dock occupies the middle column between left and right docks.
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.bottom_dock_layout = Some(BottomDockLayout::Contained);
+                });
+            });
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            window.focus(&left_panel.focus_handle(cx), cx);
+            workspace.activate_pane_in_direction(SplitDirection::Right, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(
+                bottom_panel.focus_handle(cx).contains_focused(window, cx),
+                "LeftDock -> Right should land on middle BottomDock in Contained layout"
+            );
+            assert!(workspace.is_center_pane_collapsed());
+        });
+    }
+
     fn zoomed_padding_bounds(
         cx: &mut VisualTestContext,
     ) -> (Option<Bounds<Pixels>>, Option<Bounds<Pixels>>) {
@@ -22017,8 +23409,8 @@ mod tests {
             });
         });
 
-        workspace.update(cx, |workspace, cx| {
-            workspace.finish_dock_restoration(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.finish_dock_restoration(window, cx);
         });
 
         workspace.update_in(cx, |workspace, window, cx| {
@@ -22051,8 +23443,8 @@ mod tests {
         let (workspace, cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
 
-        workspace.update(cx, |workspace, cx| {
-            workspace.finish_dock_restoration(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.finish_dock_restoration(window, cx);
         });
 
         workspace.update_in(cx, |workspace, window, cx| {
