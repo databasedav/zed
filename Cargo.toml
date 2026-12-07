@@ -96,6 +96,7 @@ members = [
     "crates/google_ai",
     "crates/gpui",
     "crates/gpui_apple",
+    "crates/gpui_d3d11",
     "crates/gpui_ios",
     "crates/gpui_linux",
     "crates/gpui_macos",
@@ -378,6 +379,7 @@ go_to_line = { path = "crates/go_to_line" }
 google_ai = { path = "crates/google_ai" }
 gpui = { path = "crates/gpui", default-features = false }
 gpui_apple = { path = "crates/gpui_apple" }
+gpui_d3d11 = { path = "crates/gpui_d3d11" }
 gpui_ios = { path = "crates/gpui_ios" }
 gpui_linux = { path = "crates/gpui_linux", default-features = false }
 gpui_macos = { path = "crates/gpui_macos", default-features = false }
@@ -388,7 +390,7 @@ gpui_tokio = { path = "crates/gpui_tokio" }
 gpui_util = { path = "crates/gpui_util" }
 gpui_web = { path = "crates/gpui_web", default-features = false }
 gpui_wgpu = { path = "crates/gpui_wgpu" }
-gpui_windows = { path = "crates/gpui_windows", default-features = false }
+gpui_windows = { path = "crates/gpui_windows" }
 grammars = { path = "crates/grammars" }
 hang_telemetry = { path = "crates/hang_telemetry" }
 html_to_markdown = { path = "crates/html_to_markdown" }
@@ -646,6 +648,7 @@ env_logger = "0.11"
 etagere = "0.2"
 exec = "0.3.1"
 fancy-regex = "0.19"
+find-msvc-tools = "0.1.11"
 flatbuffers = "25.12"
 flume = { version = "0.12", default-features = false, features = ["async"] }
 font-kit = { git = "https://github.com/zed-industries/font-kit", rev = "94b0f28166665e8fd2f53ff6d268a14955c82269", package = "zed-font-kit", version = "0.14.1-zed", default-features = false }
