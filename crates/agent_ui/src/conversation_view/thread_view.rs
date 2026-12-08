@@ -7448,142 +7448,35 @@ impl ThreadView {
         }
     }
 
-    fn session_message_card_model(
-        &self,
-        message: &acp_thread::SessionMessage,
-        cx: &App,
-    ) -> AgentMessageCardModel {
-        let own_session_id = self.thread.read(cx).session_id();
-        let body = message.content.to_markdown(cx).trim().to_string();
-        match message.side(own_session_id) {
-            SessionMessageSide::Outgoing { recipient } => {
-                let label = recipient
-                    .and_then(|sid| self.session_participant_label(sid, cx))
-                    .unwrap_or_else(|| SharedString::from("Session"));
-                AgentMessageCardModel {
-                    kind: AgentMessageKind::SubagentSteer,
-                    direction: AgentMessageDirection::Outgoing,
-                    accent: AgentMessageAccent::Subagent,
-                    verb: "To",
-                    counterpart: AgentMessageCounterpart::Subagent {
-                        session_id: recipient.cloned(),
-                        label,
-                    },
-                    agent_label: None,
-                    workspace_label: None,
-                    badges: vec![AgentMessageBadge::new(
-                        "Session",
-                        AgentMessageBadgeTone::Muted,
-                    )],
-                    default_expanded: true,
-                    body,
-                }
-            }
-            SessionMessageSide::Incoming { sender } => {
-                let is_parent = sender.is_some() && sender == self.parent_session_id.as_ref();
-                let label = sender
-                    .and_then(|sid| self.session_participant_label(sid, cx))
-                    .unwrap_or_else(|| SharedString::from("Session"));
-                AgentMessageCardModel {
-                    kind: AgentMessageKind::SubagentPrompt,
-                    direction: AgentMessageDirection::Incoming,
-                    accent: if is_parent {
-                        AgentMessageAccent::Parent
-                    } else {
-                        AgentMessageAccent::Subagent
-                    },
-                    verb: "From",
-                    counterpart: if is_parent {
-                        AgentMessageCounterpart::ParentThread {
-                            session_id: sender.cloned(),
-                            label,
-                        }
-                    } else {
-                        AgentMessageCounterpart::Subagent {
-                            session_id: sender.cloned(),
-                            label,
-                        }
-                    },
-                    agent_label: None,
-                    workspace_label: None,
-                    badges: vec![AgentMessageBadge::new(
-                        "Session",
-                        AgentMessageBadgeTone::Muted,
-                    )],
-                    default_expanded: true,
-                    body,
-                }
-            }
-            SessionMessageSide::Unknown => AgentMessageCardModel {
-                kind: AgentMessageKind::ThreadMessage,
-                direction: AgentMessageDirection::Incoming,
-                accent: AgentMessageAccent::Peer,
-                verb: "From",
-                counterpart: AgentMessageCounterpart::PeerThread {
-                    thread_id: None,
-                    label: SharedString::from("Session"),
-                },
-                agent_label: None,
-                workspace_label: None,
-                badges: Vec::new(),
-                default_expanded: true,
-                body,
-            },
-        }
-    }
-
     fn collect_agent_messages(&self, cx: &App) -> Vec<AgentMessageFeedItem> {
-        let is_subagent = self.is_subagent();
-        let parent_title = is_subagent.then(|| self.parent_thread_title(cx)).flatten();
         let thread = self.thread.read(cx);
         let mut items = Vec::new();
 
         for (entry_index, entry) in thread.entries().iter().enumerate() {
-            match entry {
-                AgentThreadEntry::UserMessage(message) => {
-                    if let Some(card) = AgentMessageCardModel::from_user_message(
-                        message,
-                        is_subagent,
-                        self.parent_session_id.as_ref(),
-                        parent_title.as_deref(),
-                        cx,
-                    ) {
-                        items.push(AgentMessageFeedItem {
-                            key: SharedString::from(format!("user-{entry_index}")),
-                            entry_index: Some(entry_index),
-                            is_queued: false,
-                            card,
-                        });
-                    }
-                }
-                AgentThreadEntry::ToolCall(tool_call) => {
-                    if let Some(card) = AgentMessageCardModel::from_tool_call(
-                        tool_call,
-                        |sid| self.resolve_subagent_label(sid, cx),
-                        |tid| crate::thread_control_plane::lookup_thread_title(tid, cx),
-                        cx,
-                    ) {
-                        items.push(AgentMessageFeedItem {
-                            key: SharedString::from(format!("tool-{}", tool_call.id.0)),
-                            entry_index: Some(entry_index),
-                            is_queued: false,
-                            card,
-                        });
-                    }
-                }
-                AgentThreadEntry::SessionMessage(message) => {
-                    if super::subagent_card::acp_subagent_card(thread, entry_index, message, cx)
-                        .is_none()
-                    {
-                        items.push(AgentMessageFeedItem {
-                            key: SharedString::from(format!("session-{entry_index}")),
-                            entry_index: Some(entry_index),
-                            is_queued: false,
-                            card: self.session_message_card_model(message, cx),
-                        });
-                    }
-                }
-                _ => {}
+            let AgentThreadEntry::ToolCall(tool_call) = entry else {
+                continue;
+            };
+            if !matches!(
+                tool_call.status(),
+                ToolCallStatus::Pending
+                    | ToolCallStatus::WaitingForConfirmation
+                    | ToolCallStatus::InProgress
+                    | ToolCallStatus::Paused
+            ) {
+                continue;
+            }
+            if let Some(card) = AgentMessageCardModel::from_tool_call(
+                tool_call,
+                |sid| self.resolve_subagent_label(sid, cx),
+                |tid| crate::thread_control_plane::lookup_thread_title(tid, cx),
+                cx,
+            ) {
+                items.push(AgentMessageFeedItem {
+                    key: SharedString::from(format!("tool-{}", tool_call.id.0)),
+                    entry_index: Some(entry_index),
+                    is_queued: false,
+                    card,
+                });
             }
         }
 
@@ -7615,16 +7508,6 @@ impl ThreadView {
                     ),
                 });
             }
-        }
-
-        // Avoid cluttering a subagent thread with a redundant 1-item shelf when
-        // it only holds its single initial task prompt and no steers/peer messages.
-        if is_subagent
-            && items.len() == 1
-            && items[0].card.kind == AgentMessageKind::SubagentPrompt
-            && !items[0].is_queued
-        {
-            return Vec::new();
         }
 
         items.reverse();
@@ -7742,13 +7625,11 @@ impl ThreadView {
                     .min_w_0()
                     .gap_1p5()
                     .child(Disclosure::new("agent-messages-disclosure", expanded))
-                    .child(Icon::new(IconName::Chat).size(IconSize::Small).color(
-                        if queued_count > 0 {
-                            Color::Accent
-                        } else {
-                            Color::Muted
-                        },
-                    ))
+                    .child(
+                        Icon::new(IconName::Chat)
+                            .size(IconSize::Small)
+                            .color(Color::Accent),
+                    )
                     .child(
                         Label::new(heading)
                             .size(LabelSize::Small)

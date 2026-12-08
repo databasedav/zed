@@ -26481,7 +26481,7 @@ pub(crate) mod tests {
         cx.update(|_, cx| {
             let mut steer_call = acp_v1::ToolCall::new("steer-worker-1", "Steer worker")
                 .kind(acp_v1::ToolKind::Other)
-                .status(acp_v1::ToolCallStatus::Completed)
+                .status(acp_v1::ToolCallStatus::InProgress)
                 .raw_input(serde_json::json!({
                     "session_id": "subagent-worker-1",
                     "label": "Temporary steer label",
@@ -26497,7 +26497,7 @@ pub(crate) mod tests {
 
             let mut peer_call = acp_v1::ToolCall::new("msg-peer-1", "Message thread")
                 .kind(acp_v1::ToolKind::Other)
-                .status(acp_v1::ToolCallStatus::Completed)
+                .status(acp_v1::ToolCallStatus::Pending)
                 .raw_input(serde_json::json!({
                     "target_thread_id": "peer-thread-9",
                     "message": "Please verify the build",
@@ -26518,7 +26518,7 @@ pub(crate) mod tests {
 
             let mut create_call = acp_v1::ToolCall::new("create-thread-1", "Create thread: Beta Audit")
                 .kind(acp_v1::ToolKind::Other)
-                .status(acp_v1::ToolCallStatus::Completed)
+                .status(acp_v1::ToolCallStatus::InProgress)
                 .raw_input(serde_json::json!({
                     "title": "Beta Audit",
                     "prompt": "Audit beta crate tests",
@@ -26640,37 +26640,124 @@ pub(crate) mod tests {
 
         let summary_bounds = cx
             .debug_bounds("agent-messages-summary")
-            .expect("agent messages summary shelf should render");
+            .expect("agent messages summary shelf should render while calls are in flight");
         cx.simulate_click(summary_bounds.center(), gpui::Modifiers::default());
         cx.run_until_parked();
 
         assert!(
             cx.debug_bounds("agent-message-row-tool-steer-worker-1")
                 .is_some(),
-            "expanded shelf should include outgoing steer row",
+            "expanded shelf should include in-flight outgoing steer row",
         );
         assert!(
             cx.debug_bounds("agent-message-row-tool-msg-peer-1")
                 .is_some(),
-            "expanded shelf should include outgoing peer thread message row",
+            "expanded shelf should include pending outgoing peer thread message row",
         );
         assert!(
             cx.debug_bounds("agent-message-row-tool-create-thread-1")
                 .is_some(),
-            "expanded shelf should include outgoing create_thread row",
+            "expanded shelf should include in-flight outgoing create_thread row",
         );
         assert!(
-            cx.debug_bounds("agent-message-row-user-4").is_some(),
-            "expanded shelf should include incoming peer thread message row",
+            cx.debug_bounds("agent-message-row-user-4").is_none(),
+            "already-delivered incoming peer thread message should not persist in shelf",
         );
         assert!(
-            cx.debug_bounds("agent-message-row-user-5").is_some(),
-            "expanded shelf should include incoming subagent result row",
+            cx.debug_bounds("agent-message-row-user-5").is_none(),
+            "already-delivered incoming subagent result should not persist in shelf",
+        );
+
+        cx.update(|_, cx| {
+            for tool_call_id in ["steer-worker-1", "msg-peer-1", "create-thread-1"] {
+                connection.send_update(
+                    root_session_id.clone(),
+                    acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                        tool_call_id,
+                        acp_v1::ToolCallUpdateFields::new()
+                            .status(acp_v1::ToolCallStatus::Completed),
+                    )),
+                    cx,
+                );
+            }
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("agent-messages-summary").is_none(),
+            "agent messages shelf should hide once all in-flight calls complete",
+        );
+        assert!(
+            cx.debug_bounds("agent-message-tool-steer-worker-1")
+                .is_some(),
+            "completed steer call should still render as an inline agent message card",
+        );
+        assert!(
+            cx.debug_bounds("agent-message-user-4").is_some(),
+            "delivered peer thread message should still render inline in the transcript",
+        );
+
+        // A queued incoming cross-thread message should surface the shelf until delivered.
+        let editor = message_editor(&conversation_view, cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("active turn", window, cx);
+        });
+        root_view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        let delivery_meta = crate::thread_control_plane::QueuedCrossThreadDelivery {
+            hop: 1,
+            max_hops: 4,
+            sender_thread_id: "peer-thread-9".into(),
+            sender_title: "Release Build Thread".into(),
+            sender_agent_id: "Zed Agent".into(),
+            sender_workspace: "/home/user/project".into(),
+            is_reply: false,
+            expect_reply: false,
+            body: "Queued follow-up from peer".into(),
+            reply_to: None,
+        };
+        let envelope = delivery_meta.format_envelope();
+        let (delivery_status, queued_id) = root_view
+            .update_in(cx, |view, window, cx| {
+                view.deliver_cross_thread_message(
+                    envelope,
+                    agent::CrossThreadDeliveryMode::Queue,
+                    delivery_meta,
+                    window,
+                    cx,
+                )
+            })
+            .expect("delivering queued cross-thread message should succeed");
+        assert_eq!(delivery_status, "queued");
+        assert!(queued_id.is_some());
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("agent-messages-summary").is_some(),
+            "queued cross-thread message should show the agent messages shelf",
+        );
+
+        cx.update(|_, cx| {
+            connection.send_update(
+                root_session_id.clone(),
+                acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                    "Finished active turn.".into(),
+                )),
+                cx,
+            );
+            connection.end_turn(root_session_id.clone(), acp_v1::StopReason::EndTurn);
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("agent-messages-summary").is_none(),
+            "agent messages shelf should hide automatically once the queued cross-thread message is delivered",
         );
     }
 
     #[gpui::test]
-    async fn test_subagent_thread_hides_single_initial_prompt_shelf_until_steer(
+    async fn test_subagent_thread_hides_delivered_prompt_and_steer_from_shelf(
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
@@ -26778,8 +26865,8 @@ pub(crate) mod tests {
             "incoming steer inside subagent should render as a separate inline labeled card",
         );
         assert!(
-            cx.debug_bounds("agent-messages-summary").is_some(),
-            "once a steer arrives, the agent messages shelf should appear in the subagent view",
+            cx.debug_bounds("agent-messages-summary").is_none(),
+            "delivered prompt and steer messages should stay inline without keeping the activity-bar shelf open",
         );
     }
 
