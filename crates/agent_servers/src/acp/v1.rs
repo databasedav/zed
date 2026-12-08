@@ -33,6 +33,7 @@ use futures::{Future, FutureExt as _};
 use project::agent_server_store::{
     AgentServerStore, AllAgentServersSettings, ResolvedAgentServerCommand,
 };
+use project::context_server_store::ContextServerConfiguration;
 use project::{AgentId, Project};
 use serde::{Deserialize, Serialize};
 use settings::{AgentConfigOptionValue, SettingsStore};
@@ -1156,13 +1157,12 @@ impl AcpConnection {
         let client_session_list: Rc<RefCell<Option<Rc<AcpSessionList>>>> =
             Rc::new(RefCell::new(None));
         let request_elicitations = cx.new(|_| ElicitationStore::default());
-        let acp_beta = cx.update(|cx| cx.has_flag::<AcpBetaFeatureFlag>());
         let client_capabilities = client_capabilities_for_agent(&agent_id);
 
         let accepts_subagent_updates = client_capabilities.subagents.is_some();
-        let auth_status = acp_beta.then(ConnectionAuthStatus::new);
+        let auth_status = ConnectionAuthStatus::new();
         let dispatch_context = ClientContext {
-            auth_status: auth_status.as_ref().map(Rc::downgrade).unwrap_or_default(),
+            auth_status: Rc::downgrade(&auth_status),
             sessions: sessions.clone(),
             session_list: client_session_list.clone(),
             request_elicitations: request_elicitations.clone(),
@@ -1304,7 +1304,12 @@ impl AcpConnection {
             move |cx| defaults.observe_settings(agent_id, cx)
         });
 
-        let auth_status = auth_status.filter(|_| response.agent_capabilities.auth.status.is_some());
+        let auth_status = response
+            .agent_capabilities
+            .auth
+            .status
+            .is_some()
+            .then_some(auth_status);
         let result = Self {
             id: agent_id,
             auth_methods,
@@ -1691,6 +1696,7 @@ impl AcpConnection {
                 let connection = self.connection.clone();
                 let dispatch_tx = self.dispatch_tx.clone();
                 let supports_close = self.agent_supports_session_close();
+                let mcp_capabilities = self.agent_capabilities.mcp_capabilities.clone();
                 async move |cx| {
                     if thread.upgrade().is_none() {
                         if let Some(this) = this.upgrade() {
@@ -1701,7 +1707,9 @@ impl AcpConnection {
                     }
 
                     let mcp_servers = match weak_project.upgrade() {
-                        Some(project) => mcp_servers_for_project(project, cx).await,
+                        Some(project) => {
+                            mcp_servers_for_project(project, &mcp_capabilities, cx).await
+                        }
                         None => Vec::new(),
                     };
 
@@ -2057,6 +2065,7 @@ struct AcpSessionFork {
     session_id: acp_v2::SessionId,
     supports_additional_directories: bool,
     supports_close: bool,
+    mcp_capabilities: acp::McpCapabilities,
 }
 
 impl acp_thread::AgentSessionFork for AcpSessionFork {
@@ -2076,8 +2085,9 @@ impl acp_thread::AgentSessionFork for AcpSessionFork {
         let connection = self.connection.clone();
         let supports_close = self.supports_close;
         let source_id = self.session_id.clone();
+        let mcp_capabilities = self.mcp_capabilities.clone();
         cx.spawn(async move |cx| {
-            let mcp_servers = mcp_servers_for_project(project, cx).await;
+            let mcp_servers = mcp_servers_for_project(project, &mcp_capabilities, cx).await;
             let request = directories.into_fork_session_request(source_id.clone(), mcp_servers);
             let (sender, received) = futures::channel::oneshot::channel();
             let request = connection.prepare_request(request);
@@ -2294,6 +2304,10 @@ impl AgentConnection for AcpConnection {
         self.id.clone()
     }
 
+    fn protocol_version(&self) -> Option<ProtocolVersion> {
+        Some(ProtocolVersion::V1)
+    }
+
     fn telemetry_id(&self) -> SharedString {
         self.telemetry_id.clone()
     }
@@ -2314,9 +2328,10 @@ impl AgentConnection for AcpConnection {
         };
         let name = self.id.0.clone();
         let sends_initial_config_options = self.agent_supports_initial_config_options(cx);
+        let mcp_capabilities = self.agent_capabilities.mcp_capabilities.clone();
 
         cx.spawn(async move |cx| {
-            let mcp_servers = mcp_servers_for_project(project.clone(), cx).await;
+            let mcp_servers = mcp_servers_for_project(project.clone(), &mcp_capabilities, cx).await;
             let (response_sender, response_received) = futures::channel::oneshot::channel();
             let (registered, registration_finished) = futures::channel::oneshot::channel();
             let mut request = directories.into_new_session_request(mcp_servers);
@@ -2483,6 +2498,7 @@ impl AgentConnection for AcpConnection {
             session_id: session_id.clone(),
             supports_additional_directories: self.supports_session_additional_directories(),
             supports_close: self.agent_supports_session_close(),
+            mcp_capabilities: self.agent_capabilities.mcp_capabilities.clone(),
         }) as _)
     }
 
@@ -7306,6 +7322,42 @@ mod tests {
         assert!(supports_openable_session_fork(&capabilities(
             false, true, true
         )));
+    }
+
+    #[test]
+    fn v1_mcp_servers_require_http_support_and_always_allow_stdio() {
+        let http = ContextServerConfiguration::Http {
+            url: "https://example.com/mcp".parse().expect("MCP URL"),
+            headers: HashMap::from_iter([("X-Example".into(), "value".into())]),
+            timeout: None,
+            oauth: None,
+        };
+        let stdio = ContextServerConfiguration::Custom {
+            command: serde_json::from_value(
+                serde_json::json!({"command": "mcp", "args": ["serve"]}),
+            )
+            .expect("stdio configuration"),
+            remote: false,
+            launcher: None,
+        };
+        for capabilities in [
+            acp::McpCapabilities::new(),
+            acp::McpCapabilities::new().http(true),
+        ] {
+            assert_eq!(
+                mcp_server("stdio".into(), &stdio, &capabilities),
+                Some(acp::McpServer::Stdio(
+                    acp::McpServerStdio::new("stdio", "mcp").args(vec!["serve".into()])
+                )),
+            );
+            assert_eq!(
+                mcp_server("http".into(), &http, &capabilities),
+                capabilities.http.then(|| acp::McpServer::Http(
+                    acp::McpServerHttp::new("http", "https://example.com/mcp")
+                        .headers(vec![acp::HttpHeader::new("X-Example", "value")]),
+                )),
+            );
+        }
     }
 
     #[test]
@@ -13239,44 +13291,46 @@ exit 7
 
 async fn mcp_servers_for_project(
     project: Entity<Project>,
+    capabilities: &acp::McpCapabilities,
     cx: &mut AsyncApp,
 ) -> Vec<acp::McpServer> {
     resolve_mcp_configurations_for_project(project, cx)
         .await
         .into_iter()
-        .map(|(name, configuration)| match &*configuration {
-            project::context_server_store::ContextServerConfiguration::Custom {
-                command, ..
-            }
-            | project::context_server_store::ContextServerConfiguration::Extension {
-                command,
-                ..
-            } => acp::McpServer::Stdio(
-                acp::McpServerStdio::new(name, &command.path)
-                    .args(command.args.clone())
-                    .env(if let Some(env) = command.env.as_ref() {
-                        env.iter()
-                            .map(|(name, value)| acp::EnvVariable::new(name, value))
-                            .collect()
-                    } else {
-                        vec![]
-                    }),
-            ),
-            project::context_server_store::ContextServerConfiguration::Http {
-                url,
-                headers,
-                timeout: _,
-                oauth: _,
-            } => acp::McpServer::Http(
+        .filter_map(|(name, configuration)| mcp_server(name, &configuration, capabilities))
+        .collect()
+}
+
+fn mcp_server(
+    name: String,
+    configuration: &ContextServerConfiguration,
+    capabilities: &acp::McpCapabilities,
+) -> Option<acp::McpServer> {
+    match configuration {
+        ContextServerConfiguration::Custom { command, .. }
+        | ContextServerConfiguration::Extension { command, .. } => Some(acp::McpServer::Stdio(
+            acp::McpServerStdio::new(name, &command.path)
+                .args(command.args.clone())
+                .env(
+                    command
+                        .env
+                        .iter()
+                        .flatten()
+                        .map(|(name, value)| acp::EnvVariable::new(name, value))
+                        .collect(),
+                ),
+        )),
+        ContextServerConfiguration::Http { url, headers, .. } => capabilities.http.then(|| {
+            acp::McpServer::Http(
                 acp::McpServerHttp::new(name, url.to_string()).headers(
                     headers
                         .iter()
                         .map(|(name, value)| acp::HttpHeader::new(name, value))
                         .collect(),
                 ),
-            ),
-        })
-        .collect()
+            )
+        }),
+    }
 }
 
 fn config_state(

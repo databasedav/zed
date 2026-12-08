@@ -460,7 +460,7 @@ impl LanguageModels {
     fn refresh_list(&mut self, cx: &App) {
         let providers = LanguageModelRegistry::global(cx)
             .read(cx)
-            .visible_providers()
+            .providers()
             .into_iter()
             .filter(|provider| provider.is_authenticated(cx))
             .collect::<Vec<_>>();
@@ -3738,7 +3738,7 @@ pub fn list_native_subagent_models(cx: &App) -> Vec<NativeSubagentModelDescripto
     let default = registry.default_model();
     let subagent_default = settings.subagent_model.as_ref();
     let mut models = Vec::new();
-    for provider in registry.visible_providers() {
+    for provider in registry.providers() {
         if !provider.is_authenticated(cx) {
             continue;
         }
@@ -3795,7 +3795,7 @@ pub fn available_native_agent(cx: &App) -> AvailableAgent {
     let settings = agent_settings::AgentSettings::get_global(cx);
     let default = registry.default_model();
     let mut models = Vec::new();
-    for provider in registry.visible_providers() {
+    for provider in registry.providers() {
         if !provider.is_authenticated(cx) {
             continue;
         }
@@ -6449,23 +6449,6 @@ mod internal_tests {
     use serde_json::json;
     use settings::{LanguageModelProviderSetting, SettingsStore};
     use util::{path, rel_path::rel_path};
-
-    #[gpui::test]
-    fn test_available_native_agent_hides_hidden_providers(cx: &mut TestAppContext) {
-        init_test(cx);
-        cx.update(|cx| {
-            LanguageModelRegistry::test(cx);
-            let registry = LanguageModelRegistry::global(cx);
-            registry.update(cx, |registry, cx| {
-                registry.set_builtin_provider_hiding_fn(Box::new(|id| {
-                    (id == "fake").then_some("fake-extension")
-                }));
-                registry.extension_installed("fake-extension".into(), cx);
-            });
-
-            assert!(available_native_agent(cx).models.is_empty());
-        });
-    }
 
     #[gpui::test]
     async fn test_explicit_subagent_model_preserves_configured_settings(cx: &mut TestAppContext) {

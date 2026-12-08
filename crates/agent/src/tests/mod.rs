@@ -837,6 +837,7 @@ async fn test_prompt_caching(cx: &mut TestAppContext) {
         is_error: false,
         content: vec!["test".into()],
         output: Some("test".into()),
+        loaded_tools: Vec::new(),
     };
     assert_eq!(
         completion.messages[1..],
@@ -1085,21 +1086,24 @@ async fn test_tool_authorization(cx: &mut TestAppContext) {
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: false,
                 content: vec!["Allowed".into()],
-                output: Some("Allowed".into())
+                output: Some("Allowed".into()),
+                loaded_tools: Vec::new(),
             }),
             language_model::MessageContent::ToolResult(LanguageModelToolResult {
                 tool_use_id: "tool_id_2".into(),
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: true,
                 content: vec!["Permission to run tool denied by user".into()],
-                output: Some("Permission to run tool denied by user".into())
+                output: Some("Permission to run tool denied by user".into()),
+                loaded_tools: Vec::new(),
             }),
             language_model::MessageContent::ToolResult(LanguageModelToolResult {
                 tool_use_id: "tool_id_interrupted".into(),
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: true,
                 content: vec!["Permission denied: user sent a follow-up message instead of approving the tool call.".into()],
-                output: Some("Permission denied: user sent a follow-up message instead of approving the tool call.".into())
+                output: Some("Permission denied: user sent a follow-up message instead of approving the tool call.".into()),
+                loaded_tools: Vec::new(),
             })
         ]
     );
@@ -1139,7 +1143,8 @@ async fn test_tool_authorization(cx: &mut TestAppContext) {
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: false,
                 content: vec!["Allowed".into()],
-                output: Some("Allowed".into())
+                output: Some("Allowed".into()),
+                loaded_tools: Vec::new(),
             }
         )]
     );
@@ -1168,7 +1173,8 @@ async fn test_tool_authorization(cx: &mut TestAppContext) {
                 tool_name: ToolRequiringPermission::NAME.into(),
                 is_error: false,
                 content: vec!["Allowed".into()],
-                output: Some("Allowed".into())
+                output: Some("Allowed".into()),
+                loaded_tools: Vec::new(),
             }
         )]
     );
@@ -2007,6 +2013,7 @@ async fn test_mcp_tools(cx: &mut TestAppContext) {
                 is_error: false,
                 content: vec!["native".into()],
                 output: Some("native".into()),
+                loaded_tools: Vec::new(),
             },),
             MessageContent::ToolResult(LanguageModelToolResult {
                 tool_use_id: "tool_2".into(),
@@ -2014,6 +2021,7 @@ async fn test_mcp_tools(cx: &mut TestAppContext) {
                 is_error: false,
                 content: vec!["mcp".into()],
                 output: Some("mcp".into()),
+                loaded_tools: Vec::new(),
             },),
         ]
     );
@@ -4513,7 +4521,7 @@ async fn test_building_request_with_pending_tools(cx: &mut TestAppContext) {
     // Ensure pending tools are skipped when building a request.
     let request = thread
         .read_with(cx, |thread, cx| {
-            thread.build_completion_request(CompletionIntent::EditFile, cx)
+            thread.build_completion_request(CompletionIntent::ToolResults, cx)
         })
         .unwrap();
     assert_eq!(
@@ -4541,7 +4549,8 @@ async fn test_building_request_with_pending_tools(cx: &mut TestAppContext) {
                     tool_name: echo_tool_use.name,
                     is_error: false,
                     content: vec!["test".into()],
-                    output: Some("test".into())
+                    output: Some("test".into()),
+                    loaded_tools: Vec::new(),
                 })],
                 cache: false,
                 reasoning_details: None,
@@ -4945,7 +4954,8 @@ async fn test_send_retry_finishes_tool_calls_on_error(cx: &mut TestAppContext) {
                         tool_name: tool_use_1.name.clone(),
                         is_error: false,
                         content: vec!["test".into()],
-                        output: Some("test".into())
+                        output: Some("test".into()),
+                        loaded_tools: Vec::new(),
                     }
                 )],
                 cache: true,
@@ -5131,6 +5141,7 @@ async fn test_streaming_tool_completes_when_llm_stream_ends_without_final_input(
                         is_error: true,
                         content: vec!["tool input was not fully received".into(),],
                         output: Some("tool input was not fully received".into()),
+                        loaded_tools: Vec::new(),
                     }
                 )],
                 cache: true,
@@ -11066,6 +11077,7 @@ async fn test_streaming_tool_error_breaks_stream_loop_immediately(cx: &mut TestA
                         is_error: true,
                         content: vec!["failed".into()],
                         output: Some("failed".into()),
+                        loaded_tools: Vec::new(),
                     }
                 )],
                 cache: true,
@@ -11184,6 +11196,7 @@ async fn test_streaming_tool_error_waits_for_prior_tools_to_complete(cx: &mut Te
                         is_error: true,
                         content: vec!["failed".into()],
                         output: Some("failed".into()),
+                        loaded_tools: Vec::new(),
                     }),
                     language_model::MessageContent::ToolResult(LanguageModelToolResult {
                         tool_use_id: first_tool_use.id.clone(),
@@ -11191,6 +11204,7 @@ async fn test_streaming_tool_error_waits_for_prior_tools_to_complete(cx: &mut Te
                         is_error: false,
                         content: vec!["hello world".into()],
                         output: Some("hello world".into()),
+                        loaded_tools: Vec::new(),
                     }),
                 ],
                 cache: true,
