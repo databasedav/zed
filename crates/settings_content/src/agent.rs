@@ -552,6 +552,10 @@ pub struct AgentSettingsContent {
     ///
     /// Default: true
     pub show_turn_stats: Option<bool>,
+    /// Whether to show timestamps on chat messages in the agent thread view.
+    ///
+    /// Default: false
+    pub show_message_timestamps: Option<bool>,
     /// Whether to show the merge conflict indicator in the status bar
     /// that offers to resolve conflicts using the agent.
     ///

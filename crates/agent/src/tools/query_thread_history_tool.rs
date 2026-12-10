@@ -826,6 +826,7 @@ mod tests {
                     "error[E0308]: mismatched types in crates/agent/src/thread.rs:42",
                 ))],
                 output: None,
+                loaded_tools: Vec::new(),
             },
         );
 
@@ -835,6 +836,7 @@ mod tests {
                 content: Arc::from([UserMessageContent::Text(
                     "Fix the compaction bug in thread.rs".to_string(),
                 )]),
+                timestamp: None,
             })),
             Arc::new(Message::Agent(AgentMessage {
                 content: vec![
@@ -856,6 +858,7 @@ mod tests {
                 ],
                 tool_results,
                 reasoning_details: None,
+                timestamp: None,
             })),
             Arc::new(Message::Compaction(CompactionInfo::Summary(
                 "Summary: fixed compaction".into(),
@@ -865,6 +868,7 @@ mod tests {
                 content: Arc::from([UserMessageContent::Text(
                     "What was the exact rustc error?".to_string(),
                 )]),
+                timestamp: None,
             })),
         ]
     }

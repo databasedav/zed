@@ -4969,14 +4969,17 @@ async fn test_send_retry_finishes_tool_calls_on_error(cx: &mut TestAppContext) {
     cx.run_until_parked();
     events.collect::<Vec<_>>().await;
     thread.read_with(cx, |thread, _cx| {
+        let last_message = thread.last_received_or_pending_message();
+        let Some(Message::Agent(agent_message)) = last_message.as_deref() else {
+            panic!("expected agent message");
+        };
         assert_eq!(
-            thread.last_received_or_pending_message().as_deref(),
-            Some(&Message::Agent(AgentMessage {
-                content: vec![AgentMessageContent::Text("Done".into())],
-                tool_results: IndexMap::default(),
-                reasoning_details: None,
-            }))
+            agent_message.content,
+            vec![AgentMessageContent::Text("Done".into())]
         );
+        assert_eq!(agent_message.tool_results, IndexMap::default());
+        assert_eq!(agent_message.reasoning_details, None);
+        assert!(agent_message.timestamp.is_some());
     })
 }
 

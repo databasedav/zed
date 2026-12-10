@@ -439,6 +439,8 @@ actions!(
         ToggleSelectedTranscriptEntry,
         /// Toggles in-thread search over the current agent thread's contents.
         ToggleSearch,
+        /// Toggles display of timestamps on chat messages in the agent thread view.
+        ToggleMessageTimestamps,
         /// Import agent threads from other Zed release channels (e.g. Preview, Nightly).
         ImportThreadsFromOtherChannels,
         /// Starts a new terminal thread.
@@ -1749,6 +1751,7 @@ mod tests {
             tool_permissions: Default::default(),
             sandbox_permissions: Default::default(),
             show_turn_stats: false,
+            show_message_timestamps: false,
             show_merge_conflict_indicator: true,
             auto_generate_thread_titles: true,
             max_idle_retained_threads: 5,

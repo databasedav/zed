@@ -53,8 +53,8 @@ use crate::{
     AgentDiffPane, ConversationView, CopyThreadId, CopyThreadToClipboard, Follow,
     LoadThreadFromClipboard, NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown,
     OpenAgentDiff, RenameSelectedThread, ResetFastModeWarnings, ResetTrialEndUpsell,
-    ResetTrialUpsell, ShowAllSidebarThreadMetadata, ShowThreadMetadata, ToggleNewThreadMenu,
-    ToggleOptionsMenu,
+    ResetTrialUpsell, ShowAllSidebarThreadMetadata, ShowThreadMetadata, ToggleMessageTimestamps,
+    ToggleNewThreadMenu, ToggleOptionsMenu,
     conversation_view::{
         AcpThreadViewEvent, RootThreadUpdated, ThreadView, reset_fast_mode_warnings,
     },
@@ -470,6 +470,16 @@ struct SerializedActiveThread {
     work_dirs: Option<SerializedPathList>,
 }
 
+pub(crate) fn toggle_message_timestamps(fs: Arc<dyn Fs>, cx: &mut App) {
+    let next = !AgentSettings::get_global(cx).show_message_timestamps;
+    update_settings_file(fs, cx, move |settings, _| {
+        settings
+            .agent
+            .get_or_insert_default()
+            .show_message_timestamps = Some(next);
+    });
+}
+
 pub fn init(cx: &mut App) {
     cx.observe_new(
         |workspace: &mut Workspace, _window, _cx: &mut Context<Workspace>| {
@@ -612,6 +622,9 @@ pub fn init(cx: &mut App) {
                             panel.copy_active_thread_id(cx);
                         });
                     }
+                })
+                .register_action(|workspace, _: &ToggleMessageTimestamps, _window, cx| {
+                    toggle_message_timestamps(workspace.app_state().fs.clone(), cx);
                 })
                 .register_action(|workspace, _: &CopyThreadToClipboard, window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {

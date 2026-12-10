@@ -2136,16 +2136,23 @@ impl NativeAgent {
                         })
                         .map_err(Arc::new)?;
                     let events = thread.update(cx, |thread, cx| thread.replay(cx));
-                    cx.update(|cx| {
-                        NativeAgentConnection::handle_thread_events(
-                            events,
-                            acp_thread.downgrade(),
-                            None,
-                            cx,
-                        )
-                    })
-                    .await
-                    .map_err(Arc::new)?;
+                    acp_thread.update(cx, |acp_thread, cx| {
+                        acp_thread.set_loading_history(true, cx);
+                    });
+                    let replay_result = cx
+                        .update(|cx| {
+                            NativeAgentConnection::handle_thread_events(
+                                events,
+                                acp_thread.downgrade(),
+                                None,
+                                cx,
+                            )
+                        })
+                        .await;
+                    acp_thread.update(cx, |acp_thread, cx| {
+                        acp_thread.set_loading_history(false, cx);
+                    });
+                    replay_result.map_err(Arc::new)?;
                     let outcomes = thread.read_with(cx, |thread, _| {
                         thread
                             .subagent_outcomes()
@@ -3105,6 +3112,7 @@ impl NativeAgentConnection {
         cx.spawn(async move |cx| {
             let mut assistant_message_id: SharedString =
                 uuid::Uuid::new_v4().to_string().into();
+            let mut pending_assistant_timestamp: Option<DateTime<Utc>> = None;
             // Handle response stream and forward to session.acp_thread
             while let Some(result) = events.next().await {
                 match result {
@@ -3113,14 +3121,21 @@ impl NativeAgentConnection {
 
                         match event {
                             ThreadEvent::UserMessage(message) => {
+                                pending_assistant_timestamp = None;
                                 let content = message.content.iter().cloned()
                                     .map(acp_v2::ContentBlock::from)
                                     .collect::<Vec<_>>();
                                 acp_thread.update(cx, |thread, cx| {
-                                    thread.upsert_local_user_message(message.id, content, cx)
+                                    thread.upsert_local_user_message_with_timestamp(
+                                        message.id,
+                                        content,
+                                        message.timestamp,
+                                        cx,
+                                    )
                                 })??;
                             }
                             ThreadEvent::SubagentResultBoundary(results) => {
+                                pending_assistant_timestamp = None;
                                 assistant_message_id =
                                     uuid::Uuid::new_v4().to_string().into();
                                 for result in results {
@@ -3164,30 +3179,46 @@ impl NativeAgentConnection {
                                 }
                             }
                             ThreadEvent::DiscardLastAssistantMessage => {
+                                pending_assistant_timestamp = None;
                                 assistant_message_id =
                                     uuid::Uuid::new_v4().to_string().into();
                                 acp_thread.update(cx, |thread, cx| {
                                     thread.discard_last_assistant_response(cx);
                                 })?;
                             }
+                            ThreadEvent::AssistantMessageTimestamp(timestamp) => {
+                                pending_assistant_timestamp = Some(timestamp);
+                            }
                             ThreadEvent::AgentText(text) => {
                                 let message_id = assistant_message_id.clone();
+                                let meta = pending_assistant_timestamp.map(|timestamp| {
+                                    let mut meta = acp_v2::Meta::new();
+                                    acp_thread::insert_message_timestamp_meta(&mut meta, timestamp);
+                                    meta
+                                });
                                 acp_thread.update(cx, |thread, cx| {
-                                    thread.push_keyed_assistant_content_block(
+                                    thread.push_keyed_assistant_content_block_with_meta(
                                         message_id,
                                         text.into(),
                                         false,
+                                        meta,
                                         cx,
                                     )
                                 })?;
                             }
                             ThreadEvent::AgentThinking(text) => {
                                 let message_id = assistant_message_id.clone();
+                                let meta = pending_assistant_timestamp.map(|timestamp| {
+                                    let mut meta = acp_v2::Meta::new();
+                                    acp_thread::insert_message_timestamp_meta(&mut meta, timestamp);
+                                    meta
+                                });
                                 acp_thread.update(cx, |thread, cx| {
-                                    thread.push_keyed_assistant_content_block(
+                                    thread.push_keyed_assistant_content_block_with_meta(
                                         message_id,
                                         text.into(),
                                         true,
+                                        meta,
                                         cx,
                                     )
                                 })?;
@@ -3276,6 +3307,7 @@ impl NativeAgentConnection {
                                 }
                             }
                             ThreadEvent::ToolCallUpdate(update) => {
+                                pending_assistant_timestamp = None;
                                 acp_thread.update(cx, |thread, cx| {
                                     thread.update_tool_call(update, cx)
                                 })??;
@@ -3297,6 +3329,7 @@ impl NativeAgentConnection {
                                 })?;
                             }
                             ThreadEvent::ContextCompaction(compaction) => {
+                                pending_assistant_timestamp = None;
                                 acp_thread.update(cx, |thread, cx| {
                                     thread.push_context_compaction(compaction, cx);
                                 })?;
@@ -8783,6 +8816,104 @@ mod internal_tests {
     }
 
     #[gpui::test]
+    async fn test_load_session_replays_saved_message_timestamps(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (connection, agent, project, acp_thread) = setup_native_agent_session(cx).await;
+        let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let thread = cx.update(|cx| native_thread_for_session(&agent, &session_id, cx));
+        let mut saved_thread = thread.read_with(cx, |thread, cx| thread.to_db(cx)).await;
+        let user_timestamp = DateTime::<Utc>::from_timestamp_millis(1_700_000_000_000).unwrap();
+        let assistant_timestamp =
+            DateTime::<Utc>::from_timestamp_millis(1_700_000_060_000).unwrap();
+        saved_thread
+            .messages
+            .push(Arc::new(Message::User(UserMessage {
+                id: ClientUserMessageId::new(),
+                content: Arc::from([UserMessageContent::Text("Legacy message".to_string())]),
+                timestamp: None,
+            })));
+        saved_thread
+            .messages
+            .push(Arc::new(Message::Agent(AgentMessage {
+                content: vec![AgentMessageContent::Text("Legacy reply".to_string())],
+                tool_results: IndexMap::default(),
+                reasoning_details: None,
+                timestamp: None,
+            })));
+        saved_thread
+            .messages
+            .push(Arc::new(Message::User(UserMessage {
+                id: ClientUserMessageId::new(),
+                content: Arc::from([UserMessageContent::Text("Timestamped message".to_string())]),
+                timestamp: Some(user_timestamp),
+            })));
+        saved_thread
+            .messages
+            .push(Arc::new(Message::Agent(AgentMessage {
+                content: vec![AgentMessageContent::Text("Timestamped reply".to_string())],
+                tool_results: IndexMap::default(),
+                reasoning_details: None,
+                timestamp: Some(assistant_timestamp),
+            })));
+
+        let restored_session_id = acp_v2::SessionId::new("replayed-message-timestamps");
+        let database = cx
+            .update(|cx| ThreadsDatabase::connect(cx))
+            .await
+            .expect("thread database should connect");
+        database
+            .save_thread(
+                restored_session_id.clone(),
+                saved_thread,
+                PathList::new(&[Path::new("/a")]),
+            )
+            .await
+            .expect("thread should save");
+
+        let restored = cx
+            .update(|cx| {
+                connection.load_session(
+                    restored_session_id,
+                    project,
+                    PathList::new(&[Path::new("/a")]),
+                    None,
+                    cx,
+                )
+            })
+            .await
+            .expect("thread should load");
+        cx.run_until_parked();
+
+        restored.read_with(cx, |thread, _| {
+            assert_eq!(thread.entries().len(), 4);
+            match &thread.entries()[0] {
+                acp_thread::AgentThreadEntry::UserMessage(message) => {
+                    assert_eq!(message.timestamp, None);
+                }
+                other => panic!("expected legacy user message, got {other:?}"),
+            }
+            match &thread.entries()[1] {
+                acp_thread::AgentThreadEntry::AssistantMessage(message) => {
+                    assert_eq!(message.timestamp, None);
+                }
+                other => panic!("expected legacy assistant message, got {other:?}"),
+            }
+            match &thread.entries()[2] {
+                acp_thread::AgentThreadEntry::UserMessage(message) => {
+                    assert_eq!(message.timestamp, Some(user_timestamp));
+                }
+                other => panic!("expected timestamped user message, got {other:?}"),
+            }
+            match &thread.entries()[3] {
+                acp_thread::AgentThreadEntry::AssistantMessage(message) => {
+                    assert_eq!(message.timestamp, Some(assistant_timestamp));
+                }
+                other => panic!("expected timestamped assistant message, got {other:?}"),
+            }
+        });
+    }
+
+    #[gpui::test]
     async fn test_retried_auto_compaction_terminalizes_each_attempt(cx: &mut TestAppContext) {
         let fake = init_test(cx);
         let (connection, agent, _project, acp_thread) = setup_native_agent_session(cx).await;
@@ -13337,6 +13468,7 @@ mod internal_tests {
                     content: Arc::from([UserMessageContent::Text(
                         "Investigate sqlite WAL polling".to_string(),
                     )]),
+                    timestamp: None,
                 })),
                 Arc::new(Message::Agent(AgentMessage {
                     content: vec![AgentMessageContent::Text(
@@ -13344,6 +13476,7 @@ mod internal_tests {
                     )],
                     tool_results: IndexMap::default(),
                     reasoning_details: None,
+                    timestamp: None,
                 })),
                 Arc::new(Message::Compaction(CompactionInfo::Summary(
                     "Compacted summary".into(),
@@ -13351,6 +13484,7 @@ mod internal_tests {
                 Arc::new(Message::User(UserMessage {
                     id: ClientUserMessageId::new(),
                     content: Arc::from([UserMessageContent::Text("Continue".to_string())]),
+                    timestamp: None,
                 })),
             ],
             updated_at: Utc::now(),

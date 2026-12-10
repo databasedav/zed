@@ -27139,4 +27139,86 @@ pub(crate) mod tests {
             "releasing j should stop matching held_key_j tab binding"
         );
     }
+
+    #[gpui::test]
+    async fn test_toggle_message_timestamps_hotkey_and_setting(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                "keymaps/default-linux.json",
+                cx,
+            )
+            .expect("default keymap should load");
+            cx.bind_keys(bindings);
+        });
+
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("Timestamped assistant reply.".into()),
+        )]);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+
+        let thread_view = active_thread(&conversation_view, cx);
+        let fs = thread_view.read_with(cx, |view, cx| {
+            view.thread.read(cx).project().read(cx).fs().clone()
+        });
+        fs.create_dir(paths::settings_file().parent().unwrap())
+            .await
+            .unwrap();
+
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Hello timestamps", cx))
+            .await
+            .expect("prompt should succeed");
+        cx.run_until_parked();
+
+        assert!(
+            !cx.read(|cx| AgentSettings::get_global(cx).show_message_timestamps),
+            "show_message_timestamps should default to false"
+        );
+        assert!(
+            cx.debug_bounds("user-message-timestamp-0").is_none(),
+            "user message timestamp should be hidden by default"
+        );
+        assert!(
+            cx.debug_bounds("assistant-message-timestamp-1").is_none(),
+            "assistant message timestamp should be hidden by default"
+        );
+
+        cx.focus(&thread_view);
+        cx.simulate_keystrokes("ctrl-alt-t");
+        cx.run_until_parked();
+
+        assert!(
+            cx.read(|cx| AgentSettings::get_global(cx).show_message_timestamps),
+            "ctrl-alt-t should enable show_message_timestamps"
+        );
+        assert!(
+            cx.debug_bounds("user-message-timestamp-0").is_some(),
+            "user message timestamp should render once toggled on"
+        );
+        assert!(
+            cx.debug_bounds("assistant-message-timestamp-1").is_some(),
+            "assistant message timestamp should render once toggled on"
+        );
+
+        cx.simulate_keystrokes("ctrl-alt-t");
+        cx.run_until_parked();
+
+        assert!(
+            !cx.read(|cx| AgentSettings::get_global(cx).show_message_timestamps),
+            "second ctrl-alt-t should disable show_message_timestamps"
+        );
+        assert!(
+            cx.debug_bounds("user-message-timestamp-0").is_none(),
+            "user message timestamp should hide again once toggled off"
+        );
+        assert!(
+            cx.debug_bounds("assistant-message-timestamp-1").is_none(),
+            "assistant message timestamp should hide again once toggled off"
+        );
+    }
 }

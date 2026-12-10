@@ -17,6 +17,7 @@ use action_log::{ActionLog, ActionLogTelemetry};
 use agent_client_protocol::{schema::MaybeUndefined, v1::schema as acp_v1, v2::schema as acp_v2};
 use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow};
+use chrono::{DateTime, Utc};
 use collections::{HashSet, IndexMap};
 pub use connection::*;
 pub use diff::*;
@@ -486,6 +487,34 @@ pub fn agent_message_info_from_meta(meta: &Option<acp_v2::Meta>) -> Option<Agent
         .and_then(|v| serde_json::from_value(v.clone()).ok())
 }
 
+pub const MESSAGE_TIMESTAMP_MS_META_KEY: &str = "_zed_timestamp_ms";
+
+pub fn insert_message_timestamp_meta(meta: &mut acp_v2::Meta, timestamp: DateTime<Utc>) {
+    meta.insert(
+        MESSAGE_TIMESTAMP_MS_META_KEY.into(),
+        serde_json::json!(timestamp.timestamp_millis()),
+    );
+}
+
+pub fn message_timestamp_from_meta(meta: &Option<acp_v2::Meta>) -> Option<DateTime<Utc>> {
+    let meta = meta.as_ref()?;
+    for key in [MESSAGE_TIMESTAMP_MS_META_KEY, "timestamp_ms"] {
+        if let Some(millis) = meta.get(key).and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_u64().and_then(|value| i64::try_from(value).ok()))
+                .or_else(|| value.as_f64().map(|value| value as i64))
+        }) && let Some(timestamp) = DateTime::from_timestamp_millis(millis)
+        {
+            return Some(timestamp);
+        }
+    }
+    meta.get("timestamp")
+        .and_then(|value| value.as_str())
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|timestamp| timestamp.with_timezone(&Utc))
+}
+
 #[derive(Debug)]
 pub struct UserMessage {
     pub identity: MessageIdentity,
@@ -494,6 +523,7 @@ pub struct UserMessage {
     pub is_optimistic: bool,
     pub content: MessageContent,
     pub indented: bool,
+    pub timestamp: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -608,6 +638,7 @@ pub struct SessionMessage {
     pub recipient_message_id: Option<acp_v2::MessageId>,
     pub meta: Option<acp_v2::Meta>,
     pub content: MessageContent,
+    pub timestamp: Option<DateTime<Utc>>,
 }
 
 /// Which side of a session message a transcript shows, and the other participant when it
@@ -659,6 +690,7 @@ pub struct AssistantMessage {
     pub chunks: Vec<AssistantMessageChunk>,
     pub indented: bool,
     pub is_subagent_output: bool,
+    pub timestamp: Option<DateTime<Utc>>,
 }
 
 impl AssistantMessage {
@@ -760,20 +792,31 @@ impl MessageLocation {
     fn fields_mut(
         self,
         entries: &mut [AgentThreadEntry],
-    ) -> Option<(&mut MessageContent, &mut Option<acp_v2::Meta>)> {
+    ) -> Option<(
+        &mut MessageContent,
+        &mut Option<acp_v2::Meta>,
+        &mut Option<DateTime<Utc>>,
+    )> {
         match (self, entries.get_mut(self.entry_index())?) {
-            (Self::User { .. }, AgentThreadEntry::UserMessage(message)) => {
-                Some((&mut message.content, &mut message.meta))
-            }
+            (Self::User { .. }, AgentThreadEntry::UserMessage(message)) => Some((
+                &mut message.content,
+                &mut message.meta,
+                &mut message.timestamp,
+            )),
             (Self::Assistant { chunk_index, .. }, AgentThreadEntry::AssistantMessage(message)) => {
+                let timestamp = &mut message.timestamp;
                 match message.chunks.get_mut(chunk_index)? {
                     AssistantMessageChunk::Message { block, meta, .. }
-                    | AssistantMessageChunk::Thought { block, meta, .. } => Some((block, meta)),
+                    | AssistantMessageChunk::Thought { block, meta, .. } => {
+                        Some((block, meta, timestamp))
+                    }
                 }
             }
-            (Self::Session { .. }, AgentThreadEntry::SessionMessage(message)) => {
-                Some((&mut message.content, &mut message.meta))
-            }
+            (Self::Session { .. }, AgentThreadEntry::SessionMessage(message)) => Some((
+                &mut message.content,
+                &mut message.meta,
+                &mut message.timestamp,
+            )),
             _ => None,
         }
     }
@@ -6183,6 +6226,9 @@ impl AcpThread {
                             if protocol_id.is_none() {
                                 *protocol_id = message_id.clone();
                             }
+                            if let Some(timestamp) = message_timestamp_from_meta(&meta) {
+                                message.timestamp = Some(timestamp);
+                            }
                             if message.meta.is_none() {
                                 message.meta = meta.clone();
                             }
@@ -6196,6 +6242,7 @@ impl AcpThread {
             acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk {
                 content,
                 message_id,
+                meta,
                 ..
             }) => {
                 self.push_assistant_content_block_with_message_id(
@@ -6203,12 +6250,14 @@ impl AcpThread {
                     content::from_v1(content).map_err(acp_v1::Error::from)?,
                     false,
                     false,
+                    meta,
                     cx,
                 );
             }
             acp_v1::SessionUpdate::AgentThoughtChunk(acp_v1::ContentChunk {
                 content,
                 message_id,
+                meta,
                 ..
             }) => {
                 self.push_assistant_content_block_with_message_id(
@@ -6216,6 +6265,7 @@ impl AcpThread {
                     content::from_v1(content).map_err(acp_v1::Error::from)?,
                     true,
                     false,
+                    meta,
                     cx,
                 );
             }
@@ -6562,7 +6612,7 @@ impl AcpThread {
 
         let language_registry = self.project.read(cx).languages().clone();
         let path_style = self.project.read(cx).path_style(cx);
-        let (message_content, message_meta) = location
+        let (message_content, message_meta, message_timestamp) = location
             .fields_mut(&mut self.entries)
             .context("message disappeared during update")?;
         let replacement = match content {
@@ -6578,6 +6628,9 @@ impl AcpThread {
             }
         }
         meta.apply(message_meta);
+        if let Some(timestamp) = message_timestamp_from_meta(message_meta) {
+            *message_timestamp = Some(timestamp);
+        }
         self.emit_message_update(location, previous_entry_count, cx);
         Ok(())
     }
@@ -6619,7 +6672,7 @@ impl AcpThread {
         }
         let content = match content {
             acp_v2::ContentBlock::Text(text) => {
-                let (content, _) = location
+                let (content, _, _) = location
                     .fields_mut(&mut self.entries)
                     .context("message disappeared during append")?;
                 if let MessageLocation::Assistant {
@@ -6657,7 +6710,7 @@ impl AcpThread {
         }
         let language_registry = self.project.read(cx).languages().clone();
         let path_style = self.project.read(cx).path_style(cx);
-        let (message_content, _) = location
+        let (message_content, _, _) = location
             .fields_mut(&mut self.entries)
             .context("message disappeared during append")?;
         if kind == MessageKind::User {
@@ -6709,6 +6762,7 @@ impl AcpThread {
 
         self.flush_streaming_text(cx);
         let entry_index = self.entries.len();
+        let live_timestamp = (!self.loading_history).then(Utc::now);
         match kind {
             MessageKind::User => {
                 let client_id = self
@@ -6731,6 +6785,7 @@ impl AcpThread {
                         is_optimistic: false,
                         content: MessageContent::default(),
                         indented: false,
+                        timestamp: live_timestamp,
                     }));
                 Ok(MessageLocation::User { entry_index })
             }
@@ -6744,6 +6799,7 @@ impl AcpThread {
                         recipient_message_id: None,
                         meta: None,
                         content: MessageContent::default(),
+                        timestamp: live_timestamp,
                     }));
                 Ok(MessageLocation::Session { entry_index })
             }
@@ -6777,6 +6833,7 @@ impl AcpThread {
                             chunks: vec![chunk],
                             indented: false,
                             is_subagent_output: false,
+                            timestamp: live_timestamp,
                         }));
                     Ok(MessageLocation::Assistant {
                         entry_index,
@@ -6872,6 +6929,10 @@ impl AcpThread {
         self.push_user_content_block_with_protocol_id(client_id, false, id, chunk, false, meta, cx)
     }
 
+    fn resolve_message_timestamp(&self, meta: &Option<acp_v2::Meta>) -> Option<DateTime<Utc>> {
+        message_timestamp_from_meta(meta).or_else(|| (!self.loading_history).then(Utc::now))
+    }
+
     fn push_user_content_block_with_protocol_id(
         &mut self,
         incoming_client_id: Option<ClientUserMessageId>,
@@ -6888,6 +6949,8 @@ impl AcpThread {
         self.flush_streaming_text(cx);
 
         let incoming_agent_msg = agent_message_info_from_meta(&meta);
+        let explicit_timestamp = message_timestamp_from_meta(&meta);
+        let resolved_timestamp = self.resolve_message_timestamp(&meta);
 
         if let Some(last_entry) = self.entries.last_mut()
             && let AgentThreadEntry::UserMessage(UserMessage {
@@ -6897,7 +6960,7 @@ impl AcpThread {
                 content,
                 is_optimistic: existing_is_optimistic,
                 indented: existing_indented,
-                ..
+                timestamp: existing_timestamp,
             }) = last_entry
             && *existing_indented == indented
             && can_merge_message_chunks(existing_protocol_id.as_ref(), protocol_id.as_ref())
@@ -6929,6 +6992,11 @@ impl AcpThread {
             if existing_protocol_id.is_none() {
                 *existing_protocol_id = protocol_id;
             }
+            if let Some(timestamp) = explicit_timestamp {
+                *existing_timestamp = Some(timestamp);
+            } else if existing_timestamp.is_none() {
+                *existing_timestamp = resolved_timestamp;
+            }
             if existing_meta.is_none() && meta.is_some() {
                 *existing_meta = meta;
             }
@@ -6946,6 +7014,7 @@ impl AcpThread {
                     is_optimistic,
                     content,
                     indented,
+                    timestamp: resolved_timestamp,
                 }),
                 cx,
             );
@@ -6968,11 +7037,23 @@ impl AcpThread {
         is_thought: bool,
         cx: &mut Context<Self>,
     ) {
+        self.push_keyed_assistant_content_block_with_meta(message_id, chunk, is_thought, None, cx)
+    }
+
+    pub fn push_keyed_assistant_content_block_with_meta(
+        &mut self,
+        message_id: SharedString,
+        chunk: acp_v2::ContentBlock,
+        is_thought: bool,
+        meta: Option<acp_v2::Meta>,
+        cx: &mut Context<Self>,
+    ) {
         self.push_assistant_content_block_with_message_id(
             Some(acp_v1::MessageId::new(message_id.to_string())),
             chunk,
             is_thought,
             false,
+            meta,
             cx,
         )
     }
@@ -6984,7 +7065,9 @@ impl AcpThread {
         indented: bool,
         cx: &mut Context<Self>,
     ) {
-        self.push_assistant_content_block_with_message_id(None, chunk, is_thought, indented, cx)
+        self.push_assistant_content_block_with_message_id(
+            None, chunk, is_thought, indented, None, cx,
+        )
     }
 
     /// Removes visible `Message` chunks from the trailing assistant response so a
@@ -7031,8 +7114,11 @@ impl AcpThread {
         chunk: acp_v2::ContentBlock,
         is_thought: bool,
         indented: bool,
+        meta: Option<acp_v2::Meta>,
         cx: &mut Context<Self>,
     ) {
+        let explicit_timestamp = message_timestamp_from_meta(&meta);
+        let resolved_timestamp = self.resolve_message_timestamp(&meta);
         if let acp_v2::ContentBlock::Text(text) = &chunk
             && !text.text.is_empty()
         {
@@ -7050,6 +7136,13 @@ impl AcpThread {
                 {
                     let text_len = text.text.len();
                     let source_index = content.append_deferred_text(text);
+                    if let Some(timestamp) = explicit_timestamp
+                        && let Some(AgentThreadEntry::AssistantMessage(message)) =
+                            self.entries.get_mut(target.entry_index)
+                        && message.timestamp.is_none()
+                    {
+                        message.timestamp = Some(timestamp);
+                    }
                     cx.emit(AcpThreadEvent::EntryUpdated(target.entry_index));
                     self.buffer_streaming_text(target, source_index, text_len, cx);
                     return;
@@ -7067,25 +7160,29 @@ impl AcpThread {
                 chunks,
                 indented: existing_indented,
                 is_subagent_output: _,
+                timestamp: existing_timestamp,
             }) = last_entry
             && *existing_indented == indented
         {
+            if existing_timestamp.is_none() {
+                *existing_timestamp = resolved_timestamp;
+            }
             let idx = entries_len - 1;
             cx.emit(AcpThreadEvent::EntryUpdated(idx));
             match (chunks.last_mut(), is_thought) {
                 (
                     Some(AssistantMessageChunk::Message {
                         identity: MessageIdentity::Legacy(existing_id),
+                        meta: existing_meta,
                         block,
-                        ..
                     }),
                     false,
                 )
                 | (
                     Some(AssistantMessageChunk::Thought {
                         identity: MessageIdentity::Legacy(existing_id),
+                        meta: existing_meta,
                         block,
-                        ..
                     }),
                     true,
                 ) if !self.separate_next_assistant_chunk
@@ -7094,6 +7191,9 @@ impl AcpThread {
                     if existing_id.is_none() {
                         *existing_id = message_id;
                     }
+                    if existing_meta.is_none() && meta.is_some() {
+                        *existing_meta = meta;
+                    }
                     block.append(chunk, &language_registry, path_style, cx)
                 }
                 _ => {
@@ -7101,13 +7201,13 @@ impl AcpThread {
                     if is_thought {
                         chunks.push(AssistantMessageChunk::Thought {
                             identity: MessageIdentity::Legacy(message_id),
-                            meta: None,
+                            meta,
                             block,
                         })
                     } else {
                         chunks.push(AssistantMessageChunk::Message {
                             identity: MessageIdentity::Legacy(message_id),
-                            meta: None,
+                            meta,
                             block,
                         })
                     }
@@ -7119,13 +7219,13 @@ impl AcpThread {
             let chunk = if is_thought {
                 AssistantMessageChunk::Thought {
                     identity: MessageIdentity::Legacy(message_id),
-                    meta: None,
+                    meta,
                     block,
                 }
             } else {
                 AssistantMessageChunk::Message {
                     identity: MessageIdentity::Legacy(message_id),
-                    meta: None,
+                    meta,
                     block,
                 }
             };
@@ -7135,6 +7235,7 @@ impl AcpThread {
                     chunks: vec![chunk],
                     indented,
                     is_subagent_output: false,
+                    timestamp: resolved_timestamp,
                 }),
                 cx,
             );
@@ -9216,7 +9317,20 @@ impl AcpThread {
         content: Vec<acp_v2::ContentBlock>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let meta = self.queued_user_message_meta.pop_front();
+        self.upsert_local_user_message_with_timestamp(id, content, None, cx)
+    }
+
+    pub fn upsert_local_user_message_with_timestamp(
+        &mut self,
+        id: ClientUserMessageId,
+        content: Vec<acp_v2::ContentBlock>,
+        timestamp: Option<DateTime<Utc>>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let mut meta = self.queued_user_message_meta.pop_front();
+        if let Some(timestamp) = timestamp {
+            insert_message_timestamp_meta(meta.get_or_insert_with(acp_v2::Meta::new), timestamp);
+        }
         self.upsert_local_user_message_with_meta(id, content, meta, cx)
     }
 
@@ -9231,6 +9345,8 @@ impl AcpThread {
         let location = self.keyed_message_location(MessageKind::User, id.message_id(), cx)?;
         let language_registry = self.project.read(cx).languages().clone();
         let path_style = self.project.read(cx).path_style(cx);
+        let explicit_timestamp = message_timestamp_from_meta(&meta);
+        let fallback_timestamp = (!self.loading_history).then(Utc::now);
         let Some(AgentThreadEntry::UserMessage(message)) =
             self.entries.get_mut(location.entry_index())
         else {
@@ -9238,6 +9354,11 @@ impl AcpThread {
         };
         message.client_id = Some(id);
         message.is_optimistic = false;
+        if let Some(timestamp) = explicit_timestamp {
+            message.timestamp = Some(timestamp);
+        } else if message.timestamp.is_none() {
+            message.timestamp = fallback_timestamp;
+        }
         if meta.is_some() {
             message.meta = meta;
         }
@@ -9290,6 +9411,7 @@ impl AcpThread {
             is_optimistic: true,
             content: block,
             indented: false,
+            timestamp: Some(Utc::now()),
         });
 
         self.run_turn_with_user_message(id, initial_user_message, cx, async move |this, cx| {
@@ -16927,6 +17049,7 @@ mod tests {
                 recipient_message_id: None,
                 meta: None,
                 content: MessageContent::default(),
+                timestamp: None,
             };
             assert_eq!(message.side(&own), expected, "{sender:?} -> {recipient:?}");
         }
@@ -30800,5 +30923,100 @@ mod tests {
         cx.run_until_parked();
         connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn);
         sub2.await.unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_message_timestamps_from_meta_live_and_history(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let explicit_ms = 1_765_000_123_000_i64;
+        let explicit_ts = DateTime::from_timestamp_millis(explicit_ms).unwrap();
+
+        let mut meta = acp_v2::Meta::new();
+        insert_message_timestamp_meta(&mut meta, explicit_ts);
+        assert_eq!(
+            message_timestamp_from_meta(&Some(meta.clone())),
+            Some(explicit_ts)
+        );
+
+        let rfc3339_meta = acp_v2::Meta::from_iter([(
+            "timestamp".into(),
+            serde_json::json!("2026-12-09T19:30:43Z"),
+        )]);
+        assert_eq!(
+            message_timestamp_from_meta(&Some(rfc3339_meta)),
+            DateTime::parse_from_rfc3339("2026-12-09T19:30:43Z")
+                .ok()
+                .map(|timestamp| timestamp.with_timezone(&Utc))
+        );
+
+        let thread = new_test_thread(cx).await;
+
+        // Replaying history without timestamp metadata leaves timestamps as None,
+        // while explicit metadata populates them faithfully.
+        thread.update(cx, |thread, cx| {
+            thread.set_loading_history(true, cx);
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk::new(
+                        acp_v1::ContentBlock::Text(acp_v1::TextContent::new("replayed no ts")),
+                    )),
+                    cx,
+                )
+                .unwrap();
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::AgentMessageChunk(
+                        acp_v1::ContentChunk::new(acp_v1::ContentBlock::Text(
+                            acp_v1::TextContent::new("replayed with ts"),
+                        ))
+                        .meta(meta.clone()),
+                    ),
+                    cx,
+                )
+                .unwrap();
+            thread.set_loading_history(false, cx);
+
+            // Live chunks without metadata fall back to current UTC time.
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk::new(
+                        acp_v1::ContentBlock::Text(acp_v1::TextContent::new("live user")),
+                    )),
+                    cx,
+                )
+                .unwrap();
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                        acp_v1::ContentBlock::Text(acp_v1::TextContent::new("live assistant")),
+                    )),
+                    cx,
+                )
+                .unwrap();
+        });
+
+        thread.read_with(cx, |thread, _| {
+            let entries = thread.entries();
+            assert_eq!(entries.len(), 4);
+            match &entries[0] {
+                AgentThreadEntry::UserMessage(message) => assert_eq!(message.timestamp, None),
+                other => panic!("expected replayed UserMessage, got {other:?}"),
+            }
+            match &entries[1] {
+                AgentThreadEntry::AssistantMessage(message) => {
+                    assert_eq!(message.timestamp, Some(explicit_ts));
+                }
+                other => panic!("expected replayed AssistantMessage, got {other:?}"),
+            }
+            match &entries[2] {
+                AgentThreadEntry::UserMessage(message) => assert!(message.timestamp.is_some()),
+                other => panic!("expected live UserMessage, got {other:?}"),
+            }
+            match &entries[3] {
+                AgentThreadEntry::AssistantMessage(message) => assert!(message.timestamp.is_some()),
+                other => panic!("expected live AssistantMessage, got {other:?}"),
+            }
+        });
     }
 }

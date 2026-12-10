@@ -219,6 +219,7 @@
     "bindings": {
       "ctrl-n": "agent::NewThread",
       "ctrl-alt-c": "agent::OpenSettings",
+      "ctrl-alt-t": "agent::ToggleMessageTimestamps",
       "ctrl-shift-y": "agent::CopyThreadId",
       "shift-alt-i": "agent::ToggleOptionsMenu",
       "ctrl-alt-shift-n": "agent::ToggleNewThreadMenu",
@@ -278,6 +279,7 @@
       "ctrl-alt-down": "agent::ScrollOutputLineDown",
       "ctrl-alt-shift-pageup": "agent::SelectPreviousTranscriptEntry",
       "ctrl-alt-shift-pagedown": "agent::SelectNextTranscriptEntry",
+      "ctrl-alt-t": "agent::ToggleMessageTimestamps",
       "ctrl-f": "agent::ToggleSearch",
       "f3": "agent::SelectNextThreadMatch",
       "shift-f3": "agent::SelectPreviousThreadMatch",

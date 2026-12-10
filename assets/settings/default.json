@@ -1466,6 +1466,10 @@
     //
     // Default: true
     "show_turn_stats": true,
+    // Whether to show timestamps on chat messages in the agent thread view.
+    //
+    // Default: false
+    "show_message_timestamps": false,
     // Whether to show the merge conflict indicator in the status bar
     // that offers to resolve conflicts using the agent.
     //

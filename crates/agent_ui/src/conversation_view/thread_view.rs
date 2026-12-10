@@ -29,6 +29,7 @@ use agent::{
 };
 use agent_settings::UserAgentsMd;
 use agent_skills::MAX_SKILL_DESCRIPTION_LEN;
+use chrono::{DateTime, Datelike as _, Local, Utc};
 use cloud_api_types::{SubmitAgentThreadFeedbackBody, SubmitAgentThreadFeedbackCommentsBody};
 use editor::actions::OpenExcerpts;
 use sandbox::{SandboxFsPolicy, SandboxNetPolicy, SandboxPolicy};
@@ -70,6 +71,19 @@ use super::subagent_card::{
     format_subagent_model_badge,
 };
 use super::*;
+
+fn format_message_timestamp(timestamp: DateTime<Utc>, now: DateTime<Local>) -> (String, String) {
+    let local = timestamp.with_timezone(&Local);
+    let short = if local.date_naive() == now.date_naive() {
+        local.format("%H:%M:%S").to_string()
+    } else if local.year() == now.year() {
+        local.format("%b %-d, %H:%M:%S").to_string()
+    } else {
+        local.format("%Y-%m-%d %H:%M:%S").to_string()
+    };
+    let full = local.format("%Y-%m-%d %H:%M:%S %Z").to_string();
+    (short, full)
+}
 
 /// How a parent's view names a subagent. An ACP parent's own title for the subagent
 /// describes it in that view, so it wins over the subagent's title for itself.
@@ -1400,6 +1414,7 @@ impl ThreadView {
 
         subscriptions.push(cx.observe_global::<SettingsStore>(|this, cx| {
             this.title_editor.update(cx, Self::configure_title_editor);
+            this.remeasure_all_list_items();
             cx.notify();
         }));
 
@@ -7960,12 +7975,40 @@ impl ThreadView {
             .into_any_element()
     }
 
+    fn render_message_timestamp(
+        &self,
+        id: impl Into<ElementId>,
+        debug_selector: String,
+        timestamp: Option<DateTime<Utc>>,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        if !AgentSettings::get_global(cx).show_message_timestamps {
+            return None;
+        }
+        let timestamp = timestamp?;
+        let (short, full) = format_message_timestamp(timestamp, Local::now());
+        Some(
+            div()
+                .id(id)
+                .flex_none()
+                .debug_selector(move || debug_selector)
+                .tooltip(Tooltip::text(full))
+                .child(
+                    Label::new(short)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_agent_message_card(
         &self,
         card_key: String,
         debug_name: String,
         card: &AgentMessageCardModel,
         markdown: Option<&Entity<Markdown>>,
+        timestamp: Option<DateTime<Utc>>,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
@@ -8151,6 +8194,19 @@ impl ThreadView {
                                                         .truncate(),
                                                 )
                                             })
+                                            .when_some(
+                                                self.render_message_timestamp(
+                                                    SharedString::from(format!(
+                                                        "agent-message-timestamp-{card_key}"
+                                                    )),
+                                                    format!("agent-message-timestamp-{card_key}"),
+                                                    timestamp,
+                                                    cx,
+                                                ),
+                                                |header, timestamp_element| {
+                                                    header.child(timestamp_element)
+                                                },
+                                            )
                                             .child(
                                                 h_flex()
                                                     .ml_auto()
@@ -11941,6 +11997,7 @@ impl ThreadView {
                         format!("agent-message-user-{entry_ix}"),
                         &card,
                         markdown,
+                        message.timestamp,
                         window,
                         cx,
                     )
@@ -11980,6 +12037,12 @@ impl ThreadView {
                     } else {
                         self.agent_id.clone()
                     };
+                    let timestamp_element = self.render_message_timestamp(
+                        ("user-message-timestamp", entry_ix),
+                        format!("user-message-timestamp-{entry_ix}"),
+                        message.timestamp,
+                        cx,
+                    );
 
                     v_flex()
                     .id(("user_message", entry_ix))
@@ -12115,6 +12178,9 @@ impl ThreadView {
                                 }
                             }),
                     )
+                    .when_some(timestamp_element, |this, timestamp_element| {
+                        this.child(h_flex().w_full().px_1().child(timestamp_element))
+                    })
                     .into_any()
                 }
             }
@@ -12122,6 +12188,7 @@ impl ThreadView {
                 chunks,
                 indented: _,
                 is_subagent_output: _,
+                timestamp,
             }) => {
                 let mut is_blank = true;
 
@@ -12240,6 +12307,12 @@ impl ThreadView {
                 if is_blank {
                     Empty.into_any()
                 } else {
+                    let timestamp_element = self.render_message_timestamp(
+                        ("assistant-message-timestamp", entry_ix),
+                        format!("assistant-message-timestamp-{entry_ix}"),
+                        *timestamp,
+                        cx,
+                    );
                     v_flex()
                         .when(showing_markdown_source, |this| this.px_2())
                         .when(!showing_markdown_source, |this| this.px_5())
@@ -12247,6 +12320,9 @@ impl ThreadView {
                         .when(is_thread_bottom, |this| this.pb_4())
                         .w_full()
                         .text_ui(cx)
+                        .when_some(timestamp_element, |this, timestamp_element| {
+                            this.gap_0p5().child(timestamp_element)
+                        })
                         .child(message_body)
                         .when_some(
                             self.entry_view_state
@@ -13655,6 +13731,16 @@ impl ThreadView {
         self.message_editor.focus_handle(cx).focus(window, cx);
         cx.notify();
         true
+    }
+
+    pub(crate) fn toggle_message_timestamps(
+        &mut self,
+        _: &crate::ToggleMessageTimestamps,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fs = self.thread.read(cx).project().read(cx).fs().clone();
+        crate::agent_panel::toggle_message_timestamps(fs, cx);
     }
 
     pub(crate) fn toggle_search(
@@ -15091,6 +15177,13 @@ impl ThreadView {
             }
         });
 
+        let timestamp_element = self.render_message_timestamp(
+            ("session-message-timestamp", entry_ix),
+            format!("session-message-timestamp-{entry_ix}"),
+            message.timestamp,
+            cx,
+        );
+
         v_flex()
             .px_5()
             .py_1p5()
@@ -15099,6 +15192,8 @@ impl ThreadView {
             .text_ui(cx)
             .child(
                 h_flex()
+                    .w_full()
+                    .items_center()
                     .gap_1p5()
                     .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
                     .child(
@@ -15106,7 +15201,10 @@ impl ThreadView {
                             .size(LabelSize::Small)
                             .color(Color::Muted),
                     )
-                    .children(participant),
+                    .children(participant)
+                    .when_some(timestamp_element, |header, timestamp_element| {
+                        header.child(div().ml_auto().child(timestamp_element))
+                    }),
             )
             .child(
                 div()
@@ -15645,6 +15743,7 @@ impl ThreadView {
                         format!("agent-message-tool-{}", tool_call.id.0),
                         &card,
                         markdown,
+                        None,
                         window,
                         cx,
                     ))
@@ -20258,6 +20357,7 @@ impl Render for ThreadView {
             .on_action(cx.listener(Self::select_next_chat_message))
             .on_action(cx.listener(Self::toggle_selected_transcript_entry))
             .on_action(cx.listener(Self::toggle_search))
+            .on_action(cx.listener(Self::toggle_message_timestamps))
             .on_action(cx.listener(|this, _: &ToggleFastMode, window, cx| {
                 this.toggle_fast_mode(window, cx);
             }))
@@ -21295,6 +21395,7 @@ mod tests {
                         .collect(),
                     indented: false,
                     is_subagent_output: false,
+                    timestamp: None,
                 })
             };
             let thought = assistant_message(&[(true, "private thought")]);
@@ -21316,6 +21417,7 @@ mod tests {
                     cx,
                 ),
                 indented: false,
+                timestamp: None,
             });
             let non_message = AgentThreadEntry::Elicitation(ElicitationEntryId("request".into()));
 

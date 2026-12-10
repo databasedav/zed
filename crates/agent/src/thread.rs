@@ -391,6 +391,8 @@ impl Message {
 pub struct UserMessage {
     pub id: ClientUserMessageId,
     pub content: Arc<[UserMessageContent]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -865,6 +867,8 @@ pub struct AgentMessage {
     pub(crate) content: Vec<AgentMessageContent>,
     pub(crate) tool_results: IndexMap<LanguageModelToolUseId, LanguageModelToolResult>,
     pub(crate) reasoning_details: Option<Arc<serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) timestamp: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1197,6 +1201,7 @@ pub enum ThreadEvent {
     UserMessage(UserMessage),
     SubagentResultBoundary(Vec<SubagentResultMessage>),
     DiscardLastAssistantMessage,
+    AssistantMessageTimestamp(DateTime<Utc>),
     AgentText(String),
     AgentThinking(String),
     ToolCallUpdate(acp_thread::ToolCallUpdate),
@@ -1949,6 +1954,9 @@ impl Thread {
             match &**message {
                 Message::User(user_message) => stream.send_user_message(user_message),
                 Message::Agent(assistant_message) => {
+                    if let Some(timestamp) = assistant_message.timestamp {
+                        stream.send_assistant_message_timestamp(timestamp);
+                    }
                     for content in &assistant_message.content {
                         match content {
                             AgentMessageContent::Text(text) => stream.send_text(text),
@@ -3405,6 +3413,7 @@ impl Thread {
         let message = Arc::new(Message::User(UserMessage {
             id: id.clone(),
             content,
+            timestamp: Some(Utc::now()),
         }));
         if let Some(existing) = self
             .messages
@@ -3601,6 +3610,7 @@ impl Thread {
 
         self.messages.push(Arc::new(Message::Agent(AgentMessage {
             content: vec![AgentMessageContent::Text(text)],
+            timestamp: Some(Utc::now()),
             ..Default::default()
         })));
         cx.notify();
@@ -4560,7 +4570,10 @@ impl Thread {
         match event {
             StartMessage { .. } => {
                 self.flush_pending_message(cx);
-                self.pending_message = Some(AgentMessage::default());
+                self.pending_message = Some(AgentMessage {
+                    timestamp: Some(Utc::now()),
+                    ..Default::default()
+                });
             }
             Text(new_text) => self.handle_text_event(new_text, event_stream),
             Thinking { text, signature } => {
@@ -5213,7 +5226,10 @@ impl Thread {
     }
 
     fn pending_message(&mut self) -> &mut AgentMessage {
-        self.pending_message.get_or_insert_default()
+        self.pending_message.get_or_insert_with(|| AgentMessage {
+            timestamp: Some(Utc::now()),
+            ..Default::default()
+        })
     }
 
     fn flush_pending_message(&mut self, cx: &mut Context<Self>) {
@@ -6731,6 +6747,12 @@ impl ThreadEventStream {
     fn send_user_message(&self, message: &UserMessage) {
         self.sender
             .unbounded_send(Ok(ThreadEvent::UserMessage(message.clone())))
+            .ok();
+    }
+
+    fn send_assistant_message_timestamp(&self, timestamp: DateTime<Utc>) {
+        self.sender
+            .unbounded_send(Ok(ThreadEvent::AssistantMessageTimestamp(timestamp)))
             .ok();
     }
 
@@ -8638,6 +8660,7 @@ mod tests {
                 content: excerpt.into(),
             }]
             .into(),
+            timestamp: None,
         };
 
         let request = message.to_request();
@@ -8686,6 +8709,7 @@ mod tests {
         Arc::new(Message::User(UserMessage {
             id,
             content: vec![UserMessageContent::Text(text.to_string())].into(),
+            timestamp: None,
         }))
     }
 
@@ -9412,7 +9436,7 @@ mod tests {
                 assert!(matches!(&*thread.messages[1], Message::Agent(_)));
                 assert!(matches!(
                     &*thread.messages[2],
-                    Message::User(UserMessage { id, content }) if id == &compact_message_id && content.is_empty()
+                    Message::User(UserMessage { id, content, .. }) if id == &compact_message_id && content.is_empty()
                 ));
                 assert!(matches!(
                     &*thread.messages[3],
@@ -9562,6 +9586,7 @@ mod tests {
                 thread.messages.push(Arc::new(Message::User(UserMessage {
                     id: marker_id.clone(),
                     content: Arc::from([]),
+                    timestamp: None,
                 })));
                 thread.messages.push(summary_compaction("summary"));
                 thread.replay(cx)
@@ -11036,6 +11061,7 @@ mod tests {
                     ],
                     tool_results,
                     reasoning_details: None,
+                    timestamp: None,
                 })));
 
                 thread.replay(cx)
