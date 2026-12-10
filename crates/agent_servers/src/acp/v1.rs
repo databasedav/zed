@@ -2752,6 +2752,10 @@ impl AgentConnection for AcpConnection {
                 );
             }
         }
+        log::info!(
+            "Sending ACP v1 session/cancel notification for session {}",
+            session_id,
+        );
         let params = acp::CancelNotification::new(acp::SessionId::new(session_id.0.clone()));
         self.connection
             .send_notification(params)

@@ -1768,14 +1768,17 @@ impl ThreadView {
             MessageEditorEvent::Send => self.send(window, cx),
             MessageEditorEvent::SendImmediately => self.interrupt_and_send(window, cx),
             MessageEditorEvent::Cancel => {
-                if !self.close_thread_search(window, cx) {
-                    if self.is_subagent() {
-                        if self.is_active_thread_view(cx) {
-                            self.focus_handle.focus(window, cx);
-                        }
-                    } else {
-                        self.cancel_generation(cx);
+                if self.close_thread_search(window, cx)
+                    || self.dismiss_agent_panel_notifications(cx)
+                {
+                    return;
+                }
+                if self.is_subagent() {
+                    if self.is_active_thread_view(cx) {
+                        self.focus_handle.focus(window, cx);
                     }
+                } else if self.has_cancellable_activity(cx) {
+                    self.cancel_generation_with_reason("message_editor_cancel", cx);
                 }
             }
             MessageEditorEvent::Focus => {
@@ -3585,7 +3588,43 @@ impl ThreadView {
         );
     }
 
+    fn dismiss_agent_panel_notifications(&self, cx: &mut Context<Self>) -> bool {
+        self.workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
+            .is_some_and(|panel| panel.update(cx, |panel, cx| panel.dismiss_all_notifications(cx)))
+    }
+
+    fn has_cancellable_activity(&self, cx: &App) -> bool {
+        let thread = self.thread.read(cx);
+        self.is_effectively_generating(cx)
+            || thread.status() != ThreadStatus::Idle
+            || thread.has_running_subagents(cx)
+            || self.thread_retry_status.is_some()
+    }
+
     pub fn cancel_generation(&mut self, cx: &mut Context<Self>) {
+        self.cancel_generation_with_reason("api_cancel_generation", cx);
+    }
+
+    pub fn cancel_generation_with_reason(&mut self, reason: &'static str, cx: &mut Context<Self>) {
+        let (session_id, status, has_running_subagents) = {
+            let thread = self.thread.read(cx);
+            (
+                thread.session_id().clone(),
+                thread.status(),
+                thread.has_running_subagents(cx),
+            )
+        };
+        log::info!(
+            "Cancelling agent generation for session {} (reason={}, parent_session_id={:?}, status={:?}, has_running_subagents={}, active_in_panel={})",
+            session_id,
+            reason,
+            self.parent_session_id,
+            status,
+            has_running_subagents,
+            self.is_active_thread_view(cx),
+        );
         self.pending_interrupt_send_task = None;
         if let Some((_, entry, _task)) = self.pending_queued_dispatch.take() {
             self.message_queue.restore_after_failed_send(entry);
@@ -10793,7 +10832,9 @@ impl ThreadView {
                                 cx,
                             )
                         })
-                        .on_click(cx.listener(|this, _event, _, cx| this.cancel_generation(cx))),
+                        .on_click(cx.listener(|this, _event, _, cx| {
+                            this.cancel_generation_with_reason("composer_stop_button", cx)
+                        })),
                 )
                 .into_any_element()
         } else {
@@ -15388,7 +15429,7 @@ impl ThreadView {
                         terminal.stop_by_user(cx);
                     });
                     if AgentSettings::get_global(cx).cancel_generation_on_terminal_stop {
-                        this.cancel_generation(cx);
+                        this.cancel_generation_with_reason("terminal_stop_button", cx);
                     }
                 })
             })
@@ -20087,10 +20128,17 @@ impl Render for ThreadView {
         v_flex()
             .key_context("AcpThread")
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &menu::Cancel, _, cx| {
-                if this.parent_session_id.is_none() {
-                    this.cancel_generation(cx);
+            .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
+                if this.close_thread_search(window, cx)
+                    || this.dismiss_agent_panel_notifications(cx)
+                {
+                    return;
                 }
+                if this.parent_session_id.is_none() && this.has_cancellable_activity(cx) {
+                    this.cancel_generation_with_reason("acp_thread_menu_cancel", cx);
+                    return;
+                }
+                cx.propagate();
             }))
             .on_action(cx.listener(
                 |this, _: &super::thread_search_bar::DismissThreadSearch, window, cx| {

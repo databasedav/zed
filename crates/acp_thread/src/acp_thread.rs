@@ -9771,6 +9771,12 @@ impl AcpThread {
                     self.set_end_turn_at_next_boundary(false, cx);
                 }
                 if cancel_subagents {
+                    log::info!(
+                        "Sending ACP session cancel for session {} (reported_activity=true, outcome={:?}, has_running_subagents={})",
+                        self.session_id(),
+                        permission_outcome,
+                        has_running_subagents,
+                    );
                     self.connection.cancel(self.session_id(), cx)?;
                 } else {
                     self.connection
@@ -9846,6 +9852,14 @@ impl AcpThread {
                 self.set_end_turn_at_next_boundary(false, cx);
             }
             if cancel_subagents {
+                log::info!(
+                    "Sending ACP session cancel for session {} (reported_activity=false, outcome={:?}, running_turn={}, cancelled_follow_up={}, explicit_stop_with_subagents={})",
+                    self.session_id(),
+                    permission_outcome,
+                    self.running_turn.is_some(),
+                    cancelled_follow_up_shared.is_some(),
+                    explicit_stop_with_subagents,
+                );
                 self.connection.cancel(self.session_id(), cx)?;
             } else {
                 self.connection
@@ -9859,6 +9873,10 @@ impl AcpThread {
                 && cancelled_follow_up_shared.is_none()
                 && matches!(permission_outcome, RequestPermissionOutcome::Cancelled)
             {
+                log::info!(
+                    "Sending ACP session cancel for subagent session {} without active running_turn",
+                    self.session_id(),
+                );
                 self.connection.cancel(self.session_id(), cx)?;
             }
             let request_ids = self.permission_requests.keys().copied().collect::<Vec<_>>();

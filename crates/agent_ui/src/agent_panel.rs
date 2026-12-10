@@ -4412,14 +4412,18 @@ impl AgentPanel {
             let view = conversation_view.read(cx);
             if *thread_id == view.thread_id {
                 if let Some(thread_view) = view.root_thread_view() {
-                    thread_view.update(cx, |view, cx| view.cancel_generation(cx));
+                    thread_view.update(cx, |view, cx| {
+                        view.cancel_generation_with_reason("sidebar_stop_button", cx)
+                    });
                     return true;
                 }
             }
             if let Some(session_id) = target_session_id.as_ref()
                 && let Some(thread_view) = view.thread_view(session_id)
             {
-                thread_view.update(cx, |view, cx| view.cancel_generation(cx));
+                thread_view.update(cx, |view, cx| {
+                    view.cancel_generation_with_reason("sidebar_stop_button", cx)
+                });
                 return true;
             }
         }

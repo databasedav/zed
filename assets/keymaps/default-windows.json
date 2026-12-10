@@ -290,6 +290,13 @@
     },
   },
   {
+    "context": "AcpThread && !Editor && !Markdown && !Terminal && !menu && !Picker",
+    "bindings": {
+      // Prevent global `ctrl-c` -> `menu::Cancel` from aborting a running agent when copying or navigating inside a thread.
+      "ctrl-c": null,
+    },
+  },
+  {
     "context": "AcpThread && !Editor && !Terminal && !menu && !Picker && !BufferSearchBar",
     "use_key_equivalents": true,
     "bindings": {

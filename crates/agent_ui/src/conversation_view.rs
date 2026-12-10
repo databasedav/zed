@@ -17970,6 +17970,100 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_menu_cancel_closes_thread_search_before_cancelling_generation(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let (setup, cx) = setup_generating_thread(cx).await;
+        let thread_view = active_thread(&setup.conversation_view, cx);
+
+        thread_view.update_in(cx, |view, window, cx| {
+            view.toggle_search(&crate::ToggleSearch, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(thread_view.read_with(cx, |view, _| view.thread_search_visible));
+
+        let focus_handle = setup
+            .conversation_view
+            .read_with(cx, |view, cx| view.focus_handle(cx));
+        cx.update(|window, cx| {
+            window.focus(&focus_handle, cx);
+        });
+
+        setup.conversation_view.update_in(cx, |_, window, cx| {
+            window.dispatch_action(menu::Cancel.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+
+        assert!(
+            !thread_view.read_with(cx, |view, _| view.thread_search_visible),
+            "menu::Cancel should close thread search first"
+        );
+        setup.thread.read_with(cx, |thread, _cx| {
+            assert_eq!(
+                thread.status(),
+                ThreadStatus::Generating,
+                "closing thread search with menu::Cancel must not cancel generation"
+            );
+        });
+
+        setup.conversation_view.update_in(cx, |_, window, cx| {
+            window.dispatch_action(menu::Cancel.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+
+        setup.thread.read_with(cx, |thread, _cx| {
+            assert_eq!(thread.status(), ThreadStatus::Idle);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_ctrl_c_in_acp_thread_does_not_cancel_generation(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            for asset_path in [
+                "keymaps/default-linux.json",
+                "keymaps/default-macos.json",
+                "keymaps/default-windows.json",
+            ] {
+                let bindings =
+                    settings::KeymapFile::load_asset_allow_partial_failure(asset_path, cx)
+                        .unwrap_or_else(|error| panic!("{asset_path} should load: {error:#}"));
+                if asset_path == "keymaps/default-linux.json" {
+                    cx.bind_keys(bindings);
+                }
+            }
+        });
+
+        let (setup, cx) = setup_generating_thread(cx).await;
+        let focus_handle = active_thread(&setup.conversation_view, cx)
+            .read_with(cx, |view, cx| view.focus_handle(cx));
+        cx.update(|window, cx| {
+            window.focus(&focus_handle, cx);
+        });
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("ctrl-c");
+        cx.run_until_parked();
+
+        setup.thread.read_with(cx, |thread, _cx| {
+            assert_eq!(
+                thread.status(),
+                ThreadStatus::Generating,
+                "ctrl-c in AcpThread transcript must not dispatch menu::Cancel and abort generation"
+            );
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        setup.thread.read_with(cx, |thread, _cx| {
+            assert_eq!(thread.status(), ThreadStatus::Idle);
+        });
+    }
+
+    #[gpui::test]
     async fn test_interrupt(cx: &mut TestAppContext) {
         init_test(cx);
 
