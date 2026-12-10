@@ -29,6 +29,10 @@ use util::ResultExt as _;
 /// `terminal_output_limit_bytes` agent setting.
 pub const DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES: u64 = 16 * 1024;
 
+pub const PROJECT_SCOPE_ALL: &str = "all";
+pub const PROJECT_SCOPE_NONE: &str = "none";
+pub const PROJECT_SCOPE_CONFIG_ID: &str = "project_scope";
+
 pub use crate::agent_profile::*;
 pub use crate::user_agents_md::{UserAgentsMd, UserAgentsMdState, init as init_user_agents_md};
 
@@ -255,6 +259,9 @@ pub struct AgentSettings {
     pub show_message_timestamps: bool,
     pub show_merge_conflict_indicator: bool,
     pub auto_generate_thread_titles: bool,
+    pub lazy_mcp_servers: bool,
+    pub project_scopes: IndexMap<SharedString, Vec<SharedString>>,
+    pub default_project_scope: Option<SharedString>,
     pub tool_permissions: ToolPermissions,
     pub sandbox_permissions: SandboxPermissions,
     pub terminal_output_limit_bytes: u64,
@@ -270,6 +277,74 @@ pub struct ThreadsSidebarSettings {
 impl AgentSettings {
     pub fn enabled(&self, cx: &App) -> bool {
         self.enabled && !DisableAiSettings::get_global(cx).disable_ai
+    }
+
+    pub fn is_context_server_lazy(&self, server_lazy_override: Option<bool>) -> bool {
+        server_lazy_override.unwrap_or(self.lazy_mcp_servers)
+    }
+
+    pub fn normalize_project_scope(&self, scope: Option<&str>) -> SharedString {
+        if self.project_scopes.is_empty() {
+            return PROJECT_SCOPE_ALL.into();
+        }
+        let Some(trimmed) = scope.map(str::trim).filter(|value| !value.is_empty()) else {
+            return PROJECT_SCOPE_ALL.into();
+        };
+        if trimmed.eq_ignore_ascii_case(PROJECT_SCOPE_ALL) {
+            return PROJECT_SCOPE_ALL.into();
+        }
+        if trimmed.eq_ignore_ascii_case(PROJECT_SCOPE_NONE) {
+            return PROJECT_SCOPE_NONE.into();
+        }
+        if let Some((canonical, _)) = self.project_scopes.get_key_value(trimmed) {
+            return canonical.clone();
+        }
+        if let Some((canonical, _)) = self
+            .project_scopes
+            .iter()
+            .find(|(key, _)| key.as_ref().eq_ignore_ascii_case(trimmed))
+        {
+            return canonical.clone();
+        }
+        PROJECT_SCOPE_ALL.into()
+    }
+
+    pub fn resolve_default_project_scope(&self, primary_root: Option<&Path>) -> SharedString {
+        if self.project_scopes.is_empty() {
+            return PROJECT_SCOPE_ALL.into();
+        }
+        if let Some(root_name) = primary_root
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            && let Some((canonical, _)) = self
+                .project_scopes
+                .iter()
+                .find(|(key, _)| key.as_ref().eq_ignore_ascii_case(root_name))
+        {
+            return canonical.clone();
+        }
+        if let Some(default_scope) = self.default_project_scope.as_deref() {
+            return self.normalize_project_scope(Some(default_scope));
+        }
+        PROJECT_SCOPE_ALL.into()
+    }
+
+    pub fn root_included_in_project_scope(&self, scope: Option<&str>, root_path: &Path) -> bool {
+        let normalized = self.normalize_project_scope(scope);
+        if normalized.as_ref() == PROJECT_SCOPE_ALL {
+            return true;
+        }
+        if normalized.as_ref() == PROJECT_SCOPE_NONE {
+            return false;
+        }
+        let Some(entries) = self.project_scopes.get(normalized.as_ref()) else {
+            return true;
+        };
+        entries
+            .iter()
+            .any(|entry| root_matches_scope_entry(root_path, entry.as_ref()))
     }
 
     pub fn temperature_for_model(model: &LanguageModel, cx: &App) -> Option<f32> {
@@ -1090,6 +1165,41 @@ impl Settings for AgentSettings {
             show_message_timestamps: agent.show_message_timestamps.unwrap(),
             show_merge_conflict_indicator: agent.show_merge_conflict_indicator.unwrap(),
             auto_generate_thread_titles: agent.auto_generate_thread_titles.unwrap(),
+            lazy_mcp_servers: agent.lazy_mcp_servers.unwrap_or(true),
+            project_scopes: agent
+                .project_scopes
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(scope_name, roots)| {
+                    let name = scope_name.trim();
+                    if name.is_empty()
+                        || name.eq_ignore_ascii_case(PROJECT_SCOPE_ALL)
+                        || name.eq_ignore_ascii_case(PROJECT_SCOPE_NONE)
+                    {
+                        return None;
+                    }
+                    let cleaned_roots: Vec<SharedString> = roots
+                        .into_iter()
+                        .filter_map(|root| {
+                            let trimmed = root.trim();
+                            if trimmed.is_empty() {
+                                None
+                            } else {
+                                Some(SharedString::from(trimmed.to_string()))
+                            }
+                        })
+                        .collect();
+                    Some((SharedString::from(name.to_string()), cleaned_roots))
+                })
+                .collect(),
+            default_project_scope: agent.default_project_scope.and_then(|scope| {
+                let trimmed = scope.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(SharedString::from(trimmed.to_string()))
+                }
+            }),
             tool_permissions: compile_tool_permissions(agent.tool_permissions),
             sandbox_permissions: compile_sandbox_permissions(agent.sandbox_permissions),
             terminal_output_limit_bytes: agent
@@ -1097,6 +1207,109 @@ impl Settings for AgentSettings {
                 .unwrap_or(DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES),
         }
     }
+}
+
+pub fn root_matches_scope_entry(root_path: &Path, entry: &str) -> bool {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let normalized_entry = {
+        let with_slashes = trimmed.replace('\\', "/");
+        let expanded = if with_slashes == "~" || with_slashes.starts_with("~/") {
+            if let Some(home) = std::env::var_os("HOME") {
+                let home_str = home.to_string_lossy().replace('\\', "/");
+                let home_trimmed = home_str.trim_end_matches('/');
+                if with_slashes == "~" {
+                    home_trimmed.to_string()
+                } else {
+                    format!("{home_trimmed}{}", &with_slashes[1..])
+                }
+            } else {
+                with_slashes
+            }
+        } else {
+            with_slashes
+        };
+        if expanded.len() > 1 {
+            expanded.trim_end_matches('/').to_string()
+        } else {
+            expanded
+        }
+    };
+
+    let root_raw = root_path.to_string_lossy().replace('\\', "/");
+    let root_normalized = if root_raw.len() > 1 {
+        root_raw.trim_end_matches('/')
+    } else {
+        root_raw.as_str()
+    };
+    let root_basename = root_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(root_normalized);
+
+    let has_glob = normalized_entry.contains('*') || normalized_entry.contains('?');
+    let has_slash = normalized_entry.contains('/');
+
+    if has_glob {
+        let target = if has_slash {
+            root_normalized
+        } else {
+            root_basename
+        };
+        return wildcard_match_case_insensitive(&normalized_entry, target);
+    }
+
+    if has_slash {
+        let entry_lower = normalized_entry.to_ascii_lowercase();
+        let root_lower = root_normalized.to_ascii_lowercase();
+        if root_lower == entry_lower {
+            return true;
+        }
+        let suffix = if entry_lower.starts_with('/') {
+            entry_lower
+        } else {
+            format!("/{entry_lower}")
+        };
+        return root_lower.ends_with(&suffix);
+    }
+
+    root_basename.eq_ignore_ascii_case(&normalized_entry)
+}
+
+fn wildcard_match_case_insensitive(pattern: &str, text: &str) -> bool {
+    let pattern_chars: Vec<char> = pattern.chars().map(|ch| ch.to_ascii_lowercase()).collect();
+    let text_chars: Vec<char> = text.chars().map(|ch| ch.to_ascii_lowercase()).collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < text_chars.len() {
+        if pi < pattern_chars.len()
+            && (pattern_chars[pi] == '?' || pattern_chars[pi] == text_chars[ti])
+        {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern_chars.len() && pattern_chars[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(saved_star_pi) = star_pi {
+            pi = saved_star_pi + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < pattern_chars.len() && pattern_chars[pi] == '*' {
+        pi += 1;
+    }
+
+    pi == pattern_chars.len()
 }
 
 fn compile_sandbox_permissions(
@@ -2790,5 +3003,84 @@ mod tests {
 
         apply_explicit_speed(&mut no_fast_selection, &no_fast_model, "standard").unwrap();
         assert_eq!(no_fast_selection.speed, None);
+    }
+
+    #[test]
+    fn test_root_matches_scope_entry_exact_suffix_and_glob() {
+        let alpha = Path::new("/workspace/alpha");
+        let alpha_tools = Path::new("/workspace/alpha-tools");
+        let alpha_pkg = Path::new("/workspace/alpha-pkg-one");
+
+        assert!(root_matches_scope_entry(alpha, "alpha"));
+        assert!(!root_matches_scope_entry(alpha_tools, "alpha"));
+        assert!(root_matches_scope_entry(alpha_tools, "ALPHA-TOOLS"));
+        assert!(root_matches_scope_entry(
+            alpha_tools,
+            "/workspace/alpha-tools"
+        ));
+        assert!(root_matches_scope_entry(
+            alpha_tools,
+            "workspace/alpha-tools"
+        ));
+        assert!(!root_matches_scope_entry(alpha_tools, "other/alpha-tools"));
+        assert!(root_matches_scope_entry(alpha_pkg, "alpha-pkg-*"));
+        assert!(!root_matches_scope_entry(alpha_tools, "alpha-pkg-*"));
+    }
+
+    #[gpui::test]
+    fn test_project_scope_resolution_and_lazy_mcp_defaults(cx: &mut gpui::App) {
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+        AgentSettings::register(cx);
+
+        assert!(AgentSettings::get_global(cx).lazy_mcp_servers);
+
+        SettingsStore::update_global(cx, |store, cx| {
+            store
+                .set_user_settings(
+                    r#"{
+                        "agent": {
+                            "lazy_mcp_servers": true,
+                            "default_project_scope": "zed",
+                            "project_scopes": {
+                                "alpha-tools": ["alpha", "alpha-tools"],
+                                "zed": ["zed", "zed-extensions"]
+                            }
+                        }
+                    }"#,
+                    cx,
+                )
+                .unwrap();
+        });
+
+        let settings = AgentSettings::get_global(cx);
+        assert!(settings.is_context_server_lazy(None));
+        assert!(!settings.is_context_server_lazy(Some(false)));
+        assert!(settings.is_context_server_lazy(Some(true)));
+
+        assert_eq!(
+            settings.resolve_default_project_scope(Some(Path::new("/workspace/alpha-tools"))),
+            "alpha-tools"
+        );
+        assert_eq!(
+            settings.resolve_default_project_scope(Some(Path::new("/workspace/unrelated"))),
+            "zed"
+        );
+        assert!(
+            settings
+                .root_included_in_project_scope(Some("alpha-tools"), Path::new("/workspace/alpha"))
+        );
+        assert!(settings.root_included_in_project_scope(
+            Some("alpha-tools"),
+            Path::new("/workspace/alpha-tools")
+        ));
+        assert!(
+            !settings
+                .root_included_in_project_scope(Some("alpha-tools"), Path::new("/workspace/zed"))
+        );
+        assert!(
+            !settings.root_included_in_project_scope(Some("none"), Path::new("/workspace/alpha"))
+        );
+        assert!(settings.root_included_in_project_scope(Some("all"), Path::new("/workspace/zed")));
     }
 }

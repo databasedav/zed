@@ -517,6 +517,12 @@ pub enum ContextServerSettingsContent {
         /// Default: false
         #[serde(default)]
         remote: bool,
+        /// Override whether this context server's tools are loaded on demand (`true`)
+        /// or registered eagerly into every agent prompt (`false`).
+        ///
+        /// Defaults to `agent.lazy_mcp_servers`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lazy: Option<bool>,
         #[serde(flatten)]
         command: ContextServerCommand,
     },
@@ -524,6 +530,12 @@ pub enum ContextServerSettingsContent {
         /// Whether the context server is enabled.
         #[serde(default = "default_true")]
         enabled: bool,
+        /// Override whether this context server's tools are loaded on demand (`true`)
+        /// or registered eagerly into every agent prompt (`false`).
+        ///
+        /// Defaults to `agent.lazy_mcp_servers`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lazy: Option<bool>,
         /// The URL of the remote context server.
         url: String,
         /// Optional headers to send.
@@ -547,6 +559,12 @@ pub enum ContextServerSettingsContent {
         /// Default: false
         #[serde(default)]
         remote: bool,
+        /// Override whether this context server's tools are loaded on demand (`true`)
+        /// or registered eagerly into every agent prompt (`false`).
+        ///
+        /// Defaults to `agent.lazy_mcp_servers`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lazy: Option<bool>,
         /// The settings for this context server specified by the extension.
         ///
         /// Consult the documentation for the context server to see what settings

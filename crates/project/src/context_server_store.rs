@@ -585,6 +585,7 @@ impl ContextServerConfiguration {
         match settings {
             ContextServerSettings::Stdio {
                 enabled: _,
+                lazy: _,
                 command,
                 remote,
             } => Some(ContextServerConfiguration::Custom {
@@ -594,6 +595,7 @@ impl ContextServerConfiguration {
             }),
             ContextServerSettings::Extension {
                 enabled: _,
+                lazy: _,
                 settings,
                 remote,
             } => {
@@ -625,6 +627,7 @@ impl ContextServerConfiguration {
             }
             ContextServerSettings::Http {
                 enabled: _,
+                lazy: _,
                 url,
                 headers: auth,
                 timeout,
@@ -972,6 +975,7 @@ impl ContextServerStore {
                 worktree_id: None,
                 settings: ContextServerSettings::Http {
                     enabled: true,
+                    lazy: None,
                     url: url.to_string(),
                     headers,
                     timeout: None,

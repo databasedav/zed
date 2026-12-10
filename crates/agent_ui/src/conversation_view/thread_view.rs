@@ -937,6 +937,7 @@ pub struct ThreadView {
     pub add_context_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub thinking_effort_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub fast_mode_menu_handle: PopoverMenuHandle<ContextMenu>,
+    pub project_scope_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub project: WeakEntity<Project>,
     /// Cache + worktree snapshot for resolving paths in markdown code spans.
     /// Cloned from the parent `ConversationView` so the cache is shared and the
@@ -1682,6 +1683,7 @@ impl ThreadView {
             add_context_menu_handle: PopoverMenuHandle::default(),
             thinking_effort_menu_handle: PopoverMenuHandle::default(),
             fast_mode_menu_handle: PopoverMenuHandle::default(),
+            project_scope_menu_handle: PopoverMenuHandle::default(),
             project,
             code_span_resolver,
             show_external_source_prompt_warning,
@@ -9394,14 +9396,14 @@ impl ThreadView {
                                             .children(subagent_interrupt_button)
                                     })
                                     .when(!is_subagent, |this| {
-                                        this.children(self.profile_selector.clone()).map(|this| {
-                                            match self.config_options_view.clone() {
+                                        this.children(self.render_project_scope_selector(cx))
+                                            .children(self.profile_selector.clone())
+                                            .map(|this| match self.config_options_view.clone() {
                                                 Some(config_view) => this.child(config_view),
                                                 None => this
                                                     .children(self.mode_selector.clone())
                                                     .children(self.model_selector.clone()),
-                                            }
-                                        })
+                                            })
                                     })
                                     .child(self.render_send_button(cx)),
                             ),
@@ -9466,6 +9468,131 @@ impl ThreadView {
                             },
                         )
                     }))
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn render_project_scope_selector(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let thread = self.as_native_thread(cx)?;
+        let settings = AgentSettings::get_global(cx);
+        if settings.project_scopes.is_empty() {
+            return None;
+        }
+
+        let current_scope = thread.read(cx).project_scope(cx);
+        let label: SharedString = match current_scope.as_ref() {
+            agent_settings::PROJECT_SCOPE_ALL => "All Roots".into(),
+            agent_settings::PROJECT_SCOPE_NONE => "Personal Only".into(),
+            other => other.to_string().into(),
+        };
+
+        let mut scope_items: Vec<(SharedString, SharedString, SharedString)> =
+            Vec::with_capacity(settings.project_scopes.len() + 2);
+        scope_items.push((
+            agent_settings::PROJECT_SCOPE_ALL.into(),
+            "All Roots".into(),
+            "Load AGENTS.md rules and project skills from every workspace root.".into(),
+        ));
+        for (scope_name, roots) in &settings.project_scopes {
+            let description = if roots.is_empty() {
+                "No workspace roots configured for this scope.".into()
+            } else {
+                format!("Load rules and skills for: {}", roots.join(", ")).into()
+            };
+            scope_items.push((
+                scope_name.to_string().into(),
+                scope_name.to_string().into(),
+                description,
+            ));
+        }
+        scope_items.push((
+            agent_settings::PROJECT_SCOPE_NONE.into(),
+            "Personal Only".into(),
+            "Skip workspace AGENTS.md rules and project skills; keep personal rules only.".into(),
+        ));
+
+        let menu_open = self.project_scope_menu_handle.is_deployed();
+        let (chevron, color) = if menu_open {
+            (IconName::ChevronUp, Color::Accent)
+        } else {
+            (IconName::ChevronDown, Color::Muted)
+        };
+        let aria_label = format!("Project Scope: {label}");
+        let trigger = Button::new("project-scope-selector", label)
+            .label_size(LabelSize::Small)
+            .aria_label(aria_label)
+            .color(color)
+            .start_icon(
+                Icon::new(IconName::Folder)
+                    .size(IconSize::XSmall)
+                    .color(color),
+            )
+            .end_icon(Icon::new(chevron).size(IconSize::XSmall).color(color))
+            .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent));
+
+        let thread = thread.downgrade();
+        let weak_self = cx.weak_entity();
+        let aside_side = crate::ui::documentation_aside_side(cx);
+        let tooltip = Tooltip::element(|_window, _cx| {
+            v_flex()
+                .gap_1()
+                .child(Label::new("Project Scope"))
+                .child(
+                    Label::new(
+                        "Choose which workspace roots load AGENTS.md rules and project skills \
+                         for this thread. All workspace folders stay accessible to tools.",
+                    )
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+                )
+                .into_any_element()
+        });
+
+        Some(
+            PopoverMenu::new("project-scope-menu")
+                .trigger_with_tooltip(trigger, tooltip)
+                .with_handle(self.project_scope_menu_handle.clone())
+                .anchor(gpui::Anchor::BottomRight)
+                .offset(gpui::point(px(0.), px(-2.)))
+                .menu(move |window, cx| {
+                    let scope_items = scope_items.clone();
+                    let current_scope = current_scope.clone();
+                    let thread = thread.clone();
+                    let weak_self = weak_self.clone();
+                    Some(ContextMenu::build(
+                        window,
+                        cx,
+                        move |mut menu, _window, _cx| {
+                            menu = menu.header("Project Scope");
+                            for (scope_value, item_label, item_description) in scope_items {
+                                let is_selected = current_scope == scope_value;
+                                let thread = thread.clone();
+                                let weak_self = weak_self.clone();
+                                let entry = ContextMenuEntry::new(item_label)
+                                    .toggleable(IconPosition::End, is_selected)
+                                    .documentation_aside(aside_side, move |_| {
+                                        Label::new(item_description.clone())
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted)
+                                            .into_any_element()
+                                    })
+                                    .handler(move |_window, cx| {
+                                        thread
+                                            .update(cx, |thread, cx| {
+                                                thread.set_project_scope(
+                                                    Some(scope_value.clone()),
+                                                    cx,
+                                                );
+                                            })
+                                            .ok();
+                                        weak_self.update(cx, |_, cx| cx.notify()).ok();
+                                    });
+                                menu.push_item(entry);
+                            }
+                            menu
+                        },
+                    ))
                 })
                 .into_any_element(),
         )

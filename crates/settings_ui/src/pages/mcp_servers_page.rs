@@ -365,6 +365,7 @@ fn render_toggle_switch(
                         .or_insert_with(|| ContextServerSettingsContent::Extension {
                             enabled: is_enabled,
                             remote: false,
+                            lazy: None,
                             settings: serde_json::json!({}),
                         })
                         .set_enabled(is_enabled);
@@ -1267,6 +1268,7 @@ fn build_settings_from_values(
             ContextServerSettingsContent::Stdio {
                 enabled: true,
                 remote: false,
+                lazy: None,
                 command: ContextServerCommand {
                     path: command.into(),
                     args,
@@ -1294,6 +1296,7 @@ fn build_settings_from_values(
             });
             ContextServerSettingsContent::Http {
                 enabled: true,
+                lazy: None,
                 url,
                 headers,
                 timeout,
@@ -1497,6 +1500,7 @@ mod tests {
             ContextServerSettingsContent::Stdio {
                 enabled: true,
                 remote: false,
+                lazy: None,
                 command: ContextServerCommand {
                     path: "/usr/bin/server".into(),
                     args: vec!["--flag".into(), "value".into()],
@@ -1524,6 +1528,7 @@ mod tests {
             content,
             ContextServerSettingsContent::Http {
                 enabled: true,
+                lazy: None,
                 url: "https://example.com/mcp".into(),
                 headers: expected_headers,
                 timeout: None,
@@ -1539,6 +1544,7 @@ mod tests {
     fn flags_invalid_url_in_settings() {
         let http = |url: &str| ContextServerSettings::Http {
             enabled: true,
+            lazy: None,
             url: url.into(),
             headers: HashMap::default(),
             timeout: None,

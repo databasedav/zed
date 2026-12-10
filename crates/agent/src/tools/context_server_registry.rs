@@ -466,6 +466,493 @@ impl AnyAgentTool for ContextServerTool {
     }
 }
 
+pub type LazyMcpToolCatalog = BTreeMap<SharedString, BTreeMap<SharedString, Arc<dyn AnyAgentTool>>>;
+
+pub struct McpListToolsTool {
+    servers: Arc<LazyMcpToolCatalog>,
+}
+
+impl McpListToolsTool {
+    pub const NAME: &'static str = "mcp_list_tools";
+
+    pub fn new(servers: Arc<LazyMcpToolCatalog>) -> Self {
+        Self { servers }
+    }
+}
+
+impl AnyAgentTool for McpListToolsTool {
+    fn name(&self) -> SharedString {
+        Self::NAME.into()
+    }
+
+    fn description(&self) -> SharedString {
+        let server_list = self
+            .servers
+            .keys()
+            .map(SharedString::as_ref)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "List on-demand MCP servers or inspect tools and JSON input schemas for a specific server before calling `mcp_call_tool`. Available on-demand MCP servers: {server_list}. Call with no arguments to list servers, or pass `server` (and optional `query` / `include_schema`) to inspect tools."
+        )
+        .into()
+    }
+
+    fn kind(&self) -> acp::ToolKind {
+        acp::ToolKind::Read
+    }
+
+    fn initial_title(&self, input: serde_json::Value, _cx: &mut App) -> SharedString {
+        let server = input
+            .as_object()
+            .and_then(|obj| {
+                obj.get("server")
+                    .or_else(|| obj.get("server_name"))
+                    .or_else(|| obj.get("ServerName"))
+            })
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let query = input
+            .as_object()
+            .and_then(|obj| obj.get("query"))
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        match (server, query) {
+            (Some(server), Some(query)) => format!(
+                "List MCP tools for `{}` matching {}",
+                server,
+                MarkdownEscaped(&truncate_chars(query, 60))
+            )
+            .into(),
+            (Some(server), None) => format!("List MCP tools for `{}`", server).into(),
+            (None, Some(query)) => format!(
+                "Search MCP tools matching {}",
+                MarkdownEscaped(&truncate_chars(query, 60))
+            )
+            .into(),
+            (None, None) => "List on-demand MCP servers".into(),
+        }
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "server": {
+                    "type": "string",
+                    "description": "Optional MCP server name to inspect. Omit to list all available on-demand MCP servers."
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Optional case-insensitive substring filter matching tool names or descriptions."
+                },
+                "include_schema": {
+                    "type": "boolean",
+                    "description": "Whether to include full JSON input schemas for matched tools. Defaults to true when 6 or fewer tools match, or false for larger listings."
+                }
+            }
+        })
+    }
+
+    fn run(
+        self: Arc<Self>,
+        input: ToolInput<serde_json::Value>,
+        event_stream: ToolCallEventStream,
+        cx: &mut App,
+    ) -> Task<Result<AgentToolOutput, AgentToolOutput>> {
+        let servers = self.servers.clone();
+        cx.spawn(async move |_cx| {
+            let input = input
+                .recv()
+                .await
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+
+            let object = input.as_object();
+            let server_arg = object
+                .and_then(|obj| {
+                    obj.get("server")
+                        .or_else(|| obj.get("server_name"))
+                        .or_else(|| obj.get("ServerName"))
+                })
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let query_arg = object
+                .and_then(|obj| obj.get("query"))
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let include_schema_override = object
+                .and_then(|obj| obj.get("include_schema"))
+                .and_then(|value| value.as_bool());
+
+            let output_text =
+                format_lazy_mcp_listing(&servers, server_arg, query_arg, include_schema_override)?;
+
+            event_stream.update_fields(|update| {
+                update.content(vec![acp::ToolCallContent::from(acp::ContentBlock::Text(
+                    acp::TextContent::new(output_text.clone()),
+                ))])
+            });
+
+            Ok(AgentToolOutput {
+                raw_output: serde_json::Value::String(output_text.clone()),
+                llm_output: vec![LanguageModelToolResultContent::Text(output_text.into())],
+                status: None,
+            })
+        })
+    }
+
+    fn replay(
+        &self,
+        _input: serde_json::Value,
+        _output: serde_json::Value,
+        _event_stream: ToolCallEventStream,
+        _cx: &mut App,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub struct McpCallTool {
+    servers: Arc<LazyMcpToolCatalog>,
+}
+
+impl McpCallTool {
+    pub const NAME: &'static str = "mcp_call_tool";
+
+    pub fn new(servers: Arc<LazyMcpToolCatalog>) -> Self {
+        Self { servers }
+    }
+}
+
+impl AnyAgentTool for McpCallTool {
+    fn name(&self) -> SharedString {
+        Self::NAME.into()
+    }
+
+    fn description(&self) -> SharedString {
+        "Invoke a tool on an on-demand MCP server. Call `mcp_list_tools` first to inspect the exact tool name and JSON input schema."
+            .into()
+    }
+
+    fn kind(&self) -> acp::ToolKind {
+        acp::ToolKind::Other
+    }
+
+    fn initial_title(&self, input: serde_json::Value, _cx: &mut App) -> SharedString {
+        let object = input.as_object();
+        let server = object
+            .and_then(|obj| {
+                obj.get("server")
+                    .or_else(|| obj.get("server_name"))
+                    .or_else(|| obj.get("ServerName"))
+            })
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let tool = object
+            .and_then(|obj| {
+                obj.get("tool")
+                    .or_else(|| obj.get("tool_name"))
+                    .or_else(|| obj.get("ToolName"))
+            })
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        match (server, tool) {
+            (Some(server), Some(tool)) => format!("Run MCP tool `{server}:{tool}`").into(),
+            (None, Some(tool)) => format!("Run MCP tool `{tool}`").into(),
+            _ => "Run MCP tool".into(),
+        }
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "required": ["server", "tool"],
+            "properties": {
+                "server": {
+                    "type": "string",
+                    "description": "MCP server name (from `mcp_list_tools`)."
+                },
+                "tool": {
+                    "type": "string",
+                    "description": "Exact MCP tool name on that server."
+                },
+                "arguments": {
+                    "type": "object",
+                    "description": "JSON object of arguments matching the tool's input schema."
+                }
+            }
+        })
+    }
+
+    fn run(
+        self: Arc<Self>,
+        input: ToolInput<serde_json::Value>,
+        event_stream: ToolCallEventStream,
+        cx: &mut App,
+    ) -> Task<Result<AgentToolOutput, AgentToolOutput>> {
+        let servers = self.servers.clone();
+        cx.spawn(async move |cx| {
+            let raw_input = input
+                .recv()
+                .await
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            let object = raw_input
+                .as_object()
+                .ok_or_else(|| anyhow::anyhow!("mcp_call_tool expects a JSON object input"))?;
+
+            let server_name = object
+                .get("server")
+                .or_else(|| object.get("server_name"))
+                .or_else(|| object.get("ServerName"))
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("Missing required `server` argument"))?;
+
+            let tool_name = object
+                .get("tool")
+                .or_else(|| object.get("tool_name"))
+                .or_else(|| object.get("ToolName"))
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("Missing required `tool` argument"))?;
+
+            let Some((canonical_server, server_tools)) =
+                resolve_lazy_server(&servers, server_name)
+            else {
+                let available = servers
+                    .keys()
+                    .map(SharedString::as_ref)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(anyhow::anyhow!(
+                    "Unknown on-demand MCP server `{server_name}`. Available servers: {available}"
+                )
+                .into());
+            };
+
+            let Some((canonical_tool, target_tool)) = resolve_lazy_tool(server_tools, tool_name)
+            else {
+                return Err(anyhow::anyhow!(
+                    "Unknown tool `{tool_name}` on MCP server `{canonical_server}`. Call `mcp_list_tools` with `server: \"{canonical_server}\"` to inspect available tools."
+                )
+                .into());
+            };
+
+            let arguments = match object
+                .get("arguments")
+                .or_else(|| object.get("Arguments"))
+                .cloned()
+            {
+                None | Some(serde_json::Value::Null) => serde_json::json!({}),
+                Some(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
+                Some(serde_json::Value::String(raw_json)) => {
+                    let parsed: serde_json::Value = serde_json::from_str(&raw_json)
+                        .map_err(|error| anyhow::anyhow!("Invalid JSON in `arguments`: {error}"))?;
+                    if !parsed.is_object() {
+                        return Err(
+                            anyhow::anyhow!("`arguments` must be a JSON object").into()
+                        );
+                    }
+                    parsed
+                }
+                Some(_) => {
+                    return Err(anyhow::anyhow!("`arguments` must be a JSON object").into());
+                }
+            };
+
+            event_stream.update_fields(|update| {
+                update.title(format!("Run MCP tool `{canonical_server}:{canonical_tool}`"))
+            });
+
+            let target_tool = target_tool.clone();
+            let task = cx.update(|cx| {
+                target_tool.run(ToolInput::ready(arguments), event_stream, cx)
+            });
+            task.await
+        })
+    }
+
+    fn replay(
+        &self,
+        _input: serde_json::Value,
+        _output: serde_json::Value,
+        _event_stream: ToolCallEventStream,
+        _cx: &mut App,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn resolve_lazy_server<'a>(
+    servers: &'a LazyMcpToolCatalog,
+    requested: &str,
+) -> Option<(
+    &'a SharedString,
+    &'a BTreeMap<SharedString, Arc<dyn AnyAgentTool>>,
+)> {
+    servers.get_key_value(requested).or_else(|| {
+        servers
+            .iter()
+            .find(|(name, _)| name.as_ref().eq_ignore_ascii_case(requested))
+    })
+}
+
+fn resolve_lazy_tool<'a>(
+    server_tools: &'a BTreeMap<SharedString, Arc<dyn AnyAgentTool>>,
+    requested: &str,
+) -> Option<(&'a SharedString, &'a Arc<dyn AnyAgentTool>)> {
+    server_tools.get_key_value(requested).or_else(|| {
+        server_tools
+            .iter()
+            .find(|(name, _)| name.as_ref().eq_ignore_ascii_case(requested))
+    })
+}
+
+fn format_lazy_mcp_listing(
+    servers: &LazyMcpToolCatalog,
+    server: Option<&str>,
+    query: Option<&str>,
+    include_schema_override: Option<bool>,
+) -> Result<String> {
+    let query_lower = query.map(|q| q.to_ascii_lowercase());
+
+    if let Some(requested_server) = server {
+        let Some((canonical_server, server_tools)) = resolve_lazy_server(servers, requested_server)
+        else {
+            let available = servers
+                .keys()
+                .map(SharedString::as_ref)
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!(
+                "Unknown on-demand MCP server `{requested_server}`. Available servers: {available}"
+            );
+        };
+
+        let matched: Vec<(&SharedString, &Arc<dyn AnyAgentTool>)> = server_tools
+            .iter()
+            .filter(|(name, tool)| {
+                let Some(ref query_lower) = query_lower else {
+                    return true;
+                };
+                name.to_ascii_lowercase().contains(query_lower)
+                    || tool
+                        .description()
+                        .to_ascii_lowercase()
+                        .contains(query_lower)
+            })
+            .collect();
+
+        if matched.is_empty() {
+            return Ok(format!(
+                "Server `{canonical_server}` has 0 matching tools (out of {} total).",
+                server_tools.len()
+            ));
+        }
+
+        let include_schema = include_schema_override.unwrap_or(matched.len() <= 6);
+        let mut lines = vec![format!(
+            "MCP server `{canonical_server}` — {} matching tool(s) (of {} total):",
+            matched.len(),
+            server_tools.len()
+        )];
+        for (tool_name, tool) in matched {
+            let description = tool.description();
+            let first_line = description.lines().next().unwrap_or("").trim();
+            if first_line.is_empty() {
+                lines.push(format!("- `{tool_name}`"));
+            } else {
+                lines.push(format!(
+                    "- `{tool_name}`: {}",
+                    truncate_chars(first_line, 200)
+                ));
+            }
+            if include_schema {
+                let schema_json = serde_json::to_string(&tool.input_schema())
+                    .unwrap_or_else(|_| "{}".to_string());
+                lines.push(format!("  inputSchema: {schema_json}"));
+            }
+        }
+        if !include_schema {
+            lines.push(
+                "Tip: pass `query` (<= 6 matches) or `include_schema: true` to inspect JSON input schemas."
+                    .to_string(),
+            );
+        }
+        return Ok(lines.join("\n"));
+    }
+
+    if let Some(ref query_lower) = query_lower {
+        let mut matches = Vec::new();
+        for (server_name, server_tools) in servers {
+            for (tool_name, tool) in server_tools {
+                if tool_name.to_ascii_lowercase().contains(query_lower)
+                    || tool
+                        .description()
+                        .to_ascii_lowercase()
+                        .contains(query_lower)
+                {
+                    matches.push((server_name, tool_name, tool));
+                }
+            }
+        }
+        if matches.is_empty() {
+            return Ok(format!(
+                "No tools matched query `{}` across {} on-demand MCP server(s).",
+                query.unwrap_or_default(),
+                servers.len()
+            ));
+        }
+        let include_schema = include_schema_override.unwrap_or(matches.len() <= 6);
+        let mut lines = vec![format!(
+            "Matched {} tool(s) across on-demand MCP servers:",
+            matches.len()
+        )];
+        for (server_name, tool_name, tool) in matches {
+            let description = tool.description();
+            let first_line = description.lines().next().unwrap_or("").trim();
+            if first_line.is_empty() {
+                lines.push(format!("- `{server_name}` / `{tool_name}`"));
+            } else {
+                lines.push(format!(
+                    "- `{server_name}` / `{tool_name}`: {}",
+                    truncate_chars(first_line, 180)
+                ));
+            }
+            if include_schema {
+                let schema_json = serde_json::to_string(&tool.input_schema())
+                    .unwrap_or_else(|_| "{}".to_string());
+                lines.push(format!("  inputSchema: {schema_json}"));
+            }
+        }
+        return Ok(lines.join("\n"));
+    }
+
+    let mut lines = vec![format!(
+        "Available on-demand MCP servers ({}):",
+        servers.len()
+    )];
+    for (server_name, server_tools) in servers {
+        lines.push(format!(
+            "- `{server_name}` ({} tool(s))",
+            server_tools.len()
+        ));
+    }
+    lines.push(
+        "Call `mcp_list_tools` with `server: \"<name>\"` (and optional `query`) to inspect tools and schemas, then invoke via `mcp_call_tool`."
+            .to_string(),
+    );
+    Ok(lines.join("\n"))
+}
+
 /// Builds the header label shown for an MCP tool call. When the input is an
 /// object with a single string-valued field, the value is inlined next to the
 /// tool name so the primary argument (e.g. a URL, path, or query) is visible

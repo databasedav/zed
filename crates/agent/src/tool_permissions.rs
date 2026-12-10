@@ -628,6 +628,9 @@ mod tests {
             show_message_timestamps: false,
             show_merge_conflict_indicator: true,
             auto_generate_thread_titles: true,
+            lazy_mcp_servers: true,
+            project_scopes: Default::default(),
+            default_project_scope: None,
             max_idle_retained_threads: 5,
             threads_sidebar: agent_settings::ThreadsSidebarSettings {
                 auto_open: true,

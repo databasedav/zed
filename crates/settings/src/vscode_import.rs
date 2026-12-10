@@ -763,6 +763,7 @@ impl VsCodeSettings {
                     ContextServerSettingsContent::Stdio {
                         enabled: true,
                         remote: false,
+                        lazy: None,
                         command: serde_json::from_value::<VsCodeContextServerCommand>(v.clone())
                             .ok()
                             .map(|cmd| ContextServerCommand {

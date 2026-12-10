@@ -1479,6 +1479,17 @@
     //
     // Default: true
     "auto_generate_thread_titles": true,
+    // Whether MCP (context) servers default to on-demand lazy tool discovery
+    // (`mcp_list_tools` + `mcp_call_tool`) instead of registering every server
+    // tool schema upfront in each prompt. Per-server overrides can be configured
+    // via `"lazy": false` or `"lazy": true` under `context_servers.<name>`.
+    //
+    // Default: true
+    "lazy_mcp_servers": true,
+    // Named project scopes mapping a scope name to workspace root names/patterns
+    // whose `AGENTS.md` rules and project-local skills are loaded per thread.
+    // Workspace roots remain accessible to file, search, and terminal tools.
+    "project_scopes": {},
   },
   // Whether the screen sharing icon is shown in the os status bar.
   "show_call_status_icon": true,

@@ -52,6 +52,28 @@ fn toolbar_category(
     }
 }
 
+fn is_explicit_toolbar_option(option: &acp::SessionConfigOption) -> bool {
+    matches!(option.kind, acp::SessionConfigKind::Select(_))
+        && count_config_options(option) > 0
+        && (option.config_id.0.as_ref() == agent_settings::PROJECT_SCOPE_CONFIG_ID
+            || option
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("zed_toolbar"))
+                .and_then(|value| value.as_bool())
+                == Some(true))
+}
+
+fn is_per_thread_only_option(option: &acp::SessionConfigOption) -> bool {
+    option.config_id.0.as_ref() == agent_settings::PROJECT_SCOPE_CONFIG_ID
+        || option
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("zed_per_thread"))
+            .and_then(|value| value.as_bool())
+            == Some(true)
+}
+
 fn split_config_options(
     options: Vec<acp::SessionConfigOption>,
     read_only: bool,
@@ -71,7 +93,7 @@ fn split_config_options(
         return (options, Vec::new());
     }
 
-    let toolbar = [Mode, Speed, Model, ThoughtLevel]
+    let mut toolbar: Vec<_> = [Mode, Speed, Model, ThoughtLevel]
         .iter()
         .filter_map(|category| {
             let index = options
@@ -80,7 +102,20 @@ fn split_config_options(
             Some(options.remove(index))
         })
         .collect();
-    (toolbar, options)
+    let mut explicit_toolbar = Vec::new();
+    let mut overflow = Vec::with_capacity(options.len());
+    for option in options {
+        if is_explicit_toolbar_option(&option) {
+            explicit_toolbar.push(option);
+        } else {
+            overflow.push(option);
+        }
+    }
+    if !explicit_toolbar.is_empty() {
+        explicit_toolbar.extend(toolbar);
+        toolbar = explicit_toolbar;
+    }
+    (toolbar, overflow)
 }
 
 pub struct ConfigOptionsView {
@@ -711,10 +746,19 @@ impl Render for ConfigOptionSelector {
                 } else {
                     (IconName::ChevronDown, Color::Muted)
                 };
+                let is_project_scope =
+                    option.config_id.0.as_ref() == agent_settings::PROJECT_SCOPE_CONFIG_ID;
                 let trigger_button = Button::new(id, label)
                     .label_size(LabelSize::Small)
                     .aria_label(aria_label)
                     .color(color)
+                    .when(is_project_scope, |button| {
+                        button.start_icon(
+                            Icon::new(IconName::Folder)
+                                .size(IconSize::XSmall)
+                                .color(color),
+                        )
+                    })
                     .end_icon(Icon::new(chevron).size(IconSize::XSmall).color(color))
                     .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent));
                 PickerPopoverMenu::new(
@@ -1253,10 +1297,9 @@ fn set_config_option_and_default(
             }
         };
         // Saving the request would make rejected or normalized choices future defaults.
-        if let Some(value) = options
-            .iter()
-            .find(|option| option.config_id == config_id)
-            .and_then(setting_value_for_config_option)
+        if let Some(option) = options.iter().find(|option| option.config_id == config_id)
+            && !is_per_thread_only_option(option)
+            && let Some(value) = setting_value_for_config_option(option)
         {
             cx.update(|cx| {
                 agent_server.set_default_config_option(config_id.0.as_ref(), Some(value), fs, cx);
@@ -1470,6 +1513,63 @@ mod tests {
             ids(overflow),
             ["extra-mode", "another-model", "fast-mode", "tools"]
         );
+    }
+
+    #[test]
+    fn project_scope_and_toolbar_meta_options_surface_in_toolbar_and_stay_per_thread() {
+        use acp::SessionConfigOptionCategory::*;
+
+        let mut custom_meta = serde_json::Map::new();
+        custom_meta.insert("zed_toolbar".to_string(), serde_json::Value::Bool(true));
+        custom_meta.insert("zed_per_thread".to_string(), serde_json::Value::Bool(true));
+
+        let project_scope = acp::SessionConfigOption::select(
+            "project_scope",
+            "Project Scope",
+            "frontend",
+            vec![
+                acp::SessionConfigSelectOption::new("all", "All Roots"),
+                acp::SessionConfigSelectOption::new("frontend", "frontend"),
+            ],
+        );
+        let custom_toolbar = acp::SessionConfigOption::select(
+            "custom_pill",
+            "Custom Pill",
+            "v1",
+            vec![acp::SessionConfigSelectOption::new("v1", "V1")],
+        )
+        .meta(custom_meta);
+        let model = acp::SessionConfigOption::select(
+            "model",
+            "Model",
+            "m1",
+            vec![acp::SessionConfigSelectOption::new("m1", "M1")],
+        )
+        .category(Model);
+        let overflow_opt = acp::SessionConfigOption::select(
+            "other",
+            "Other",
+            "o1",
+            vec![acp::SessionConfigSelectOption::new("o1", "O1")],
+        );
+
+        assert!(is_per_thread_only_option(&project_scope));
+        assert!(is_per_thread_only_option(&custom_toolbar));
+        assert!(!is_per_thread_only_option(&model));
+        assert!(!is_per_thread_only_option(&overflow_opt));
+
+        let (toolbar, overflow) = split_config_options(
+            vec![model, project_scope, overflow_opt, custom_toolbar],
+            false,
+        );
+        let ids = |options: Vec<acp::SessionConfigOption>| {
+            options
+                .into_iter()
+                .map(|option| option.config_id.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(toolbar), ["project_scope", "custom_pill", "model"]);
+        assert_eq!(ids(overflow), ["other"]);
     }
 
     #[gpui::test]

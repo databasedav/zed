@@ -559,6 +559,24 @@ pub struct AgentSettingsContent {
     ///
     /// Default: true
     pub auto_generate_thread_titles: Option<bool>,
+    /// Whether MCP (context) servers default to on-demand lazy tool discovery
+    /// (`mcp_list_tools` + `mcp_call_tool`) instead of registering every server
+    /// tool schema upfront in each agent prompt. Individual servers can override
+    /// this via `"lazy": false` or `"lazy": true` under `context_servers.<name>`.
+    ///
+    /// Default: true
+    pub lazy_mcp_servers: Option<bool>,
+    /// Named project scopes mapping a scope label to the list of workspace root
+    /// names, path suffixes, or glob patterns whose `AGENTS.md` rules and
+    /// project-local skills should be loaded for threads using that scope.
+    ///
+    /// Workspace roots remain accessible to file, search, and terminal tools
+    /// regardless of the active scope.
+    pub project_scopes: Option<IndexMap<Arc<str>, Vec<String>>>,
+    /// Optional default project scope name (`"all"`, `"none"`, or a key in
+    /// `project_scopes`) used when a window's primary root does not match any
+    /// configured scope name.
+    pub default_project_scope: Option<Arc<str>>,
     /// Per-tool permission rules for granular control over which tool actions
     /// require confirmation.
     ///

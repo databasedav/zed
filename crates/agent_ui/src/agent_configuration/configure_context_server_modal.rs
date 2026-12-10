@@ -169,6 +169,7 @@ impl ConfigurationSource {
                             id,
                             ContextServerSettings::Http {
                                 enabled: true,
+                                lazy: None,
                                 url,
                                 headers: auth,
                                 timeout: None,
@@ -184,6 +185,7 @@ impl ConfigurationSource {
                             ContextServerSettings::Stdio {
                                 enabled: true,
                                 remote: false,
+                                lazy: None,
                                 command,
                             },
                         )
@@ -212,6 +214,7 @@ impl ConfigurationSource {
                     ContextServerSettings::Extension {
                         enabled: true,
                         remote: false,
+                        lazy: None,
                         settings,
                     },
                 ))
@@ -499,6 +502,7 @@ impl ConfigureContextServerModal {
                     headers,
                     timeout: _,
                     oauth,
+                    ..
                 } => Some(ConfigurationTarget::ExistingHttp {
                     id: server_id,
                     url,

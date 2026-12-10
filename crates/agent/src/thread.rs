@@ -2,11 +2,12 @@ use crate::{
     ApplyCodeActionTool, AskUserTool, CodeActionStore, ContextServerRegistry, CopyPathTool,
     CreateDirectoryTool, CreateThreadTool, DbLanguageModel, DbThread, DeletePathTool,
     DiagnosticsTool, EditFileTool, FetchTool, FindPathTool, FindReferencesTool, GetCodeActionsTool,
-    GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool, ListDirectoryTool, ListOpenThreadsTool,
-    ManageThreadQueueTool, MessageThreadTool, MovePathTool, ProjectSnapshot, QuerySubagentTool,
-    QueryThreadHistoryTool, ReadFileTool, RenameThreadTool, RenameTool, ReparentThreadTool,
-    SandboxedTerminalTool, SpawnAgentTool, SystemPromptTemplate, Template, Templates, TerminalTool,
-    ToolPermissionDecision, WebSearchTool, WriteFileTool, decide_permission_from_settings,
+    GoToDefinitionTool, GrepTool, LazyMcpToolCatalog, ListAgentsAndModelsTool, ListDirectoryTool,
+    ListOpenThreadsTool, ManageThreadQueueTool, McpCallTool, McpListToolsTool, MessageThreadTool,
+    MovePathTool, ProjectSnapshot, QuerySubagentTool, QueryThreadHistoryTool, ReadFileTool,
+    RenameThreadTool, RenameTool, ReparentThreadTool, SandboxedTerminalTool, SpawnAgentTool,
+    SystemPromptTemplate, Template, Templates, TerminalTool, ToolPermissionDecision, WebSearchTool,
+    WriteFileTool, decide_permission_from_settings,
 };
 use acp_thread::{AgentModelId, ClientUserMessageId, MentionUri, ProcessOutput};
 use action_log::ActionLog;
@@ -20,7 +21,7 @@ use crate::sandboxing::{
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_settings::{
     AgentProfileId, AgentProfileSettings, AgentSettings, AutoCompactThreshold, COMPACTION_PROMPT,
-    SUMMARIZE_THREAD_DETAILED_PROMPT, SUMMARIZE_THREAD_PROMPT, builtin_profiles,
+    PROJECT_SCOPE_ALL, SUMMARIZE_THREAD_DETAILED_PROMPT, SUMMARIZE_THREAD_PROMPT, builtin_profiles,
 };
 use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Local, Utc};
@@ -49,7 +50,11 @@ use language_model::{
     ProviderErrorCategory, Role, SelectedModel, Speed, StopReason, TokenUsage,
     ZED_CLOUD_PROVIDER_ID,
 };
-use project::{Project, trusted_worktrees::TrustedWorktrees};
+use project::{
+    Project,
+    project_settings::{ContextServerSettings, ProjectSettings},
+    trusted_worktrees::TrustedWorktrees,
+};
 use prompt_store::ProjectContext;
 use schemars::{JsonSchema, Schema};
 use serde::de::DeserializeOwned;
@@ -1604,6 +1609,7 @@ pub(crate) struct StreamingSaveKey {
     summary: Option<SharedString>,
     model: Option<DbLanguageModel>,
     profile_id: AgentProfileId,
+    project_scope: Option<SharedString>,
     speed: Option<Speed>,
     thinking_enabled: bool,
     thinking_effort: Option<String>,
@@ -1653,6 +1659,7 @@ pub struct Thread {
     initial_project_snapshot: Shared<Task<Option<Arc<ProjectSnapshot>>>>,
     pub(crate) context_server_registry: Entity<ContextServerRegistry>,
     profile_id: AgentProfileId,
+    project_scope: Option<SharedString>,
     /// Whether `profile_id` was downgraded to `minimal` at thread start because
     /// the workspace is restricted. Used purely to surface a warning in the UI.
     profile_downgraded_for_restricted_workspace: bool,
@@ -1811,6 +1818,24 @@ impl Thread {
             None => Self::user_configured_model_selection(cx)
                 .map_or(ThreadModel::Unset, ThreadModel::Unresolved),
         };
+        let agent_settings = AgentSettings::get_global(cx);
+        let project_scope = if agent_settings.project_scopes.is_empty() {
+            None
+        } else {
+            let primary_root = project_context
+                .read(cx)
+                .worktrees
+                .first()
+                .map(|worktree| worktree.abs_path.clone())
+                .or_else(|| {
+                    project
+                        .read(cx)
+                        .visible_worktrees(cx)
+                        .next()
+                        .map(|worktree| worktree.read(cx).abs_path())
+                });
+            Some(agent_settings.resolve_default_project_scope(primary_root.as_deref()))
+        };
         Self {
             id: acp_v2::SessionId::new(uuid::Uuid::new_v4().to_string()),
             prompt_id: PromptId::new(),
@@ -1841,6 +1866,7 @@ impl Thread {
             },
             context_server_registry,
             profile_id,
+            project_scope,
             profile_downgraded_for_restricted_workspace,
             project_context,
             templates,
@@ -1881,8 +1907,53 @@ impl Thread {
         self.thinking_effort = parent.thinking_effort.clone();
         self.summarization_model = parent.summarization_model.clone();
         self.profile_id = parent.profile_id.clone();
+        self.project_scope = parent.project_scope.clone();
         self.profile_downgraded_for_restricted_workspace =
             parent.profile_downgraded_for_restricted_workspace;
+    }
+
+    pub fn project_scope(&self, cx: &App) -> SharedString {
+        let settings = AgentSettings::get_global(cx);
+        if settings.project_scopes.is_empty() {
+            return PROJECT_SCOPE_ALL.into();
+        }
+        match self.project_scope.as_deref() {
+            Some(scope) => settings.normalize_project_scope(Some(scope)),
+            None => {
+                let primary_root = self
+                    .project_context
+                    .read(cx)
+                    .worktrees
+                    .first()
+                    .map(|worktree| worktree.abs_path.clone())
+                    .or_else(|| {
+                        self.project
+                            .read(cx)
+                            .visible_worktrees(cx)
+                            .next()
+                            .map(|worktree| worktree.read(cx).abs_path())
+                    });
+                settings.resolve_default_project_scope(primary_root.as_deref())
+            }
+        }
+    }
+
+    pub fn set_project_scope(&mut self, scope: Option<SharedString>, cx: &mut Context<Self>) {
+        let normalized = scope.map(|scope| {
+            AgentSettings::get_global(cx).normalize_project_scope(Some(scope.as_ref()))
+        });
+        if self.project_scope == normalized {
+            return;
+        }
+        self.project_scope = normalized.clone();
+        for subagent in &self.running_subagents {
+            if let Some(subagent) = subagent.upgrade() {
+                subagent.update(cx, |subagent, cx| {
+                    subagent.set_project_scope(normalized.clone(), cx);
+                });
+            }
+        }
+        cx.notify();
     }
 
     fn apply_model_selection(
@@ -2213,6 +2284,26 @@ impl Thread {
 
         let context_usage =
             context_usage_from_history(&db_thread.messages, &db_thread.request_token_usage);
+        let project_scope = db_thread.project_scope.or_else(|| {
+            let settings = AgentSettings::get_global(cx);
+            if settings.project_scopes.is_empty() {
+                None
+            } else {
+                let primary_root = project_context
+                    .read(cx)
+                    .worktrees
+                    .first()
+                    .map(|worktree| worktree.abs_path.clone())
+                    .or_else(|| {
+                        project
+                            .read(cx)
+                            .visible_worktrees(cx)
+                            .next()
+                            .map(|worktree| worktree.read(cx).abs_path())
+                    });
+                Some(settings.resolve_default_project_scope(primary_root.as_deref()))
+            }
+        });
         Self {
             id,
             prompt_id: PromptId::new(),
@@ -2241,6 +2332,7 @@ impl Thread {
             initial_project_snapshot: Task::ready(db_thread.initial_project_snapshot).shared(),
             context_server_registry,
             profile_id,
+            project_scope,
             profile_downgraded_for_restricted_workspace: db_thread
                 .profile_downgraded_for_restricted_workspace,
             project_context,
@@ -2353,6 +2445,7 @@ impl Thread {
             request_token_usage: self.request_token_usage.clone(),
             model: (&self.model).into(),
             profile: Some(self.profile_id.clone()),
+            project_scope: self.project_scope.clone(),
             subagent_context: self.subagent_context.clone(),
             speed: self.speed,
             thinking_enabled: self.thinking_enabled,
@@ -2393,6 +2486,7 @@ impl Thread {
             summary: self.summary.clone(),
             model: (&self.model).into(),
             profile_id: self.profile_id.clone(),
+            project_scope: self.project_scope.clone(),
             speed: self.speed,
             thinking_enabled: self.thinking_enabled,
             thinking_effort: self.thinking_effort.clone(),
@@ -5385,18 +5479,43 @@ impl Thread {
             .filter(|(tool_name, _)| crate::tools::tool_feature_flag_enabled(tool_name, cx))
             .collect::<BTreeMap<_, _>>();
 
+        let agent_settings = AgentSettings::get_global(cx);
+        let project_settings = ProjectSettings::get_global(cx);
+        let registry = self.context_server_registry.read(cx);
+        let server_store = registry.server_store().read(cx);
+
         let mut context_server_tools = Vec::new();
+        let mut lazy_servers = LazyMcpToolCatalog::new();
         let mut seen_tools = tools.keys().cloned().collect::<HashSet<_>>();
         let mut duplicate_tool_names = HashSet::default();
-        for (server_id, server_tools) in self.context_server_registry.read(cx).servers() {
-            for (tool_name, tool) in server_tools {
-                if profile.is_context_server_tool_enabled(&server_id.0, &tool_name) {
-                    let tool_name: SharedString =
-                        provider_compatible_tool_name(tool_name.as_ref()).into();
-                    if !seen_tools.insert(tool_name.clone()) {
-                        duplicate_tool_names.insert(tool_name.clone());
+        for (server_id, server_tools) in registry.servers() {
+            let server_lazy_override = server_store
+                .settings_for_server(server_id)
+                .or_else(|| project_settings.context_servers.get(&server_id.0))
+                .and_then(ContextServerSettings::lazy);
+            let is_lazy = agent_settings.is_context_server_lazy(server_lazy_override);
+
+            if is_lazy {
+                let mut enabled_lazy_tools = BTreeMap::new();
+                for (tool_name, tool) in server_tools {
+                    if profile.is_context_server_tool_enabled(&server_id.0, tool_name) {
+                        enabled_lazy_tools.insert(tool_name.clone(), tool.clone());
                     }
-                    context_server_tools.push((server_id.clone(), tool_name, tool.clone()));
+                }
+                if !enabled_lazy_tools.is_empty() {
+                    lazy_servers
+                        .insert(SharedString::from(server_id.0.clone()), enabled_lazy_tools);
+                }
+            } else {
+                for (tool_name, tool) in server_tools {
+                    if profile.is_context_server_tool_enabled(&server_id.0, &tool_name) {
+                        let tool_name: SharedString =
+                            provider_compatible_tool_name(tool_name.as_ref()).into();
+                        if !seen_tools.insert(tool_name.clone()) {
+                            duplicate_tool_names.insert(tool_name.clone());
+                        }
+                        context_server_tools.push((server_id.clone(), tool_name, tool.clone()));
+                    }
                 }
             }
         }
@@ -5421,6 +5540,21 @@ impl Thread {
             } else {
                 tools.insert(tool_name, tool.clone());
             }
+        }
+
+        if !lazy_servers.is_empty() {
+            #[allow(clippy::arc_with_non_send_sync)]
+            let lazy_servers = Arc::new(lazy_servers);
+            #[allow(clippy::arc_with_non_send_sync)]
+            tools.insert(
+                McpListToolsTool::NAME.into(),
+                Arc::new(McpListToolsTool::new(lazy_servers.clone())),
+            );
+            #[allow(clippy::arc_with_non_send_sync)]
+            tools.insert(
+                McpCallTool::NAME.into(),
+                Arc::new(McpCallTool::new(lazy_servers)),
+            );
         }
 
         tools
@@ -5546,8 +5680,24 @@ impl Thread {
             .iter()
             .any(|name| name.as_ref() == QueryThreadHistoryTool::NAME);
         let user_agents_md = UserAgentsMd::global(cx).and_then(|s| s.content().cloned());
+        let agent_settings = AgentSettings::get_global(cx);
+        let full_project_context = self.project_context.read(cx);
+        let scoped_project_context;
+        let project_context_for_prompt = if !agent_settings.project_scopes.is_empty() {
+            let active_scope = self.project_scope(cx);
+            if active_scope.as_ref() != PROJECT_SCOPE_ALL {
+                scoped_project_context = full_project_context.scoped_for_rules(|root| {
+                    agent_settings.root_included_in_project_scope(Some(active_scope.as_ref()), root)
+                });
+                &scoped_project_context
+            } else {
+                full_project_context
+            }
+        } else {
+            full_project_context
+        };
         let system_prompt = SystemPromptTemplate {
-            project: self.project_context.read(cx),
+            project: project_context_for_prompt,
             available_tools,
             model_name: self.model().map(|m| m.name().0.to_string()),
             date: Local::now().format("%Y-%m-%d").to_string(),

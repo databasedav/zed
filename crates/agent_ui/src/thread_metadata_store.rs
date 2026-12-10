@@ -2382,6 +2382,7 @@ mod tests {
             request_token_usage: Default::default(),
             model: None,
             profile: None,
+            project_scope: None,
             subagent_context: None,
             speed: None,
             thinking_enabled: false,

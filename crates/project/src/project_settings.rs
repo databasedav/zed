@@ -192,6 +192,10 @@ pub enum ContextServerSettings {
         /// If true, run this server on the remote server when using remote development.
         #[serde(default)]
         remote: bool,
+        /// Override whether this context server's tools are loaded on demand (`true`)
+        /// or registered eagerly (`false`). Defaults to `agent.lazy_mcp_servers`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lazy: Option<bool>,
         #[serde(flatten)]
         command: ContextServerCommand,
     },
@@ -199,6 +203,10 @@ pub enum ContextServerSettings {
         /// Whether the context server is enabled.
         #[serde(default = "default_true")]
         enabled: bool,
+        /// Override whether this context server's tools are loaded on demand (`true`)
+        /// or registered eagerly (`false`). Defaults to `agent.lazy_mcp_servers`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lazy: Option<bool>,
         /// The URL of the remote context server.
         url: String,
         /// Optional authentication configuration for the remote server.
@@ -218,6 +226,10 @@ pub enum ContextServerSettings {
         /// If true, run this server on the remote server when using remote development.
         #[serde(default)]
         remote: bool,
+        /// Override whether this context server's tools are loaded on demand (`true`)
+        /// or registered eagerly (`false`). Defaults to `agent.lazy_mcp_servers`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lazy: Option<bool>,
         /// The settings for this context server specified by the extension.
         ///
         /// Consult the documentation for the context server to see what settings
@@ -232,29 +244,35 @@ impl From<settings::ContextServerSettingsContent> for ContextServerSettings {
             settings::ContextServerSettingsContent::Stdio {
                 enabled,
                 remote,
+                lazy,
                 command,
             } => ContextServerSettings::Stdio {
                 enabled,
                 remote,
+                lazy,
                 command,
             },
             settings::ContextServerSettingsContent::Extension {
                 enabled,
                 remote,
+                lazy,
                 settings,
             } => ContextServerSettings::Extension {
                 enabled,
                 remote,
+                lazy,
                 settings,
             },
             settings::ContextServerSettingsContent::Http {
                 enabled,
+                lazy,
                 url,
                 headers,
                 timeout,
                 oauth,
             } => ContextServerSettings::Http {
                 enabled,
+                lazy,
                 url,
                 headers,
                 timeout,
@@ -272,29 +290,35 @@ impl Into<settings::ContextServerSettingsContent> for ContextServerSettings {
             ContextServerSettings::Stdio {
                 enabled,
                 remote,
+                lazy,
                 command,
             } => settings::ContextServerSettingsContent::Stdio {
                 enabled,
                 remote,
+                lazy,
                 command,
             },
             ContextServerSettings::Extension {
                 enabled,
                 remote,
+                lazy,
                 settings,
             } => settings::ContextServerSettingsContent::Extension {
                 enabled,
                 remote,
+                lazy,
                 settings,
             },
             ContextServerSettings::Http {
                 enabled,
+                lazy,
                 url,
                 headers,
                 timeout,
                 oauth,
             } => settings::ContextServerSettingsContent::Http {
                 enabled,
+                lazy,
                 url,
                 headers,
                 timeout,
@@ -326,6 +350,7 @@ impl ContextServerSettings {
         Self::Extension {
             enabled: true,
             remote: false,
+            lazy: None,
             settings: serde_json::json!({}),
         }
     }
@@ -343,6 +368,14 @@ impl ContextServerSettings {
             ContextServerSettings::Stdio { enabled: e, .. } => *e = enabled,
             ContextServerSettings::Http { enabled: e, .. } => *e = enabled,
             ContextServerSettings::Extension { enabled: e, .. } => *e = enabled,
+        }
+    }
+
+    pub fn lazy(&self) -> Option<bool> {
+        match self {
+            ContextServerSettings::Stdio { lazy, .. } => *lazy,
+            ContextServerSettings::Http { lazy, .. } => *lazy,
+            ContextServerSettings::Extension { lazy, .. } => *lazy,
         }
     }
 }

@@ -130,6 +130,7 @@ mod tests {
                     // spawned as a real process by the worktree-less test projects.
                     enabled: false,
                     remote: false,
+                    lazy: None,
                     command: ContextServerCommand {
                         path: "slack-mcp-server".into(),
                         args: Vec::new(),

@@ -5476,6 +5476,19 @@ fn setup_context_server(
     context_server::types::CallToolParams,
     oneshot::Sender<context_server::types::CallToolResponse>,
 )> {
+    setup_context_server_with_lazy(name, tools, Some(false), context_server_store, cx)
+}
+
+fn setup_context_server_with_lazy(
+    name: &'static str,
+    tools: Vec<context_server::types::Tool>,
+    lazy: Option<bool>,
+    context_server_store: &Entity<ContextServerStore>,
+    cx: &mut TestAppContext,
+) -> mpsc::UnboundedReceiver<(
+    context_server::types::CallToolParams,
+    oneshot::Sender<context_server::types::CallToolResponse>,
+)> {
     cx.update(|cx| {
         let mut settings = ProjectSettings::get_global(cx).clone();
         settings.context_servers.insert(
@@ -5483,6 +5496,7 @@ fn setup_context_server(
             project::project_settings::ContextServerSettings::Stdio {
                 enabled: true,
                 remote: false,
+                lazy,
                 command: ContextServerCommand {
                     path: "somebinary".into(),
                     args: Vec::new(),
@@ -11606,4 +11620,395 @@ impl SubagentCompactionTest {
         self.thread
             .read_with(cx, |thread, _| assert!(thread.is_turn_complete()));
     }
+}
+
+#[gpui::test]
+async fn test_lazy_mcp_servers_hide_tools_until_discovered_and_support_per_server_override(
+    cx: &mut TestAppContext,
+) {
+    let ThreadTest {
+        model,
+        fake,
+        thread,
+        context_server_store,
+        fs,
+        ..
+    } = setup(cx, TestModel::Fake).await;
+
+    fs.insert_file(
+        paths::settings_file(),
+        json!({
+            "agent": {
+                "lazy_mcp_servers": true,
+                "tool_permissions": { "default": "allow" },
+                "profiles": {
+                    "test": {
+                        "name": "Test Profile",
+                        "enable_all_context_servers": true,
+                        "tools": {}
+                    }
+                }
+            }
+        })
+        .to_string()
+        .into_bytes(),
+    )
+    .await;
+    cx.run_until_parked();
+    thread.update(cx, |thread, cx| {
+        thread.set_profile(AgentProfileId("test".into()), cx)
+    });
+
+    let mut lazy_calls = setup_context_server_with_lazy(
+        "lazy_server",
+        vec![context_server::types::Tool {
+            name: "ping".into(),
+            title: None,
+            description: Some("Verify API connectivity".into()),
+            input_schema: EchoTool::input_schema().to_value(),
+            output_schema: None,
+            annotations: None,
+        }],
+        None,
+        &context_server_store,
+        cx,
+    );
+    let _eager_calls = setup_context_server_with_lazy(
+        "eager_server",
+        vec![context_server::types::Tool {
+            name: "direct_ping".into(),
+            title: None,
+            description: Some("Always registered eagerly".into()),
+            input_schema: EchoTool::input_schema().to_value(),
+            output_schema: None,
+            annotations: None,
+        }],
+        Some(false),
+        &context_server_store,
+        cx,
+    );
+
+    let events = thread.update(cx, |thread, cx| {
+        thread
+            .send(ClientUserMessageId::new(), ["Discover and call MCP"], cx)
+            .unwrap()
+    });
+    cx.run_until_parked();
+
+    let completion = fake.pending_completions().pop().unwrap();
+    let names = tool_names_for_completion(&completion);
+    assert!(names.contains(&"direct_ping".to_string()));
+    assert!(names.contains(&"mcp_list_tools".to_string()));
+    assert!(names.contains(&"mcp_call_tool".to_string()));
+    assert!(!names.contains(&"ping".to_string()));
+    assert!(!names.contains(&"lazy_server_ping".to_string()));
+
+    let list_tool_def = completion
+        .tools
+        .iter()
+        .find(|tool| tool.name == "mcp_list_tools")
+        .unwrap();
+    assert!(list_tool_def.description.contains("lazy_server"));
+
+    fake.send_last_event(
+        &model,
+        LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+            id: "list_1".into(),
+            name: "mcp_list_tools".into(),
+            raw_input: json!({"server": "lazy_server", "include_schema": true}).to_string(),
+            input: language_model::LanguageModelToolUseInput::Json(
+                json!({"server": "lazy_server", "include_schema": true}),
+            ),
+            is_input_complete: true,
+            thought_signature: None,
+        }),
+    );
+    fake.end_last(&model);
+    cx.run_until_parked();
+
+    let completion_after_list = fake.pending_completions().pop().unwrap();
+    let list_result_text = completion_after_list
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .find_map(|content| match content {
+            MessageContent::ToolResult(result) if result.tool_use_id == "list_1".into() => Some(
+                result
+                    .content
+                    .iter()
+                    .filter_map(|item| match item {
+                        language_model::LanguageModelToolResultContent::Text(text) => {
+                            Some(text.as_ref())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            _ => None,
+        })
+        .unwrap();
+    assert!(list_result_text.contains("lazy_server"));
+    assert!(list_result_text.contains("ping"));
+    assert!(list_result_text.contains("inputSchema:"));
+
+    fake.send_last_event(
+        &model,
+        LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+            id: "call_1".into(),
+            name: "mcp_call_tool".into(),
+            raw_input: json!({
+                "server": "lazy_server",
+                "tool": "ping",
+                "arguments": {"text": "hello-lazy"}
+            })
+            .to_string(),
+            input: language_model::LanguageModelToolUseInput::Json(json!({
+                "server": "lazy_server",
+                "tool": "ping",
+                "arguments": {"text": "hello-lazy"}
+            })),
+            is_input_complete: true,
+            thought_signature: None,
+        }),
+    );
+    fake.end_last(&model);
+    cx.run_until_parked();
+
+    let (tool_call_params, tool_call_response) = lazy_calls.next().await.unwrap();
+    assert_eq!(tool_call_params.name, "ping");
+    assert_eq!(
+        tool_call_params.arguments,
+        Some(json!({"text": "hello-lazy"}))
+    );
+    tool_call_response
+        .send(context_server::types::CallToolResponse {
+            content: vec![context_server::types::ToolResponseContent::Text {
+                text: "pong-lazy".into(),
+            }],
+            is_error: None,
+            meta: None,
+            structured_content: None,
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let completion_after_call = fake.pending_completions().pop().unwrap();
+    let call_result_text = completion_after_call
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .find_map(|content| match content {
+            MessageContent::ToolResult(result) if result.tool_use_id == "call_1".into() => Some(
+                result
+                    .content
+                    .iter()
+                    .filter_map(|item| match item {
+                        language_model::LanguageModelToolResultContent::Text(text) => {
+                            Some(text.as_ref())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            _ => None,
+        })
+        .unwrap();
+    assert!(call_result_text.contains("pong-lazy"));
+
+    fake.send_last_text(&model, "Done!");
+    fake.end_last(&model);
+    events.collect::<Vec<_>>().await;
+}
+
+#[gpui::test]
+async fn test_project_scope_filters_rules_persists_and_inherits_to_subagents(
+    cx: &mut TestAppContext,
+) {
+    let fake = init_test(cx);
+    let model = cx.update(|cx| {
+        LanguageModelRegistry::read_global(cx)
+            .default_model()
+            .unwrap()
+    });
+
+    cx.update(|cx| {
+        let mut settings = AgentSettings::get_global(cx).clone();
+        settings.project_scopes.insert(
+            "alpha-tools".into(),
+            vec!["alpha".into(), "alpha-tools".into()],
+        );
+        settings
+            .project_scopes
+            .insert("zed".into(), vec!["zed".into()]);
+        AgentSettings::override_global(settings, cx);
+    });
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/",
+        json!({
+            "alpha-tools": { "AGENTS.md": "RULE_TOOLS_ONLY" },
+            "alpha": { "AGENTS.md": "RULE_ALPHA_ONLY" },
+            "zed": { "AGENTS.md": "RULE_ZED_ONLY" },
+        }),
+    )
+    .await;
+    let project = Project::test(
+        fs.clone(),
+        [
+            path!("/alpha-tools").as_ref(),
+            path!("/alpha").as_ref(),
+            path!("/zed").as_ref(),
+        ],
+        cx,
+    )
+    .await;
+
+    let project_context = cx.new(|_| {
+        ProjectContext::new(vec![
+            prompt_store::WorktreeContext {
+                root_name: "alpha-tools".to_string(),
+                abs_path: Arc::from(Path::new(path!("/alpha-tools"))),
+                rules_file: Some(prompt_store::RulesFileContext {
+                    path_in_worktree: util::rel_path::rel_path("AGENTS.md").into(),
+                    text: "RULE_TOOLS_ONLY".to_string(),
+                    project_entry_id: 1,
+                }),
+            },
+            prompt_store::WorktreeContext {
+                root_name: "alpha".to_string(),
+                abs_path: Arc::from(Path::new(path!("/alpha"))),
+                rules_file: Some(prompt_store::RulesFileContext {
+                    path_in_worktree: util::rel_path::rel_path("AGENTS.md").into(),
+                    text: "RULE_ALPHA_ONLY".to_string(),
+                    project_entry_id: 2,
+                }),
+            },
+            prompt_store::WorktreeContext {
+                root_name: "zed".to_string(),
+                abs_path: Arc::from(Path::new(path!("/zed"))),
+                rules_file: Some(prompt_store::RulesFileContext {
+                    path_in_worktree: util::rel_path::rel_path("AGENTS.md").into(),
+                    text: "RULE_ZED_ONLY".to_string(),
+                    project_entry_id: 3,
+                }),
+            },
+        ])
+        .with_skills(vec![
+            agent_skills::SkillSummary {
+                name: "tools-skill".to_string(),
+                description: "Tools skill".to_string(),
+                location: format!(
+                    "{}/.agents/skills/tools-skill/SKILL.md",
+                    path!("/alpha-tools")
+                ),
+            },
+            agent_skills::SkillSummary {
+                name: "zed-skill".to_string(),
+                description: "Zed skill".to_string(),
+                location: format!("{}/.agents/skills/zed-skill/SKILL.md", path!("/zed")),
+            },
+        ])
+    });
+
+    let context_server_store = project.read_with(cx, |project, _| project.context_server_store());
+    let context_server_registry = cx.new(|cx| ContextServerRegistry::new(context_server_store, cx));
+    let templates = Templates::new();
+    let thread = cx.new(|cx| {
+        Thread::new(
+            project.clone(),
+            project_context.clone(),
+            context_server_registry.clone(),
+            templates.clone(),
+            Some(model.clone()),
+            cx,
+        )
+    });
+
+    // Primary root `/alpha-tools` auto-matches the `alpha-tools` scope.
+    assert_eq!(
+        thread.read_with(cx, |thread, cx| thread.project_scope(cx)),
+        "alpha-tools"
+    );
+
+    let events = thread.update(cx, |thread, cx| {
+        thread
+            .send(ClientUserMessageId::new(), ["Hello tools"], cx)
+            .unwrap()
+    });
+    cx.run_until_parked();
+    let completion = fake.pending_completions().pop().unwrap();
+    let system_prompt = completion
+        .messages
+        .iter()
+        .find(|message| message.role == Role::System)
+        .map(|message| message.string_contents())
+        .unwrap();
+    assert!(system_prompt.contains("RULE_TOOLS_ONLY"));
+    assert!(system_prompt.contains("RULE_ALPHA_ONLY"));
+    assert!(system_prompt.contains("tools-skill"));
+    assert!(system_prompt.contains("zed"));
+    assert!(!system_prompt.contains("RULE_ZED_ONLY"));
+    assert!(!system_prompt.contains("zed-skill"));
+
+    fake.send_last_text(&model, "Ack");
+    fake.end_last(&model);
+    events.collect::<Vec<_>>().await;
+
+    // Switch scope to `zed` and verify system prompt updates immediately.
+    thread.update(cx, |thread, cx| {
+        thread.set_project_scope(Some("zed".into()), cx);
+    });
+    let events = thread.update(cx, |thread, cx| {
+        thread
+            .send(ClientUserMessageId::new(), ["Hello zed"], cx)
+            .unwrap()
+    });
+    cx.run_until_parked();
+    let completion = fake.pending_completions().pop().unwrap();
+    let system_prompt = completion
+        .messages
+        .iter()
+        .find(|message| message.role == Role::System)
+        .map(|message| message.string_contents())
+        .unwrap();
+    assert!(system_prompt.contains("RULE_ZED_ONLY"));
+    assert!(system_prompt.contains("zed-skill"));
+    assert!(!system_prompt.contains("RULE_TOOLS_ONLY"));
+    assert!(!system_prompt.contains("RULE_ALPHA_ONLY"));
+    assert!(!system_prompt.contains("tools-skill"));
+
+    fake.send_last_text(&model, "Ack zed");
+    fake.end_last(&model);
+    events.collect::<Vec<_>>().await;
+
+    // Verify DB round-trip persistence and subagent inheritance.
+    let saved = thread.read_with(cx, |thread, cx| thread.to_db(cx)).await;
+    assert_eq!(saved.project_scope.as_deref(), Some("zed"));
+
+    let action_log = cx.new(|_| ActionLog::new(project.clone()));
+    let restored = cx.new(|cx| {
+        Thread::from_db(
+            acp_v2::SessionId::new("restored-scoped"),
+            saved,
+            project.clone(),
+            project_context.clone(),
+            context_server_registry.clone(),
+            templates.clone(),
+            action_log,
+            cx,
+        )
+    });
+    assert_eq!(
+        restored.read_with(cx, |thread, cx| thread.project_scope(cx)),
+        "zed"
+    );
+
+    let subagent = cx.new(|cx| Thread::new_subagent(&restored, None, cx));
+    assert_eq!(
+        subagent.read_with(cx, |thread, cx| thread.project_scope(cx)),
+        "zed"
+    );
 }

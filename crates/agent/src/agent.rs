@@ -7613,6 +7613,7 @@ mod internal_tests {
                 ContextServerSettings::Stdio {
                     enabled: true,
                     remote: false,
+                    lazy: None,
                     command: context_server::ContextServerCommand {
                         path: "somebinary".into(),
                         args: Vec::new(),
@@ -13494,6 +13495,7 @@ mod internal_tests {
             request_token_usage: Default::default(),
             model: None,
             profile: None,
+            project_scope: None,
             subagent_context: None,
             speed: None,
             thinking_enabled: false,

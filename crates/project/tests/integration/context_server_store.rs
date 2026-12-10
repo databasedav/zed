@@ -236,6 +236,7 @@ async fn test_context_server_maintain_servers_loop(cx: &mut TestAppContext) {
             settings::ContextServerSettingsContent::Extension {
                 enabled: true,
                 remote: false,
+                lazy: None,
                 settings: json!({
                     "somevalue": true
                 }),
@@ -274,6 +275,7 @@ async fn test_context_server_maintain_servers_loop(cx: &mut TestAppContext) {
                 settings::ContextServerSettingsContent::Extension {
                     enabled: true,
                     remote: false,
+                    lazy: None,
                     settings: json!({
                         "somevalue": false
                     }),
@@ -294,6 +296,7 @@ async fn test_context_server_maintain_servers_loop(cx: &mut TestAppContext) {
                 settings::ContextServerSettingsContent::Extension {
                     enabled: true,
                     remote: false,
+                    lazy: None,
                     settings: json!({
                         "somevalue": false
                     }),
@@ -322,6 +325,7 @@ async fn test_context_server_maintain_servers_loop(cx: &mut TestAppContext) {
                     settings::ContextServerSettingsContent::Extension {
                         enabled: true,
                         remote: false,
+                        lazy: None,
                         settings: json!({
                             "somevalue": false
                         }),
@@ -332,6 +336,7 @@ async fn test_context_server_maintain_servers_loop(cx: &mut TestAppContext) {
                     settings::ContextServerSettingsContent::Stdio {
                         enabled: true,
                         remote: false,
+                        lazy: None,
                         command: ContextServerCommand {
                             path: "somebinary".into(),
                             args: vec!["arg".to_string()],
@@ -365,6 +370,7 @@ async fn test_context_server_maintain_servers_loop(cx: &mut TestAppContext) {
                     settings::ContextServerSettingsContent::Extension {
                         enabled: true,
                         remote: false,
+                        lazy: None,
                         settings: json!({
                             "somevalue": false
                         }),
@@ -375,6 +381,7 @@ async fn test_context_server_maintain_servers_loop(cx: &mut TestAppContext) {
                     settings::ContextServerSettingsContent::Stdio {
                         enabled: true,
                         remote: false,
+                        lazy: None,
                         command: ContextServerCommand {
                             path: "somebinary".into(),
                             args: vec!["anotherArg".to_string()],
@@ -403,6 +410,7 @@ async fn test_context_server_maintain_servers_loop(cx: &mut TestAppContext) {
                 settings::ContextServerSettingsContent::Extension {
                     enabled: true,
                     remote: false,
+                    lazy: None,
                     settings: json!({
                         "somevalue": false
                     }),
@@ -427,6 +435,7 @@ async fn test_context_server_maintain_servers_loop(cx: &mut TestAppContext) {
                 settings::ContextServerSettingsContent::Extension {
                     enabled: true,
                     remote: false,
+                    lazy: None,
                     settings: json!({
                         "somevalue": false
                     }),
@@ -472,6 +481,7 @@ async fn test_context_server_enabled_disabled(cx: &mut TestAppContext) {
             settings::ContextServerSettingsContent::Stdio {
                 enabled: true,
                 remote: false,
+                lazy: None,
                 command: ContextServerCommand {
                     path: "somebinary".into(),
                     args: vec!["arg".to_string()],
@@ -509,6 +519,7 @@ async fn test_context_server_enabled_disabled(cx: &mut TestAppContext) {
                 settings::ContextServerSettingsContent::Stdio {
                     enabled: false,
                     remote: false,
+                    lazy: None,
                     command: ContextServerCommand {
                         path: "somebinary".into(),
                         args: vec!["arg".to_string()],
@@ -539,6 +550,7 @@ async fn test_context_server_enabled_disabled(cx: &mut TestAppContext) {
                 settings::ContextServerSettingsContent::Stdio {
                     enabled: true,
                     remote: false,
+                    lazy: None,
                     command: ContextServerCommand {
                         path: "somebinary".into(),
                         args: vec!["arg".to_string()],
@@ -595,6 +607,7 @@ async fn test_context_server_respects_disable_ai(cx: &mut TestAppContext) {
             settings::ContextServerSettingsContent::Stdio {
                 enabled: true,
                 remote: false,
+                lazy: None,
                 command: ContextServerCommand {
                     path: "somebinary".into(),
                     args: vec!["arg".to_string()],
@@ -679,6 +692,7 @@ async fn test_context_server_loaded_when_first_worktree_added(cx: &mut TestAppCo
             settings::ContextServerSettingsContent::Stdio {
                 enabled: true,
                 remote: false,
+                lazy: None,
                 command: ContextServerCommand {
                     path: "somebinary".into(),
                     args: vec!["arg".to_string()],
@@ -772,6 +786,7 @@ async fn test_stdio_server_restarts_when_project_root_becomes_available(cx: &mut
                 settings::ContextServerSettingsContent::Stdio {
                     enabled: true,
                     remote: false,
+                    lazy: None,
                     command: ContextServerCommand {
                         path: "somebinary".into(),
                         args: vec!["arg".to_string()],
@@ -843,6 +858,7 @@ async fn test_global_context_servers_start_without_worktrees(cx: &mut TestAppCon
             settings::ContextServerSettingsContent::Stdio {
                 enabled: true,
                 remote: false,
+                lazy: None,
                 command: ContextServerCommand {
                     path: "somebinary".into(),
                     args: vec!["arg".to_string()],
@@ -893,6 +909,7 @@ async fn test_server_ids_includes_disabled_servers(cx: &mut TestAppContext) {
                 settings::ContextServerSettingsContent::Stdio {
                     enabled: true,
                     remote: false,
+                    lazy: None,
                     command: ContextServerCommand {
                         path: "somebinary".into(),
                         args: vec![],
@@ -906,6 +923,7 @@ async fn test_server_ids_includes_disabled_servers(cx: &mut TestAppContext) {
                 settings::ContextServerSettingsContent::Stdio {
                     enabled: false,
                     remote: false,
+                    lazy: None,
                     command: ContextServerCommand {
                         path: "somebinary".into(),
                         args: vec![],
@@ -1007,6 +1025,7 @@ async fn test_remote_context_server(cx: &mut TestAppContext) {
             server_id.0.clone(),
             settings::ContextServerSettingsContent::Http {
                 enabled: true,
+                lazy: None,
                 url: server_url.to_string(),
                 headers: Default::default(),
                 timeout: None,
@@ -1352,6 +1371,7 @@ fn set_http_context_server_configuration(server_id: &ContextServerId, cx: &mut T
             server_id.0.clone(),
             settings::ContextServerSettingsContent::Http {
                 enabled: true,
+                lazy: None,
                 url: "https://mcp.example.com/mcp".to_string(),
                 headers: Default::default(),
                 timeout: None,
@@ -1525,6 +1545,7 @@ async fn test_context_server_per_server_timeout_override(cx: &mut TestAppContext
             SERVER_ID.into(),
             ContextServerSettings::Http {
                 enabled: true,
+                lazy: None,
                 url: "http://localhost:8080".to_string(),
                 headers: Default::default(),
                 timeout: Some(120),
@@ -1795,6 +1816,7 @@ async fn test_is_server_enabled(cx: &mut TestAppContext) {
                 ContextServerSettings::Extension {
                     enabled: true,
                     remote: false,
+                    lazy: None,
                     settings: json!({}),
                 },
             ),
@@ -1803,6 +1825,7 @@ async fn test_is_server_enabled(cx: &mut TestAppContext) {
                 ContextServerSettings::Extension {
                     enabled: false,
                     remote: false,
+                    lazy: None,
                     settings: json!({}),
                 },
             ),

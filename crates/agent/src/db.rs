@@ -71,6 +71,8 @@ pub struct DbThread {
     #[serde(default)]
     pub profile: Option<AgentProfileId>,
     #[serde(default)]
+    pub project_scope: Option<SharedString>,
+    #[serde(default)]
     pub subagent_context: Option<crate::SubagentContext>,
     #[serde(default)]
     pub speed: Option<Speed>,
@@ -174,6 +176,7 @@ impl SharedThread {
             request_token_usage: Default::default(),
             model: self.model,
             profile: None,
+            project_scope: None,
             subagent_context: None,
             speed: None,
             thinking_enabled: false,
@@ -395,6 +398,7 @@ impl DbThread {
             request_token_usage,
             model: thread.model,
             profile: thread.profile,
+            project_scope: None,
             subagent_context: None,
             speed: None,
             thinking_enabled: false,
@@ -1024,6 +1028,7 @@ mod tests {
             request_token_usage: HashMap::default(),
             model: None,
             profile: None,
+            project_scope: None,
             subagent_context: None,
             speed: None,
             thinking_enabled: false,
