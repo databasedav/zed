@@ -912,14 +912,14 @@ crash-context = { git = "https://github.com/rust-minidump/minidump-writer", rev 
 # Personal GPUI fork carrying Typst font/glyph helpers, ListState viewport fix,
 # held_key context predicates, and held-key repeat preservation.
 [patch."https://github.com/zed-industries/gpui"]
-gpui = { git = "https://github.com/databasedav/gpui", rev = "6214243860a183c876c3cc597618457e24a59dc4" }
-gpui_macros = { git = "https://github.com/databasedav/gpui", rev = "6214243860a183c876c3cc597618457e24a59dc4" }
-gpui_platform = { git = "https://github.com/databasedav/gpui", rev = "6214243860a183c876c3cc597618457e24a59dc4" }
-gpui_shared_string = { git = "https://github.com/databasedav/gpui", rev = "6214243860a183c876c3cc597618457e24a59dc4" }
-gpui_util = { git = "https://github.com/databasedav/gpui", rev = "6214243860a183c876c3cc597618457e24a59dc4" }
-http_client = { git = "https://github.com/databasedav/gpui", rev = "6214243860a183c876c3cc597618457e24a59dc4" }
-refineable = { git = "https://github.com/databasedav/gpui", rev = "6214243860a183c876c3cc597618457e24a59dc4" }
-sum_tree = { git = "https://github.com/databasedav/gpui", rev = "6214243860a183c876c3cc597618457e24a59dc4" }
+gpui = { git = "https://github.com/databasedav/gpui", rev = "a794d4765dcf2c3f0d5367de9252609458174f41" }
+gpui_macros = { git = "https://github.com/databasedav/gpui", rev = "a794d4765dcf2c3f0d5367de9252609458174f41" }
+gpui_platform = { git = "https://github.com/databasedav/gpui", rev = "a794d4765dcf2c3f0d5367de9252609458174f41" }
+gpui_shared_string = { git = "https://github.com/databasedav/gpui", rev = "a794d4765dcf2c3f0d5367de9252609458174f41" }
+gpui_util = { git = "https://github.com/databasedav/gpui", rev = "a794d4765dcf2c3f0d5367de9252609458174f41" }
+http_client = { git = "https://github.com/databasedav/gpui", rev = "a794d4765dcf2c3f0d5367de9252609458174f41" }
+refineable = { git = "https://github.com/databasedav/gpui", rev = "a794d4765dcf2c3f0d5367de9252609458174f41" }
+sum_tree = { git = "https://github.com/databasedav/gpui", rev = "a794d4765dcf2c3f0d5367de9252609458174f41" }
 
 [profile.dev]
 split-debuginfo = "unpacked"

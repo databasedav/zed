@@ -865,6 +865,120 @@ struct PendingEarlierNavigation {
     remaining_pages: usize,
 }
 
+const INLINE_IMAGE_COMPACT_MAX_WIDTH: f32 = 384.0;
+const INLINE_IMAGE_COMPACT_MAX_HEIGHT: f32 = 384.0;
+const INLINE_IMAGE_EXPANDED_MAX_HEIGHT: f32 = 960.0;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum InlineImageKey {
+    ToolCall {
+        tool_call_id: acp_v2::ToolCallId,
+        context_ix: usize,
+    },
+    Content {
+        image_id: u64,
+        context_ix: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct InlineImageLayout {
+    pub(super) max_width: f32,
+    pub(super) aspect_ratio: f32,
+    pub(super) can_expand: bool,
+}
+
+#[derive(Clone)]
+struct InlineImageContext {
+    key: InlineImageKey,
+    image: Arc<gpui::Image>,
+    local_path: Option<PathBuf>,
+    can_expand: bool,
+}
+
+pub(super) fn inline_image_layout(
+    dimensions: Option<gpui::Size<u32>>,
+    is_expanded: bool,
+) -> Option<InlineImageLayout> {
+    let size = dimensions?;
+    if size.width == 0 || size.height == 0 {
+        return None;
+    }
+    let natural_width = size.width as f32;
+    let natural_height = size.height as f32;
+    let aspect_ratio = natural_width / natural_height;
+    let can_expand = natural_width > INLINE_IMAGE_COMPACT_MAX_WIDTH
+        || natural_height > INLINE_IMAGE_COMPACT_MAX_HEIGHT;
+    let max_width = if is_expanded && can_expand {
+        natural_width.min(INLINE_IMAGE_EXPANDED_MAX_HEIGHT * aspect_ratio)
+    } else {
+        natural_width
+            .min(INLINE_IMAGE_COMPACT_MAX_WIDTH)
+            .min(INLINE_IMAGE_COMPACT_MAX_HEIGHT * aspect_ratio)
+    };
+    Some(InlineImageLayout {
+        max_width,
+        aspect_ratio,
+        can_expand,
+    })
+}
+
+pub(super) fn resolve_inline_image_path(
+    image_uri: Option<&str>,
+    location: Option<&ToolCallLocation>,
+) -> Option<PathBuf> {
+    if let Some(uri) = image_uri {
+        if let Ok(url) = Url::parse(uri) {
+            if url.scheme() == "file"
+                && let Ok(path) = url.to_file_path()
+            {
+                return Some(path);
+            }
+        } else {
+            let path = Path::new(uri);
+            if path.is_absolute() {
+                return Some(path.to_path_buf());
+            }
+        }
+    }
+    location.map(|location| location.path.clone())
+}
+
+async fn materialize_inline_image_temp_file(
+    fs: &dyn fs::Fs,
+    image: &gpui::Image,
+) -> anyhow::Result<PathBuf> {
+    let dir = std::env::temp_dir().join("zed-agent-images");
+    fs.create_dir(&dir).await?;
+    #[cfg(unix)]
+    if !fs.is_fake() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(error) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)) {
+            log::debug!("Failed setting permissions on {dir:?}: {error}");
+        }
+    }
+    let file_path = dir.join(format!(
+        "image-{:016x}.{}",
+        image.id,
+        image.format.extension()
+    ));
+    if !fs.is_file(&file_path).await {
+        let mut cursor = futures::io::Cursor::new(image.bytes.as_slice());
+        let reader = std::pin::Pin::new(&mut cursor);
+        fs.create_file_with(&file_path, reader).await?;
+        #[cfg(unix)]
+        if !fs.is_fake() {
+            use std::os::unix::fs::PermissionsExt as _;
+            if let Err(error) =
+                std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o600))
+            {
+                log::debug!("Failed setting permissions on {file_path:?}: {error}");
+            }
+        }
+    }
+    Ok(file_path)
+}
+
 pub struct ThreadView {
     pub(crate) root_thread_id: ThreadId,
     pub session_id: acp_v2::SessionId,
@@ -899,6 +1013,7 @@ pub struct ThreadView {
     last_painted_selection_outline_bounds: std::rc::Rc<Cell<Option<Bounds<Pixels>>>>,
     pub session_capabilities: SharedSessionCapabilities,
     pub expanded_tool_call_raw_inputs: HashSet<acp_v2::ToolCallId>,
+    expanded_images: HashSet<InlineImageKey>,
     collapsed_sandbox_authorization_details: HashSet<acp_v2::ToolCallId>,
     collapsed_sandbox_network_details: HashSet<acp_v2::ToolCallId>,
     markdown_source_editors: HashMap<usize, MarkdownSourceEditor>,
@@ -1656,6 +1771,7 @@ impl ThreadView {
             last_token_limit_telemetry: None,
             thread_feedback: Default::default(),
             expanded_tool_call_raw_inputs: HashSet::default(),
+            expanded_images: HashSet::default(),
             markdown_source_editors: HashMap::default(),
             painted_entry_editor_layouts: HashMap::default(),
             last_markdown_context_menu_capture_id: Cell::new(0),
@@ -8857,7 +8973,7 @@ impl ThreadView {
                                             |(content_ix, content)| {
                                                 self.render_output_content_block(
                                                     entry_ix, content_ix, content, None, true,
-                                                    window, cx,
+                                                    true, window, cx,
                                                 )
                                             },
                                         )),
@@ -14696,8 +14812,30 @@ impl ThreadView {
                 .enumerate()
                 .filter(|(_, block)| block.visible_content(cx))
                 .map(|(block_ix, block)| {
+                    let image_context = block.image().map(|(image, dimensions)| {
+                        let key = InlineImageKey::Content {
+                            image_id: image.id,
+                            context_ix: block_ix,
+                        };
+                        let is_expanded = self.expanded_images.contains(&key);
+                        let can_expand = inline_image_layout(dimensions, is_expanded)
+                            .map_or(true, |layout| layout.can_expand);
+                        InlineImageContext {
+                            key,
+                            image: image.clone(),
+                            local_path: resolve_inline_image_path(block.image_uri(), None),
+                            can_expand,
+                        }
+                    });
                     let content = self.render_output_content_block(
-                        entry_ix, block_ix, block, None, false, window, cx,
+                        entry_ix,
+                        block_ix,
+                        block,
+                        None,
+                        false,
+                        image_context.is_none(),
+                        window,
+                        cx,
                     );
                     div()
                         .id(("message-content-block", block_ix))
@@ -14707,6 +14845,7 @@ impl ThreadView {
                         .child(self.render_message_context_menu(
                             entry_ix,
                             block.markdown().cloned(),
+                            image_context,
                             content,
                             cx,
                         ))
@@ -14783,7 +14922,13 @@ impl ThreadView {
                         this.toggle_thinking_block_expansion(key, window, cx);
                     }))
                     .map(|header| {
-                        self.render_message_context_menu(entry_ix, None, header.into_any(), cx)
+                        self.render_message_context_menu(
+                            entry_ix,
+                            None,
+                            None,
+                            header.into_any(),
+                            cx,
+                        )
                     }),
             )
             .when(is_open, |this| {
@@ -14824,6 +14969,7 @@ impl ThreadView {
         &self,
         entry_ix: usize,
         markdown: Option<Entity<Markdown>>,
+        image_context: Option<InlineImageContext>,
         message_body: AnyElement,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -14837,6 +14983,7 @@ impl ThreadView {
                 let entity = entity.clone();
                 let workspace = workspace.clone();
                 let markdown = markdown.clone();
+                let image_context = image_context.clone();
 
                 ContextMenu::build(window, cx, move |menu, _, cx| {
                     let this = entity.read(cx);
@@ -14949,6 +15096,15 @@ impl ThreadView {
                         });
 
                     menu.when_some(focus, |menu, focus| menu.context(focus))
+                        .when_some(image_context, |menu, image_context| {
+                            Self::add_inline_image_menu_items(
+                                menu,
+                                entity.clone(),
+                                image_context,
+                                cx,
+                            )
+                            .separator()
+                        })
                         .when_some(context_menu_link, |menu, url| {
                             menu.entry("Copy Link", None, move |_, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(url.to_string()));
@@ -18261,6 +18417,7 @@ impl ThreadView {
                 block.as_view(),
                 Some(tool_call),
                 card_layout,
+                true,
                 window,
                 cx,
             ),
@@ -18415,6 +18572,7 @@ impl ThreadView {
         content: acp_thread::ContentBlockView<'_>,
         tool_call: Option<&ToolCall>,
         card_layout: bool,
+        include_image_context_menu: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -18445,9 +18603,18 @@ impl ThreadView {
             }
         } else if let Some(resource_link) = content.resource_link() {
             self.render_resource_link(resource_link, cx)
-        } else if let Some((image, _)) = content.image() {
-            let location = tool_call.and_then(|tool_call| tool_call.locations.first().cloned());
-            self.render_image_output(entry_ix, image.clone(), location, card_layout, cx)
+        } else if let Some((image, dimensions)) = content.image() {
+            self.render_image_output(
+                entry_ix,
+                context_ix,
+                image.clone(),
+                dimensions,
+                content.image_uri().map(SharedString::new),
+                tool_call,
+                card_layout,
+                include_image_context_menu,
+                cx,
+            )
         } else {
             Empty.into_any_element()
         }
@@ -18684,19 +18851,356 @@ impl ThreadView {
         )
     }
 
+    fn toggle_inline_image_expansion(&mut self, key: InlineImageKey, cx: &mut Context<Self>) {
+        if !self.expanded_images.remove(&key) {
+            self.expanded_images.insert(key);
+        }
+        cx.notify();
+    }
+
+    fn copy_inline_image(&self, image: &gpui::Image, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_image(image));
+        self.show_local_command_toast("Image copied to clipboard.", cx);
+    }
+
+    fn copy_inline_image_path(&self, path: &Path, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            path.to_string_lossy().into_owned(),
+        ));
+        self.show_local_command_toast("Image path copied to clipboard.", cx);
+    }
+
+    fn open_inline_image_in_buffer(
+        &self,
+        image: Arc<gpui::Image>,
+        local_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.workspace.clone();
+        let project = self.project.clone();
+        let Some(fs) = self
+            .project
+            .upgrade()
+            .map(|project| project.read(cx).fs().clone())
+        else {
+            return;
+        };
+
+        window
+            .spawn(cx, async move |cx| {
+                let resolved_path = if let Some(path) = local_path
+                    && fs.is_file(&path).await
+                {
+                    path
+                } else {
+                    materialize_inline_image_temp_file(fs.as_ref(), image.as_ref()).await?
+                };
+
+                let project_path = project
+                    .read_with(cx, |project, cx| {
+                        project.find_project_path(&resolved_path, cx)
+                    })
+                    .ok()
+                    .flatten();
+
+                let open_task = workspace.update_in(cx, |workspace, window, cx| {
+                    if let Some(project_path) = project_path {
+                        workspace.open_path(project_path, None, true, window, cx)
+                    } else {
+                        workspace.open_abs_path(
+                            resolved_path,
+                            OpenOptions {
+                                focus: Some(true),
+                                ..Default::default()
+                            },
+                            window,
+                            cx,
+                        )
+                    }
+                })?;
+                open_task.await?;
+                anyhow::Ok(())
+            })
+            .detach_and_notify_err(self.workspace.clone(), window, cx);
+    }
+
+    fn add_inline_image_menu_items(
+        mut menu: ContextMenu,
+        entity: Entity<Self>,
+        image_context: InlineImageContext,
+        cx: &App,
+    ) -> ContextMenu {
+        let is_expanded = entity.read(cx).expanded_images.contains(&image_context.key);
+        if image_context.can_expand {
+            let expand_label = if is_expanded {
+                "Collapse Image"
+            } else {
+                "Expand Image"
+            };
+            let entity = entity.clone();
+            let key = image_context.key.clone();
+            menu = menu.entry(expand_label, None, move |_, cx| {
+                entity.update(cx, |this, cx| {
+                    this.toggle_inline_image_expansion(key.clone(), cx);
+                });
+            });
+        }
+
+        menu = menu
+            .entry("Open in Buffer", None, {
+                let entity = entity.clone();
+                let image = image_context.image.clone();
+                let local_path = image_context.local_path.clone();
+                move |window, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.open_inline_image_in_buffer(
+                            image.clone(),
+                            local_path.clone(),
+                            window,
+                            cx,
+                        );
+                    });
+                }
+            })
+            .entry("Copy Image", None, {
+                let entity = entity.clone();
+                let image = image_context.image.clone();
+                move |_, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.copy_inline_image(image.as_ref(), cx);
+                    });
+                }
+            });
+
+        if let Some(local_path) = image_context.local_path {
+            menu = menu.entry("Copy Image Path", None, move |_, cx| {
+                entity.update(cx, |this, cx| {
+                    this.copy_inline_image_path(&local_path, cx);
+                });
+            });
+        }
+
+        menu
+    }
+
     fn render_image_output(
         &self,
         entry_ix: usize,
+        context_ix: usize,
         image: Arc<gpui::Image>,
-        location: Option<ToolCallLocation>,
+        dimensions: Option<gpui::Size<u32>>,
+        image_uri: Option<SharedString>,
+        tool_call: Option<&ToolCall>,
         card_layout: bool,
+        include_context_menu: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let image_key = match tool_call {
+            Some(tool_call) => InlineImageKey::ToolCall {
+                tool_call_id: tool_call.id.clone(),
+                context_ix,
+            },
+            None => InlineImageKey::Content {
+                image_id: image.id,
+                context_ix,
+            },
+        };
+        let is_expanded = self.expanded_images.contains(&image_key);
+        let layout = inline_image_layout(dimensions, is_expanded);
+        let can_expand = layout.map_or(true, |layout| layout.can_expand);
+        let local_path = resolve_inline_image_path(
+            image_uri.as_deref(),
+            tool_call.and_then(|tool_call| tool_call.locations.first()),
+        );
+        let image_context = InlineImageContext {
+            key: image_key.clone(),
+            image: image.clone(),
+            local_path: local_path.clone(),
+            can_expand,
+        };
+
+        let entity = cx.entity();
+        let border_color = self.tool_card_border_color(cx);
+        let group_name = SharedString::from(format!(
+            "inline-image-{entry_ix}-{context_ix}-{:016x}",
+            image.id
+        ));
+        let frame_id = SharedString::from(format!("inline-image-frame-{entry_ix}-{context_ix}"));
+        let menu_id = SharedString::from(format!("inline-image-menu-{entry_ix}-{context_ix}"));
+        let expand_button_id =
+            SharedString::from(format!("inline-image-expand-{entry_ix}-{context_ix}"));
+        let open_button_id =
+            SharedString::from(format!("inline-image-open-{entry_ix}-{context_ix}"));
+        let copy_button_id =
+            SharedString::from(format!("inline-image-copy-{entry_ix}-{context_ix}"));
+
+        let build_frame = move |is_menu_active: bool, cx: &App| {
+            let hover_toolbar = h_flex()
+                .absolute()
+                .top_1p5()
+                .right_1p5()
+                .gap_0p5()
+                .p_0p5()
+                .rounded_sm()
+                .bg(cx
+                    .theme()
+                    .colors()
+                    .elevated_surface_background
+                    .opacity(0.92))
+                .border_1()
+                .border_color(cx.theme().colors().border)
+                .shadow_sm()
+                .visible_on_hover(group_name.clone())
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when(can_expand, |this| {
+                    let entity = entity.clone();
+                    let image_key = image_key.clone();
+                    this.child(
+                        IconButton::new(
+                            expand_button_id.clone(),
+                            if is_expanded {
+                                IconName::Minimize
+                            } else {
+                                IconName::Maximize
+                            },
+                        )
+                        .icon_size(IconSize::Small)
+                        .tooltip(Tooltip::text(if is_expanded {
+                            "Collapse Image"
+                        } else {
+                            "Expand Image"
+                        }))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            entity.update(cx, |this, cx| {
+                                this.toggle_inline_image_expansion(image_key.clone(), cx);
+                            });
+                        }),
+                    )
+                })
+                .child(
+                    IconButton::new(open_button_id.clone(), IconName::ArrowUpRight)
+                        .icon_size(IconSize::Small)
+                        .tooltip(Tooltip::text("Open in Buffer"))
+                        .on_click({
+                            let entity = entity.clone();
+                            let image = image.clone();
+                            let local_path = local_path.clone();
+                            move |_, window, cx| {
+                                cx.stop_propagation();
+                                entity.update(cx, |this, cx| {
+                                    this.open_inline_image_in_buffer(
+                                        image.clone(),
+                                        local_path.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                )
+                .child(
+                    IconButton::new(copy_button_id.clone(), IconName::Copy)
+                        .icon_size(IconSize::Small)
+                        .tooltip(Tooltip::text("Copy Image"))
+                        .on_click({
+                            let entity = entity.clone();
+                            let image = image.clone();
+                            move |_, _, cx| {
+                                cx.stop_propagation();
+                                entity.update(cx, |this, cx| {
+                                    this.copy_inline_image(image.as_ref(), cx);
+                                });
+                            }
+                        }),
+                );
+
+            div()
+                .id(frame_id.clone())
+                .debug_selector(|| "agent-output-image".into())
+                .group(group_name.clone())
+                .relative()
+                .w_full()
+                .rounded_sm()
+                .overflow_hidden()
+                .border_1()
+                .border_color(if is_menu_active {
+                    cx.theme().colors().border_focused
+                } else {
+                    border_color
+                })
+                .when(can_expand, |this| {
+                    let entity = entity.clone();
+                    let image_key = image_key.clone();
+                    this.cursor_pointer()
+                        .hover(|style| style.border_color(cx.theme().colors().border_focused))
+                        .on_click(move |_, _, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.toggle_inline_image_expansion(image_key.clone(), cx);
+                            });
+                        })
+                })
+                .map(|this| {
+                    if let Some(layout) = layout {
+                        this.child(
+                            div().w_full().aspect_ratio(layout.aspect_ratio).child(
+                                img(image.clone())
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                        )
+                    } else {
+                        this.child(
+                            img(image.clone())
+                                .map(|img| {
+                                    if is_expanded {
+                                        img.w_full().max_h(px(INLINE_IMAGE_EXPANDED_MAX_HEIGHT))
+                                    } else {
+                                        img.max_w_96().max_h_96()
+                                    }
+                                })
+                                .object_fit(ObjectFit::ScaleDown),
+                        )
+                    }
+                })
+                .child(hover_toolbar)
+        };
+
+        let image_container = div()
+            .w_full()
+            .map(|this| {
+                if let Some(layout) = layout {
+                    this.max_w(px(layout.max_width + 2.0))
+                } else if !is_expanded {
+                    this.max_w_96()
+                } else {
+                    this
+                }
+            })
+            .child(if include_context_menu {
+                let entity = cx.entity();
+                right_click_menu(menu_id)
+                    .trigger(move |is_menu_active, _, cx| build_frame(is_menu_active, cx))
+                    .menu(move |window, cx| {
+                        let focus = window.focused(cx);
+                        let entity = entity.clone();
+                        let image_context = image_context.clone();
+                        ContextMenu::build(window, cx, move |menu, _, cx| {
+                            let menu = menu.when_some(focus, |menu, focus| menu.context(focus));
+                            Self::add_inline_image_menu_items(menu, entity, image_context, cx)
+                        })
+                    })
+                    .into_any_element()
+            } else {
+                build_frame(false, cx).into_any_element()
+            });
+
         v_flex()
-            .debug_selector(|| "agent-output-image".into())
+            .w_full()
             .gap_2()
             .map(|this| {
-                if card_layout {
+                if card_layout || tool_call.is_none() {
                     this
                 } else {
                     this.ml(rems(0.4))
@@ -18705,23 +19209,7 @@ impl ThreadView {
                         .border_color(self.tool_card_border_color(cx))
                 }
             })
-            .when_some(location, |this, _loc| {
-                this.child(
-                    h_flex().w_full().justify_end().child(
-                        Button::new(("go-to-file", entry_ix), "Go to File")
-                            .label_size(LabelSize::Small)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_tool_call_location(entry_ix, 0, window, cx);
-                            })),
-                    ),
-                )
-            })
-            .child(
-                img(image)
-                    .max_w_96()
-                    .max_h_96()
-                    .object_fit(ObjectFit::ScaleDown),
-            )
+            .child(image_container)
             .into_any_element()
     }
 

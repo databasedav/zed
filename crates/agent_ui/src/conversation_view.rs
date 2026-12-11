@@ -14695,6 +14695,317 @@ pub(crate) mod tests {
         );
     }
 
+    fn wide_png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let rgba = image::RgbaImage::from_pixel(width, height, image::Rgba([48, 128, 220, 255]));
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("test PNG should encode");
+        bytes
+    }
+
+    #[test]
+    fn test_inline_image_layout_and_path_resolution() {
+        let wide_collapsed =
+            super::thread_view::inline_image_layout(Some(gpui::size(3072, 1024)), false)
+                .expect("wide layout");
+        assert!(wide_collapsed.can_expand);
+        assert!((wide_collapsed.aspect_ratio - 3.0).abs() < 1e-4);
+        assert!((wide_collapsed.max_width - 384.0).abs() < 1e-4);
+
+        let wide_expanded =
+            super::thread_view::inline_image_layout(Some(gpui::size(3072, 1024)), true)
+                .expect("wide expanded layout");
+        assert!(wide_expanded.can_expand);
+        assert!((wide_expanded.max_width - 2880.0).abs() < 1e-4);
+
+        let tall_collapsed =
+            super::thread_view::inline_image_layout(Some(gpui::size(600, 1800)), false)
+                .expect("tall layout");
+        assert!(tall_collapsed.can_expand);
+        assert!((tall_collapsed.max_width - 128.0).abs() < 1e-4);
+
+        let tall_expanded =
+            super::thread_view::inline_image_layout(Some(gpui::size(600, 1800)), true)
+                .expect("tall expanded layout");
+        assert!((tall_expanded.max_width - 320.0).abs() < 1e-4);
+
+        let small = super::thread_view::inline_image_layout(Some(gpui::size(120, 80)), false)
+            .expect("small layout");
+        assert!(!small.can_expand);
+        assert!((small.max_width - 120.0).abs() < 1e-4);
+
+        assert_eq!(
+            super::thread_view::inline_image_layout(Some(gpui::size(0, 100)), false),
+            None,
+        );
+
+        let fallback = acp_thread::ToolCallLocation {
+            path: PathBuf::from("/fallback/image.png"),
+            line: None,
+            meta: None,
+        };
+        assert_eq!(
+            super::thread_view::resolve_inline_image_path(
+                Some("file:///tmp/my%20image.png"),
+                Some(&fallback),
+            ),
+            Some(PathBuf::from("/tmp/my image.png")),
+        );
+        assert_eq!(
+            super::thread_view::resolve_inline_image_path(
+                Some("/raw/path/image.png"),
+                Some(&fallback),
+            ),
+            Some(PathBuf::from("/raw/path/image.png")),
+        );
+        assert_eq!(
+            super::thread_view::resolve_inline_image_path(
+                Some("https://example.com/image.png"),
+                Some(&fallback),
+            ),
+            Some(PathBuf::from("/fallback/image.png")),
+        );
+        assert_eq!(
+            super::thread_view::resolve_inline_image_path(None, None),
+            None,
+        );
+    }
+
+    #[gpui::test]
+    async fn test_tool_call_inline_image_expand_copy_and_open_in_buffer(cx: &mut TestAppContext) {
+        use base64::Engine as _;
+
+        init_test(cx);
+        cx.update(image_viewer::init);
+
+        let png_bytes = wide_png_bytes(900, 300);
+        let encoded = base64::prelude::BASE64_STANDARD.encode(&png_bytes);
+        let tool_call_id = acp_v2::ToolCallId::new("read-image-tool");
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(
+            acp_v1::ToolCall::new(
+                acp_v1::ToolCallId::new(tool_call_id.0.clone()),
+                "Read render.png",
+            )
+            .kind(acp_v1::ToolKind::Read)
+            .status(acp_v1::ToolCallStatus::Completed)
+            .locations(vec![acp_v1::ToolCallLocation::new("/project/render.png")])
+            .content(vec![acp_v1::ToolCallContent::Content(
+                acp_v1::Content::new(acp_v1::ContentBlock::Image(
+                    acp_v1::ImageContent::new(encoded, "image/png")
+                        .uri("file:///project/render.png"),
+                )),
+            )]),
+        )]);
+
+        let (conversation_view, cx) =
+            setup_full_size_conversation_and_send(connection, "Inspect render", cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        let project = thread_view
+            .read_with(cx, |view, _| view.project.upgrade())
+            .expect("project should exist");
+        let fs = project.read_with(cx, |project, _| project.fs().clone());
+        fs.create_dir(Path::new("/project")).await.unwrap();
+        let mut cursor = futures::io::Cursor::new(png_bytes.as_slice());
+        let reader = std::pin::Pin::new(&mut cursor);
+        fs.create_file_with(Path::new("/project/render.png"), reader)
+            .await
+            .unwrap();
+
+        thread_view.update(cx, |view, cx| {
+            view.entry_view_state.update(cx, |state, _cx| {
+                state.expand_tool_call(tool_call_id);
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let collapsed_bounds = cx
+            .debug_bounds("agent-output-image")
+            .expect("expanded tool call image should render");
+        assert!(
+            collapsed_bounds.size.width >= px(380.) && collapsed_bounds.size.width <= px(390.),
+            "collapsed wide image should respect 384px max width, got {collapsed_bounds:?}",
+        );
+        assert!(
+            collapsed_bounds.size.height >= px(120.) && collapsed_bounds.size.height <= px(140.),
+            "collapsed 3:1 image should not leave square dead space, got {collapsed_bounds:?}",
+        );
+
+        cx.simulate_click(collapsed_bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        let expanded_bounds = cx
+            .debug_bounds("agent-output-image")
+            .expect("expanded image should stay rendered");
+        assert!(
+            expanded_bounds.size.width > collapsed_bounds.size.width + px(100.),
+            "clicking inline image should expand it beyond compact width: collapsed={collapsed_bounds:?}, expanded={expanded_bounds:?}",
+        );
+        let expanded_ratio =
+            f32::from(expanded_bounds.size.width) / f32::from(expanded_bounds.size.height);
+        assert!(
+            (expanded_ratio - 3.0).abs() < 0.25,
+            "expanded 3:1 image should preserve aspect ratio, got ratio={expanded_ratio} ({expanded_bounds:?})",
+        );
+
+        let right_click_image = |cx: &mut VisualTestContext, bounds: gpui::Bounds<Pixels>| {
+            cx.simulate_mouse_down(
+                bounds.center(),
+                gpui::MouseButton::Right,
+                gpui::Modifiers::default(),
+            );
+            cx.simulate_mouse_up(
+                bounds.center(),
+                gpui::MouseButton::Right,
+                gpui::Modifiers::default(),
+            );
+        };
+
+        right_click_image(cx, expanded_bounds);
+        assert!(cx.debug_bounds("MENU_ITEM-Collapse Image").is_some());
+        assert!(cx.debug_bounds("MENU_ITEM-Open in Buffer").is_some());
+        assert!(cx.debug_bounds("MENU_ITEM-Copy Image Path").is_some());
+        let copy_image = cx
+            .debug_bounds("MENU_ITEM-Copy Image")
+            .expect("Copy Image menu entry");
+        cx.simulate_click(copy_image.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let copied_image = cx
+            .update(|_, cx| {
+                cx.read_from_clipboard().and_then(|item| {
+                    item.entries().iter().find_map(|entry| match entry {
+                        gpui::ClipboardEntry::Image(image) => Some(image.bytes.clone()),
+                        _ => None,
+                    })
+                })
+            })
+            .expect("clipboard should contain copied image");
+        assert_eq!(copied_image, png_bytes);
+
+        right_click_image(cx, expanded_bounds);
+        let copy_path = cx
+            .debug_bounds("MENU_ITEM-Copy Image Path")
+            .expect("Copy Image Path menu entry");
+        cx.simulate_click(copy_path.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("/project/render.png".to_string()),
+        );
+
+        right_click_image(cx, expanded_bounds);
+        let collapse_item = cx
+            .debug_bounds("MENU_ITEM-Collapse Image")
+            .expect("Collapse Image menu entry");
+        cx.simulate_click(collapse_item.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let recollapsed_bounds = cx
+            .debug_bounds("agent-output-image")
+            .expect("image should remain rendered after collapse");
+        assert!(
+            recollapsed_bounds.size.width <= px(390.),
+            "Collapse Image should restore compact width, got {recollapsed_bounds:?}",
+        );
+
+        right_click_image(cx, recollapsed_bounds);
+        let open_item = cx
+            .debug_bounds("MENU_ITEM-Open in Buffer")
+            .expect("Open in Buffer menu entry");
+        cx.simulate_click(open_item.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        let workspace = conversation_view
+            .read_with(cx, |view, _| view.workspace.upgrade())
+            .expect("workspace should exist");
+        let opened_image_view = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item(cx)
+                .and_then(|item| item.downcast::<image_viewer::ImageView>())
+        });
+        assert!(
+            opened_image_view.is_some(),
+            "Open in Buffer should open an ImageView tab for the local image file",
+        );
+    }
+
+    #[gpui::test]
+    async fn test_assistant_inline_image_without_uri_opens_in_buffer_and_keeps_message_menu(
+        cx: &mut TestAppContext,
+    ) {
+        use base64::Engine as _;
+
+        init_test(cx);
+        cx.update(image_viewer::init);
+
+        let png_bytes = wide_png_bytes(900, 300);
+        let encoded = base64::prelude::BASE64_STANDARD.encode(&png_bytes);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new(acp_v1::ContentBlock::Image(acp_v1::ImageContent::new(
+                encoded,
+                "image/png",
+            ))),
+        )]);
+
+        let (conversation_view, cx) =
+            setup_full_size_conversation_and_send(connection, "Show generated image", cx).await;
+
+        let image_bounds = cx
+            .debug_bounds("agent-output-image")
+            .expect("assistant image should render");
+        assert!(
+            image_bounds.size.height >= px(120.) && image_bounds.size.height <= px(140.),
+            "assistant 3:1 image should use aspect-preserving compact bounds, got {image_bounds:?}",
+        );
+
+        cx.simulate_mouse_down(
+            image_bounds.center(),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            image_bounds.center(),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::default(),
+        );
+
+        assert!(cx.debug_bounds("MENU_ITEM-Expand Image").is_some());
+        assert!(cx.debug_bounds("MENU_ITEM-Copy Image").is_some());
+        assert!(
+            cx.debug_bounds("MENU_ITEM-Copy Image Path").is_none(),
+            "URI-less image should not show Copy Image Path",
+        );
+        assert!(
+            cx.debug_bounds("MENU_ITEM-Copy This Agent Response")
+                .is_some(),
+            "assistant image context menu should preserve message-level actions",
+        );
+
+        let open_item = cx
+            .debug_bounds("MENU_ITEM-Open in Buffer")
+            .expect("Open in Buffer menu entry");
+        cx.simulate_click(open_item.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        let workspace = conversation_view
+            .read_with(cx, |view, _| view.workspace.upgrade())
+            .expect("workspace should exist");
+        let opened_image_view = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item(cx)
+                .and_then(|item| item.downcast::<image_viewer::ImageView>())
+        });
+        assert!(
+            opened_image_view.is_some(),
+            "Open in Buffer should materialize a temp file and open an ImageView tab",
+        );
+    }
+
     #[gpui::test]
     async fn test_mixed_assistant_content_search_and_copy_preserve_order(cx: &mut TestAppContext) {
         init_test(cx);

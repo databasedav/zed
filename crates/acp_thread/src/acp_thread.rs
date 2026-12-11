@@ -2974,11 +2974,19 @@ impl MessageContent {
             return Some(previous.clone());
         }
         match (previous, source) {
-            (RenderBlock::Image { .. }, _)
-                if Self::image_data(previous_source?) == Self::image_data(source)
-                    && Self::image_data(source).is_some() =>
+            (
+                RenderBlock::Image {
+                    image, dimensions, ..
+                },
+                _,
+            ) if Self::image_data(previous_source?) == Self::image_data(source)
+                && Self::image_data(source).is_some() =>
             {
-                Some(previous.clone())
+                Some(RenderBlock::Image {
+                    image: image.clone(),
+                    dimensions: *dimensions,
+                    uri: ContentBlock::image_uri_from_source(source).map(SharedString::new),
+                })
             }
             (
                 RenderBlock::EmbeddedResource {
@@ -3060,6 +3068,7 @@ enum RenderBlock {
     Image {
         image: Arc<gpui::Image>,
         dimensions: Option<gpui::Size<u32>>,
+        uri: Option<SharedString>,
     },
     Unsupported {
         markdown: Entity<Markdown>,
@@ -3143,7 +3152,14 @@ impl ContentBlock {
                 true
             }
             (Some(acp_v2::ContentBlock::Image(old)), acp_v2::ContentBlock::Image(new)) => {
-                old.data == new.data && old.mime_type == new.mime_type
+                if old.data == new.data && old.mime_type == new.mime_type {
+                    if let RenderBlock::Image { uri, .. } = &mut self.render {
+                        *uri = Self::image_uri_from_source(&block).map(SharedString::new);
+                    }
+                    true
+                } else {
+                    false
+                }
             }
             (Some(acp_v2::ContentBlock::Resource(old)), acp_v2::ContentBlock::Resource(new)) => {
                 match (&old.resource, &new.resource) {
@@ -3168,7 +3184,16 @@ impl ContentBlock {
                     (
                         acp_v2::EmbeddedResourceResource::BlobResourceContents(old),
                         acp_v2::EmbeddedResourceResource::BlobResourceContents(new),
-                    ) => old.blob == new.blob && old.mime_type == new.mime_type,
+                    ) => {
+                        if old.blob == new.blob && old.mime_type == new.mime_type {
+                            if let RenderBlock::Image { uri, .. } = &mut self.render {
+                                *uri = Self::image_uri_from_source(&block).map(SharedString::new);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     _ => false,
                 }
             }
@@ -3191,7 +3216,12 @@ impl ContentBlock {
         match block {
             acp_v2::ContentBlock::Resource(resource) => {
                 if let Some((image, dimensions)) = Self::decode_embedded_resource_image(resource) {
-                    return RenderBlock::Image { image, dimensions };
+                    let uri = Self::image_uri_from_source(block).map(SharedString::new);
+                    return RenderBlock::Image {
+                        image,
+                        dimensions,
+                        uri,
+                    };
                 }
                 if matches!(
                     &resource.resource,
@@ -3207,7 +3237,12 @@ impl ContentBlock {
             }
             acp_v2::ContentBlock::Image(image) => {
                 if let Some((image, dimensions)) = Self::decode_image(image) {
-                    RenderBlock::Image { image, dimensions }
+                    let uri = Self::image_uri_from_source(block).map(SharedString::new);
+                    RenderBlock::Image {
+                        image,
+                        dimensions,
+                        uri,
+                    }
                 } else {
                     RenderBlock::Unsupported {
                         markdown: Self::create_markdown(
@@ -3259,6 +3294,21 @@ impl ContentBlock {
         };
         update_markdown_in_place(markdown, &text_content.text, cx);
         true
+    }
+
+    fn image_uri_from_source(block: &acp_v2::ContentBlock) -> Option<&str> {
+        match block {
+            acp_v2::ContentBlock::Image(image) => {
+                image.uri.as_deref().filter(|uri| !uri.is_empty())
+            }
+            acp_v2::ContentBlock::Resource(resource) => match &resource.resource {
+                acp_v2::EmbeddedResourceResource::BlobResourceContents(blob) => {
+                    (!blob.uri.is_empty()).then_some(blob.uri.as_str())
+                }
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     fn decode_image(
@@ -3417,6 +3467,10 @@ impl ContentBlock {
 
     pub fn image(&self) -> Option<(&Arc<gpui::Image>, Option<gpui::Size<u32>>)> {
         self.as_view().image()
+    }
+
+    pub fn image_uri(&self) -> Option<&str> {
+        self.as_view().image_uri()
     }
 
     fn resource_link_md(uri: &str, path_style: PathStyle) -> String {
@@ -3590,7 +3644,16 @@ impl<'a> ContentBlockView<'a> {
 
     pub fn image(&self) -> Option<(&'a Arc<gpui::Image>, Option<gpui::Size<u32>>)> {
         match &self.render {
-            RenderBlock::Image { image, dimensions } => Some((image, *dimensions)),
+            RenderBlock::Image {
+                image, dimensions, ..
+            } => Some((image, *dimensions)),
+            _ => None,
+        }
+    }
+
+    pub fn image_uri(&self) -> Option<&'a str> {
+        match &self.render {
+            RenderBlock::Image { uri, .. } => uri.as_deref(),
             _ => None,
         }
     }
@@ -3964,6 +4027,13 @@ impl ToolCallContent {
     pub fn image(&self) -> Option<(&Arc<gpui::Image>, Option<gpui::Size<u32>>)> {
         match self {
             Self::ContentBlock { block, .. } => block.image(),
+            _ => None,
+        }
+    }
+
+    pub fn image_uri(&self) -> Option<&str> {
+        match self {
+            Self::ContentBlock { block, .. } => block.image_uri(),
             _ => None,
         }
     }
@@ -13162,6 +13232,66 @@ mod tests {
                 source.meta.as_ref().and_then(|meta| meta.get("revision")),
                 Some(&serde_json::json!(2))
             );
+        });
+    }
+
+    #[gpui::test]
+    fn test_image_block_preserves_and_updates_uri_without_redecoding(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let languages = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+            let acp_v2::ContentBlock::Image(image) = message_test_image() else {
+                panic!("image");
+            };
+
+            let mut tool_content = ToolCallContent::from_prepared(
+                PreparedToolCallContent::ContentBlock(acp_v2::Content::new(
+                    acp_v2::ContentBlock::Image(
+                        image
+                            .clone()
+                            .uri("file:///tmp/first-preview.png".to_string()),
+                    ),
+                )),
+                &languages,
+                cx,
+            );
+            let original = tool_content.image().expect("image").0.clone();
+            assert_eq!(
+                tool_content.image_uri(),
+                Some("file:///tmp/first-preview.png")
+            );
+
+            tool_content.update_from_prepared(
+                PreparedToolCallContent::ContentBlock(acp_v2::Content::new(
+                    acp_v2::ContentBlock::Image(
+                        image
+                            .clone()
+                            .uri("file:///tmp/second-preview.png".to_string()),
+                    ),
+                )),
+                &languages,
+                cx,
+            );
+            assert!(Arc::ptr_eq(
+                &original,
+                tool_content.image().expect("image").0
+            ));
+            assert_eq!(
+                tool_content.image_uri(),
+                Some("file:///tmp/second-preview.png")
+            );
+
+            let blob_block = ContentBlock::new_output(
+                acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource::new(
+                    acp_v2::EmbeddedResourceResource::BlobResourceContents(
+                        acp_v2::BlobResourceContents::new(image.data, "file:///tmp/embedded.png")
+                            .mime_type(acp_v2::MediaType::new("image/png")),
+                    ),
+                )),
+                &languages,
+                cx,
+            );
+            assert_eq!(blob_block.image_uri(), Some("file:///tmp/embedded.png"));
         });
     }
 
