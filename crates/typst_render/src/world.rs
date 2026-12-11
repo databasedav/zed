@@ -47,8 +47,32 @@ pub fn user_typst_preamble() -> Option<SharedString> {
     USER_TYPST_PREAMBLE.read().clone()
 }
 
+static COMPAT_MATH_IDENTIFIERS: LazyLock<collections::HashSet<&'static str>> =
+    LazyLock::new(|| {
+        let mut names = collections::HashSet::default();
+        for line in MATH_SYMBOL_COMPAT_PREAMBLE.lines() {
+            let Some(rest) = line.strip_prefix("#let ") else {
+                continue;
+            };
+            let end = rest
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'-' || *byte == b'_')
+                .count();
+            if end > 0 {
+                names.insert(&rest[..end]);
+            }
+        }
+        names
+    });
+
 pub fn is_library_math_symbol(word: &str) -> bool {
     SHARED_LIBRARY.math.scope().get(word).is_some()
+}
+
+pub(crate) fn is_defined_math_identifier(word: &str) -> bool {
+    SHARED_LIBRARY.math.scope().get(word).is_some()
+        || SHARED_LIBRARY.global.scope().get(word).is_some()
+        || COMPAT_MATH_IDENTIFIERS.contains(word)
 }
 
 struct GlobalTypstFontCatalog(Arc<TypstFontCatalog>);
@@ -352,7 +376,7 @@ impl Default for TypstRenderStyle {
     }
 }
 
-const MATH_SYMBOL_COMPAT_PREAMBLE: &str = "\
+pub(crate) const MATH_SYMBOL_COMPAT_PREAMBLE: &str = "\
 #let rightarrow = sym.arrow.r\n\
 #let leftarrow = sym.arrow.l\n\
 #let leftrightarrow = sym.arrow.l.r\n\
@@ -368,7 +392,119 @@ const MATH_SYMBOL_COMPAT_PREAMBLE: &str = "\
 #let mp = sym.minus.plus\n\
 #let infty = sym.infinity\n\
 #let cdot = sym.dot.op\n\
-#let propto = sym.prop\n";
+#let propto = sym.prop\n\
+#let textmath(it) = it\n\
+#let textmd(it) = it\n\
+#let textnormal(it) = it\n\
+#let textbf(it) = math.bold(it)\n\
+#let textit(it) = math.italic(it)\n\
+#let textrm(it) = math.upright(it)\n\
+#let textup(it) = math.upright(it)\n\
+#let textsf(it) = math.sans(it)\n\
+#let texttt(it) = math.mono(it)\n\
+#let mitexmathbf(it) = math.bold(math.upright(it))\n\
+#let mitexbold(it) = math.bold(math.upright(it))\n\
+#let mitexupright(it) = math.upright(it)\n\
+#let mitexitalic(it) = math.italic(it)\n\
+#let mitexsans(it) = math.sans(it)\n\
+#let mitexfrak(it) = math.frak(it)\n\
+#let mitexmono(it) = math.mono(it)\n\
+#let mitexcal(it) = math.cal(it)\n\
+#let mitexdisplay(it) = math.display(it)\n\
+#let mitexinline(it) = math.inline(it)\n\
+#let mitexscript(it) = math.script(it)\n\
+#let mitexsscript(it) = math.sscript(it)\n\
+#let mitexsqrt(..args) = { if args.pos().len() == 1 { math.sqrt(args.pos().at(0)) } else if args.pos().len() == 2 { let idx = args.pos().at(0); let cleaned = if type(idx) == content and idx.has(\"children\") { idx.children.filter(it => it != [\\[] and it != [\\]]).sum(default: []) } else { idx }; math.root(cleaned, args.pos().at(1)) } else { math.sqrt(args.pos().join()) } }\n\
+#let mitexoverbrace(it) = math.limits(math.overbrace(it))\n\
+#let mitexunderbrace(it) = math.limits(math.underbrace(it))\n\
+#let mitexoverbracket(it) = math.limits(math.overbracket(it))\n\
+#let mitexunderbracket(it) = math.limits(math.underbracket(it))\n\
+#let mitexnot(it) = math.cancel(angle: 20deg, it)\n\
+#let mitexset(it) = $\\{#it\\}$\n\
+#let operatorname(it) = math.op(math.upright(it))\n\
+#let operatornamewithlimits(it) = math.op(math.upright(it), limits: true)\n\
+#let substack(it) = it\n\
+#let overset(sup, base) = $limits(#base)^(#sup)$\n\
+#let underset(sub, base) = $limits(#base)_(#sub)$\n\
+#let stackrel(sup, base) = $limits(#base)^(#sup)$\n\
+#let dfrac(num, den) = math.display(math.frac(num, den))\n\
+#let cfrac(num, den) = math.display(math.frac(num, den))\n\
+#let tfrac(num, den) = math.inline(math.frac(num, den))\n\
+#let dbinom(n, k) = math.display(math.binom(n, k))\n\
+#let tbinom(n, k) = math.inline(math.binom(n, k))\n\
+#let boxed(it) = box(stroke: 0.5pt, inset: 4pt, $#it$)\n\
+#let fbox(it) = box(stroke: 0.5pt, inset: 2pt, $#it$)\n\
+#let hbox(it) = it\n\
+#let lvert = math.class(\"opening\", \"|\")\n\
+#let rvert = math.class(\"closing\", \"|\")\n\
+#let lVert = math.class(\"opening\", math.bar.v.double)\n\
+#let rVert = math.class(\"closing\", math.bar.v.double)\n\
+#let big(it) = math.lr(size: 1.2em, it)\n\
+#let Big(it) = math.lr(size: 1.8em, it)\n\
+#let bigg(it) = math.lr(size: 2.4em, it)\n\
+#let Bigg(it) = math.lr(size: 3.0em, it)\n\
+#let middle(it) = math.mid(it)\n\
+#let negthinspace = h(-(3/18) * 1em)\n\
+#let negthinmedspace = h(-(3/18) * 1em)\n\
+#let negmedspace = h(-(4/18) * 1em)\n\
+#let negthickspace = h(-(5/18) * 1em)\n\
+#let enspace = h(0.5em)\n\
+#let phantom(it) = hide(it)\n\
+#let hphantom(it) = box(height: 0pt, hide(it))\n\
+#let vphantom(it) = box(width: 0pt, hide(it))\n\
+#let smash(it) = box(height: 0pt, align(bottom, $#it$))\n\
+#let xcancel(it) = math.cancel(it)\n\
+#let bcancel(it) = math.cancel(inverted: true, it)\n\
+#let sout(it) = math.cancel(angle: 90deg, it)\n\
+#let mathbin(it) = math.class(\"binary\", it)\n\
+#let mathclose(it) = math.class(\"closing\", it)\n\
+#let mathinner(it) = math.class(\"fence\", it)\n\
+#let mathop(it) = math.class(\"unary\", it)\n\
+#let mathopen(it) = math.class(\"opening\", it)\n\
+#let mathord(it) = math.class(\"normal\", it)\n\
+#let mathpunct(it) = math.class(\"punctuation\", it)\n\
+#let mathrel(it) = math.class(\"relation\", it)\n\
+#let bra(it) = $chevron.l #it |$\n\
+#let Bra(it) = $lr(chevron.l #it |)$\n\
+#let ket(it) = $| #it chevron.r$\n\
+#let Ket(it) = $lr(| #it chevron.r)$\n\
+#let braket(it) = $chevron.l #it chevron.r$\n\
+#let Braket(it) = $lr(chevron.l #it chevron.r)$\n\
+#let pmod(it) = $quad (mod thick #it)$\n\
+#let pod(it) = $quad (#it)$\n\
+#let atop(a, b) = $mat(delim: #none, #a; #b)$\n\
+#let underbar(it) = math.underline(it)\n\
+#let mathring(it) = math.circle(it)\n\
+#let mathclap(it) = box(width: 0pt, $#it$)\n\
+#let smallint = $inline(integral)$\n\
+#let thickapprox = $bold(approx)$\n\
+#let thicksim = $bold(tilde)$\n\
+#let varDelta = $italic(Delta)$\n\
+#let varGamma = $italic(Gamma)$\n\
+#let varLambda = $italic(Lambda)$\n\
+#let varOmega = $italic(Omega)$\n\
+#let varPhi = $italic(Phi)$\n\
+#let varPi = $italic(Pi)$\n\
+#let varPsi = $italic(Psi)$\n\
+#let varSigma = $italic(Sigma)$\n\
+#let varTheta = $italic(Theta)$\n\
+#let varUpsilon = $italic(Upsilon)$\n\
+#let varXi = $italic(Xi)$\n\
+#let matrix = math.mat.with(delim: none)\n\
+#let pmatrix = math.mat.with(delim: \"(\")\n\
+#let bmatrix = math.mat.with(delim: \"[\")\n\
+#let Bmatrix = math.mat.with(delim: \"{\")\n\
+#let vmatrix = math.mat.with(delim: \"|\")\n\
+#let Vmatrix = math.mat.with(delim: \"‖\")\n\
+#let smallmatrix(..args) = math.inline(math.mat(delim: none, ..args))\n\
+#let aligned(..args) = if args.pos().len() > 0 { args.pos().join() } else { math.zws }\n\
+#let alignedat(arg0: none, ..args) = if args.pos().len() > 0 { args.pos().join() } else { math.zws }\n\
+#let rcases = math.cases.with(reverse: true)\n\
+#let mitexarray(arg0: none, ..args) = math.mat(delim: none, ..args)\n\
+#let colortext(..args) = if args.pos().len() > 0 { args.pos().last() } else { [] }\n\
+#let mitexcolor(..args) = if args.pos().len() > 1 { args.pos().slice(1).join() } else { [] }\n\
+#let mitexlabel(..args) = []\n\
+#let mitexcomment(..args) = []\n";
 
 impl TypstRenderStyle {
     pub fn build_builtin_preamble(&self) -> String {

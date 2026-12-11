@@ -874,6 +874,10 @@ $$ \\min_{Z(u, v)} \\sum_{(u, v) \\in \\text{fg_mask}} || \\nabla Z(u, v) - n(u,
             !rendered_8535.contains("`Z(u, v)`"),
             "expected `Z(u, v)` to render as inline code rather than literal backticks, got {rendered_8535:?}"
         );
+        assert!(
+            !rendered_8535.contains("\\sum") && !rendered_8535.contains("\\text"),
+            "expected STEP 8535 LaTeX equation to render via mitex shims rather than quoted fallback, got {rendered_8535:?}"
+        );
 
         // 2) Screenshot #2 (`STEP 8551`): Truncated orphan backticks must never invert
         //    inline code vs prose or leak across paragraph breaks.
@@ -948,6 +952,259 @@ sessionId=1612716183908852358` (`match_fnv=True`)
         assert!(
             !rendered_8563.contains("**Source 2") && !rendered_8563.contains("`part_surfel`"),
             "expected rich Typst rendering instead of plain-text fallback on STEP 8563, got {rendered_8563:?}"
+        );
+    }
+
+    #[test]
+    fn renders_verbatim_subagent_architect_ruling_without_math_or_paragraph_fallback() {
+        let catalog = TypstFontCatalog::base();
+        let style = TypstRenderStyle {
+            page_width_pt: Some(680.0),
+            ..TypstRenderStyle::default()
+        };
+
+        let source = r#"= Post-Fail Chief Architect Ruling — `stage3` (`UPSTREAM_DATA_DOMAIN_FIX`)
+
+== 1. Exact Mathematical Diagnosis of the `gsplat_360` vs `profile_90deg_iou` Scissors
+
+Cross-checking the 7-arm factor-isolation ablation, the exported camera telemetry, the `180°` `MHR` silhouette overlays (#link("file:///tmp/holdout_28287_mhr_gate_audit.png")[holdout_28287_mhr_gate_audit.png], #link("file:///tmp/man5050_mhr_gate_audit.png")[man5050_mhr_gate_audit.png]), all 12 `1:1` `S3 Delit` renders, and live code in #link("file:///tmp/stage3_humanorbit_360.py")[stage3_humanorbit_360.py] resolves every number cleanly:
+
+1. *Falsification of naive `R_aim` blame:* Comparing `F0` vs `F1` and `F3` vs `F6` proves `R_aim` in `smooth_close_vggt_orbit_init` (#link("file:///tmp/stage3_humanorbit_360.py#L1755-L1774")[stage3_humanorbit_360.py:1755-1774]) *improves* both `gsplat_360` ($+1.04$ to $+1.72\text{ dB}$) and `profile_90deg_iou` ($+0.022$ to $+0.058$; without `R_aim`, `man5050` `pos90_iou` collapses to $0.7574$ because linear loop-gap subtraction shifts late-orbit camera centers by up to $92.2\text{ mm}$ without updating `r_v`). Keep `R_aim` enabled.
+
+2. *Root Cause A — `326–498 mm` pre-BA front-to-back camera-distance eccentricity under constant `K_ho`:*
+   In #link("file:///tmp/stage3_humanorbit_360.py#L1724-L1750")[stage3_humanorbit_360.py:1724-1750], after `c_scaled = hc + (c_v - hc) * (fx_med / fxs[vi])`, the 5-tap local filter `r_sm` attenuates the $k = 1$ first circular harmonic $r(\theta) = R_0 + a_1 \cos\theta + b_1 \sin\theta$ on a 40-view ring ($\Delta\theta = 9^\circ$) by only $1 - (0.5 + 0.5\cos 9^\circ)^2 = 1.2\%$. Because $\langle (c - \text{hc}) \cdot u_{\text{front}} \rangle = a_1 / 2$, the measured `mean(cs[1:] - hc)` values prove massive VGGT rear-hair radial drift:
+   - `man5050`: `Front` $= -124.6\text{ mm} => a_1 = -249.2\text{ mm} => r(180^\circ) - r(0^\circ) = +498.4\text{ mm}$ (`gsplat_360 = 24.015 dB`, `worst_vi = 21` at $+180^\circ$).
+   - `holdout_28287`: `Front` $= -81.5\text{ mm} => a_1 = -163.0\text{ mm} => r(180^\circ) - r(0^\circ) = +326.0\text{ mm}$ (`gsplat_360 = 23.419 dB`, `worst_vi = 19` at $+162^\circ$).
+   - `holdout_4859`: `Front` $= -46.4\text{ mm} => +185.6\text{ mm}$ (`gsplat_360 = 25.742 dB`, down $-1.48\text{ dB}$ vs A7c).
+   - `mixkit`: `Front` $= -15.6\text{ mm} => +62.4\text{ mm}$ (`gsplat_360 = 25.584 dB`, `profile_90deg_iou = 0.9816`).
+   In Row 1 Column 4 (`f42`, $180^\circ$) of both #link("file:///tmp/holdout_28287_mhr_gate_audit.png")[holdout_28287_mhr_gate_audit.png] and #link("file:///tmp/man5050_mhr_gate_audit.png")[man5050_mhr_gate_audit.png], that $+326$ to $+498\text{ mm}$ rear camera distance under constant `fx_ho` visibly shrinks `MHR`'s cyan skull and ear contours to $approx 72\text{–}80\%$ of the real $180^\circ$ head width and skews `atan2(c_v - hc)` on `man5050` so `f64` ($-72^\circ$ nominal frame) evaluates as $-86^\circ$ (`pos90_iou = 0.8756` vs `neg90_iou = 0.9299`).
+
+3. *Root Cause B — Uncoupled `(dc_rest, rv_rest)` BA gauge projection (#link("file:///tmp/stage3_humanorbit_360.py#L2406-L2428")[stage3_humanorbit_360.py:2406-2428]):*
+   Comparing `F4` vs `F5` ($-3.40$ to $-3.50\text{ dB}$) and `F2` vs `F0` ($-2.03$ to $-2.18\text{ dB}$) proves $90\text{–}96\%$ of the `gsplat_360` loss comes from zeroing `mean(dc_rest)` while decoupling `dc_rest` from optical-axis re-aiming. Under linearized pinhole projection around `hc`:
+   $ delta theta_("hc", i) = "rv"_(perp, i) - (p_("hc", i) times (R_i "dc"_i)) / norm(p_("hc", i))^2 $
+   - Moving $c_i -> c_i + Delta_c$ with $"rv"_i = 0$ (`F2_no_dc_sim3`) translates the 3D optical-axis intersection away from `hc` (`man5050` `90IoU` drops $0.9052 -> 0.8574$).
+   - Freezing $\text{mean}("dc"_"rest") = 0$ (`F0_a8_full`) locks `hc` intersection (`4/4` `90IoU >= 0.903`) but traps the ring at $r(180^\circ) - r(0^\circ) = 326\text{–}498\text{ mm}$ (`gsplat_360` drops $2.0\text{–}2.5\text{ dB}$).
+   - Coupling $c_("ho", i) = c_("ring", i) + "dc"_"rest",i$ with exact minimal-angle `SO(3)` optical-axis re-aim $R_"reaim" (c_("ring", i) -> c_("ho", i), "head_c_t")$ makes $delta theta_("hc", i) == 0$ *identically* for every `"dc"_"rest"$ (including $\text{mean}("dc"_"rest") != 0$), locking `head_c_t` at $0.000\text{ px}$ drift across all 39 views while freeing $k = 1$ front-to-back/lateral radial centering (removing only the 4 `head_c_t`-centered scale + rotation modes owned by `ring_log_s` and `ring_rv`).
+
+4. *Exact `SO(3)` extrinsics & `1:1` `S3 Delit` topological hygiene:*
+   - `_run_remote_vggt_dense` (#link("file:///tmp/stage3_humanorbit_360.py#L1177-L1180")[stage3_humanorbit_360.py:1177-1180]) ran `pose_encoding_to_extri_intri` under `bfloat16` autocast, leaving $\norm(R R^T - I)_max = 1.03 times 10^(-2)$ and $\det(R) != 1$ in `transform_vggt_ext_to_mhr` (#link("file:///tmp/stage3_humanorbit_360.py#L1359-L1370")[stage3_humanorbit_360.py:1359-1370]).
+   - Symmetric `1:1` audit of #link("file:///tmp/28287.png")[28287 stage3_view_180.png] and #link("file:///tmp/mixkit.png")[mixkit stage3_view_270.png] shows 1-px `nape_drip` pinholes (#link("file:///tmp/stage3_humanorbit_360.py#L3490")[stage3_humanorbit_360.py:3490]).
+
+== 2. Binding Single-Wave Execution Plan (Zero Stage-4 Edits, Zero Magic Constants)
+
+1. *Exact `SO(3)` VGGT camera conversion (`transform_vggt_ext_to_mhr`):* Recover `c_vg = -np.linalg.solve(r_v_raw, t_v_raw)` in `float64` before SVD-projecting `r_v_raw` and `r_m` onto `SO(3)` ($\det = +1$, $\norm(R R^T - I)_max < 10^(-14)$).
+2. *Constant-radius loop-closed pre-BA turntable init (`smooth_close_vggt_orbit_init`):* Close the open-loop wrap gap on the unit direction vectors $u_"dir"[vi] = (c_v[vi] - "hc") / norm(c_v[vi] - "hc")$ (preserving conical elevation pitch with $0.000\text{ mm}$ wrap gap), set $c_"final"[vi] = "hc" + r_0 u_"closed"[vi]$ at the Frame-0 `MHR`-calibrated constant turntable radius $r_0 = norm(c_"scaled"[0] - "hc")$, and apply exact `SO(3)` `R_aim` to `hc_target_rays[vi]`.
+3. *Aim-coupled BA gauge closure (`solve_mhr_anchored_3dgs_ba_cameras._get_cams`):* Project `raw_dc_rest` orthogonal *only* to the 4 `head_c_t`-centered similarity modes (`1-DOF` radial scale along $c_"ring"[1:] - "head_c_t"$ + `3-DOF` rotation $omega times (c_"ring"[1:] - "head_c_t")$), form $c_"ho" = c_"ring" + [0, "dc"_"rest"]$, apply differentiable minimal-angle `SO(3)` re-aim $r_"aimed" = R_"reaim" (c_"ring", c_"ho", "head_c_t") R_"ring_cam"$, and apply `project_rv_gauge_orthogonal(raw_rv_rest, r_aimed[1:], c_ho[1:], head_c_t)`.
+4. *Verification Gate:* Pass `./scripts/pycheck.sh --strict` $->$ verify `4/4` `local_gate_pass` + $180^\circ$ `MHR` contour scale parity."#;
+
+        let (normalized, _) = preprocess_typst_segment(source, 0, &HashMap::default());
+        let world = ZedTypstWorld::new(&style.build_preamble(), &normalized, catalog.clone())
+            .expect("world creation");
+        let compiled = typst::compile::<typst_layout::PagedDocument>(&world);
+        assert!(
+            compiled.output.is_ok(),
+            "expected full subagent architect ruling to compile in one pass without fallback, errors: {:?}\nnormalized:\n{normalized}",
+            compiled.output.err().map(|errs| errs
+                .into_iter()
+                .map(|d| d.message.to_string())
+                .collect::<Vec<_>>())
+        );
+
+        let segment =
+            PreparedTypstSegment::new(source, 0..source.len(), &HashMap::default(), catalog);
+        let layout = segment.layout_for_style(&style);
+        let rendered = layout.rendered_text();
+
+        for forbidden in [
+            "*Falsification",
+            "*Root Cause",
+            "*Constant-radius",
+            "#link(",
+            "`F0`",
+            "\\text",
+            "\\langle",
+            "\\rangle",
+            "\\cdot",
+            "\\norm",
+            "\\det",
+            "\\circ",
+            "\\%",
+            "text{",
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "expected rendered output not to contain raw/fallback token {forbidden:?}, got:\n{rendered}"
+            );
+        }
+
+        for expected in [
+            "+1.72 dB",
+            "92.2 mm",
+            "90–96%",
+            "2.0–2.5 dB",
+            "0.000 px",
+            "0.000 mm",
+            "≈ 72–80%",
+            "⟨",
+            "⟩",
+            "·",
+            "⇒",
+            "°",
+            "≠ 1",
+            "× 10",
+            "‖",
+            "det(",
+            "mean(",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "expected rendered output to contain {expected:?}, got:\n{rendered}"
+            );
+        }
+
+        assert_eq!(
+            layout.links().len(),
+            13,
+            "expected all 13 file:// links to survive compilation"
+        );
+
+        let bullet3 = r#"   - Coupling $c_("ho", i) = c_("ring", i) + "dc"_"rest",i$ with `SO(3)` for every `"dc"_"rest"$ (including $\text{mean}("dc"_"rest") != 0$), locking `head_c_t` at $0.000\text{ px}$ drift owned by `ring_log_s` and `ring_rv`."#;
+        let inline_spans = extract_inline_code_spans(bullet3, 0);
+        let span_texts: Vec<&str> = inline_spans.iter().map(|span| span.text.as_ref()).collect();
+        assert_eq!(
+            span_texts,
+            vec!["SO(3)", "head_c_t", "ring_log_s", "ring_rv"]
+        );
+    }
+
+    #[test]
+    fn converts_mitex_latex_shims_and_typst_015_symbols_without_fallback() {
+        let catalog = TypstFontCatalog::base();
+        let preamble = TypstRenderStyle::default().build_preamble();
+
+        let latex_cases = [
+            r"\text{ mm}",
+            r"0.000\text{ px}",
+            r"+1.72\text{ dB}",
+            r"90\text{–}96\%",
+            r"\textbf{bold} + \textit{it} + \textrm{rm} + \textup{up} + \textsf{sf} + \texttt{tt} + \textmd{md} + \textnormal{norm}",
+            r"\mathbf{v} + \boldsymbol{x} + \mathrm{d}x + \mathit{ab} + \mathsf{S} + \mathfrak{g} + \mathtt{T} + \mathcal{L}",
+            r"\sqrt{x} + \sqrt[3]{x + 1}",
+            r"\overbrace{a+b}^{n} + \underbrace{c+d}_{m}",
+            r"\not= \operatorname{argmax}_x \operatorname*{argmin}_y",
+            r"\overset{a}{b} + \underset{c}{d} + \stackrel{!}{=}",
+            r"\dfrac{a}{b} + \cfrac{1}{2} + \tfrac{3}{4} + \dbinom{n}{k} + \tbinom{n}{k}",
+            r"\boxed{x = 1} + \fbox{y} + \hbox{z}",
+            r"\lvert x \rvert + \lVert y \rVert",
+            r"\big( x \big) + \Big[ y \Big] + \bigg\{ z \bigg\} + \Bigg| w \Bigg|",
+            r"a \! b \, c \: d \; e \quad f \qquad g",
+            r"\phantom{x} + \hphantom{y} + \vphantom{z} + \smash{w}",
+            r"\xcancel{a} + \bcancel{b}",
+            r"\mathbin{+} \mathrel{=} \mathop{f} \mathord{x}",
+            r"\bra{\psi} \ket{\phi} \braket{\psi | \phi}",
+            r"a \equiv b \pmod{n} \quad c \pod{m}",
+            r"{a \atop b} + \underbar{x} + \mathring{A} + \smallint f",
+            r"a \thickapprox b \thicksim c + \varDelta + \varGamma + \varLambda + \varOmega + \varPhi + \varPi + \varPsi + \varSigma + \varTheta + \varUpsilon + \varXi",
+            r"\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}",
+            r"\begin{bmatrix} a \\ b \end{bmatrix}",
+            r"\begin{Bmatrix} x \end{Bmatrix}",
+            r"\begin{vmatrix} 1 & 0 \\ 0 & 1 \end{vmatrix}",
+            r"\begin{Vmatrix} u & v \\ w & z \end{Vmatrix}",
+            r"\begin{smallmatrix} 1 & 2 \\ 3 & 4 \end{smallmatrix}",
+            r"\begin{aligned} a &= b \\ c &= d \end{aligned}",
+            r"\begin{cases} x & x > 0 \\ -x & x \le 0 \end{cases}",
+            r"\langle (c - \text{hc}) \cdot u_{\text{front}} \rangle = a_1 / 2",
+            r"A \oplus B \ominus C \otimes D \odot E \bigoplus_i X_i \bigotimes_j Y_j \bigcap_k Z_k",
+            r"\llbracket x \rrbracket + \mho + a \triangleleft b \trianglerighteq c",
+        ];
+
+        for latex in latex_cases {
+            let converted = convert_math_to_typst(latex, false);
+            assert!(
+                !converted.contains("\\text")
+                    && !converted.contains("\\begin")
+                    && !converted.contains("\\langle")
+                    && !converted.contains("\\oplus")
+                    && !converted.contains("\\llbracket"),
+                "expected LaTeX snippet {latex:?} to convert without quoted raw fallback, got {converted:?}"
+            );
+            let world =
+                ZedTypstWorld::new(&preamble, &converted, catalog.clone()).expect("world creation");
+            let compiled = typst::compile::<typst_layout::PagedDocument>(&world);
+            assert!(
+                compiled.output.is_ok(),
+                "expected converted LaTeX {latex:?} => {converted:?} to compile cleanly, got errors: {:?}",
+                compiled.output.err().map(|errs| errs
+                    .into_iter()
+                    .map(|d| d.message.to_string())
+                    .collect::<Vec<_>>())
+            );
+        }
+    }
+
+    #[test]
+    fn distinguishes_digit_led_latex_math_from_prose_currency_and_keeps_strict_validator_honest() {
+        let catalog = TypstFontCatalog::base();
+        let style = TypstRenderStyle::default();
+
+        let math_prose = "Drift is $92.2\\text{ mm}$ ($90\\text{–}96\\%$, drop $2.0\\text{–}2.5\\text{ dB}$, error $0.000\\text{ px}$, product $3 \\times 4$).";
+        let seg = PreparedTypstSegment::new(
+            math_prose,
+            0..math_prose.len(),
+            &HashMap::default(),
+            catalog.clone(),
+        );
+        let math_layout = seg.layout_for_style(&style);
+        let rendered_math = math_layout.rendered_text();
+        for expected in ["92.2 mm", "90–96%", "2.0–2.5 dB", "0.000 px", "3 × 4"] {
+            assert!(
+                rendered_math.contains(expected),
+                "expected digit-led LaTeX math {expected:?} in {rendered_math:?}"
+            );
+        }
+        assert!(
+            !rendered_math.contains('$') && !rendered_math.contains("text{"),
+            "expected no escaped currency dollar or eaten \\t in {rendered_math:?}"
+        );
+
+        let currency_prose =
+            "Budget moved from $72 to $60 ($100 cap), ARR hit $5M at $10/mo, costs $100 to $200.";
+        let currency_seg = PreparedTypstSegment::new(
+            currency_prose,
+            0..currency_prose.len(),
+            &HashMap::default(),
+            catalog,
+        );
+        let currency_layout = currency_seg.layout_for_style(&style);
+        let rendered_currency = currency_layout.rendered_text();
+        for expected in ["$72", "$60", "$100 cap", "$5M", "$10/mo", "$100 to $200"] {
+            assert!(
+                rendered_currency.contains(expected),
+                "expected currency {expected:?} preserved in {rendered_currency:?}"
+            );
+        }
+
+        let valid_mixed = "Check $\\langle a, b \\rangle = 0.000\\text{ mm}$ and $-124.6\\text{ mm} => a_1$ and $\\norm(R)_max = 10^(-2)$.";
+        assert_eq!(
+            validate_typst_document(valid_mixed),
+            Vec::new(),
+            "expected valid LaTeX and hybrid math to pass strict validation"
+        );
+
+        let bad_typst_ident = "Vector $u_\"dir\"[vi] = 0$.";
+        let ident_diags = validate_typst_document(bad_typst_ident);
+        assert!(
+            ident_diags
+                .iter()
+                .any(|diag| diag.message.contains("unknown variable: vi")),
+            "expected strict validator to report unknown variable `vi`, got {ident_diags:?}"
+        );
+
+        let bad_latex_cmd = "Broken $\\boguslatexmacro{x}$.";
+        let latex_diags = validate_typst_document(bad_latex_cmd);
+        assert!(
+            !latex_diags.is_empty(),
+            "expected strict validator not to mask unknown LaTeX command as quoted string"
         );
     }
 }

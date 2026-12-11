@@ -449,10 +449,17 @@ pub fn extract_inline_code_spans(
                 while index + tick_count < len && bytes[index + tick_count] == b'`' {
                     tick_count += 1;
                 }
-                if in_markup && tick_count == 1 && is_orphan_single_backtick_at(segment_text, start)
-                {
-                    index = start + 1;
-                    continue;
+                if in_markup && tick_count == 1 {
+                    if let Some(dollar_end) =
+                        try_scan_backtick_opened_dollar_math(segment_text, start)
+                    {
+                        index = dollar_end;
+                        continue;
+                    }
+                    if is_orphan_single_backtick_at(segment_text, start) {
+                        index = start + 1;
+                        continue;
+                    }
                 }
                 let (raw_end, closed) = scan_inline_backticks(bytes, start);
                 if closed {
@@ -570,6 +577,14 @@ pub fn looks_like_latex_math(math_content: &str) -> bool {
 }
 
 pub fn convert_math_to_typst(math_content: &str, display_mode: bool) -> String {
+    convert_math_to_typst_with_fallback(math_content, display_mode, true)
+}
+
+fn convert_math_to_typst_with_fallback(
+    math_content: &str,
+    display_mode: bool,
+    allow_fallback: bool,
+) -> String {
     let trimmed = math_content.trim();
     if trimmed.is_empty() {
         return if display_mode {
@@ -579,49 +594,106 @@ pub fn convert_math_to_typst(math_content: &str, display_mode: bool) -> String {
         };
     }
 
+    let wrap_math = |body: &str| {
+        if display_mode {
+            format!("$ {body} $")
+        } else {
+            format!("${body}$")
+        }
+    };
+
     if looks_like_latex_math(trimmed) {
+        let has_typst_syntax = has_typst_math_syntax(trimmed);
+        if has_typst_syntax && let Some(normalized) = normalize_hybrid_typst_math(trimmed) {
+            let candidate = wrap_math(normalized.trim());
+            if typst_math_snippet_compiles(&candidate) {
+                return candidate;
+            }
+            if allow_fallback
+                && let Some(repaired) = repair_unknown_typst_math_identifiers(normalized.trim())
+            {
+                let repaired_candidate = wrap_math(repaired.trim());
+                if typst_math_snippet_compiles(&repaired_candidate) {
+                    return repaired_candidate;
+                }
+            }
+        }
+
         let sanitized = sanitize_latex_text_underscores(trimmed);
         if let Ok(converted) = mitex::convert_math(&sanitized, None) {
-            let candidate_body = converted.trim();
-            let candidate = if display_mode {
-                format!("$ {candidate_body} $")
-            } else {
-                format!("${candidate_body}$")
-            };
+            let upgraded = upgrade_mitex_output_for_typst(converted.trim());
+            let candidate = wrap_math(upgraded.trim());
             if typst_math_snippet_compiles(&candidate) {
                 return candidate;
             }
         }
-        let fallback_body = escape_typst_math_fallback(trimmed);
-        return if display_mode {
-            format!("$ {fallback_body} $")
-        } else {
-            format!("${fallback_body}$")
-        };
+
+        if !has_typst_syntax && let Some(normalized) = normalize_hybrid_typst_math(trimmed) {
+            let candidate = wrap_math(normalized.trim());
+            if typst_math_snippet_compiles(&candidate) {
+                return candidate;
+            }
+            if allow_fallback
+                && let Some(repaired) = repair_unknown_typst_math_identifiers(normalized.trim())
+            {
+                let repaired_candidate = wrap_math(repaired.trim());
+                if typst_math_snippet_compiles(&repaired_candidate) {
+                    return repaired_candidate;
+                }
+            }
+        }
+
+        if allow_fallback {
+            let fallback_body = escape_typst_math_fallback(trimmed);
+            return wrap_math(&fallback_body);
+        }
+        return wrap_math(trimmed);
     }
 
-    if display_mode {
-        format!("$ {trimmed} $")
-    } else {
-        format!("${trimmed}$")
+    let candidate = wrap_math(trimmed);
+    if allow_fallback
+        && might_need_native_math_repair(trimmed)
+        && !typst_math_snippet_compiles(&candidate)
+    {
+        let upgraded = upgrade_mitex_output_for_typst(trimmed);
+        let upgraded_candidate = wrap_math(upgraded.trim());
+        if upgraded != trimmed && typst_math_snippet_compiles(&upgraded_candidate) {
+            return upgraded_candidate;
+        }
+        if let Some(repaired) = repair_unknown_typst_math_identifiers(upgraded.trim()) {
+            let repaired_candidate = wrap_math(repaired.trim());
+            if typst_math_snippet_compiles(&repaired_candidate) {
+                return repaired_candidate;
+            }
+        }
+        let fallback_body = escape_typst_math_fallback(trimmed);
+        return wrap_math(&fallback_body);
     }
+
+    candidate
 }
 
+const LATEX_TEXT_COMMANDS: &[&str] = &[
+    "text",
+    "textbf",
+    "textit",
+    "textrm",
+    "textup",
+    "texttt",
+    "textsf",
+    "textmd",
+    "textnormal",
+    "mathrm",
+    "mathbf",
+    "mathit",
+    "mathsf",
+    "mathtt",
+    "operatorname",
+    "hbox",
+    "mbox",
+];
+
 fn sanitize_latex_text_underscores(latex: &str) -> String {
-    const TEXT_COMMANDS: &[&str] = &[
-        "text",
-        "textbf",
-        "textit",
-        "textrm",
-        "texttt",
-        "textsf",
-        "mathrm",
-        "mathbf",
-        "mathit",
-        "mathsf",
-        "mathtt",
-        "operatorname",
-    ];
     let bytes = latex.as_bytes();
     let mut out = String::with_capacity(latex.len() + 8);
     let mut index = 0usize;
@@ -633,7 +705,7 @@ fn sanitize_latex_text_underscores(latex: &str) -> String {
                 cmd_end += 1;
             }
             let cmd_name = &latex[cmd_start..cmd_end];
-            if TEXT_COMMANDS.contains(&cmd_name) {
+            if LATEX_TEXT_COMMANDS.contains(&cmd_name) {
                 let mut brace_pos = cmd_end;
                 while brace_pos < bytes.len() && matches!(bytes[brace_pos], b' ' | b'\t' | b'*') {
                     brace_pos += 1;
@@ -685,10 +757,822 @@ fn sanitize_latex_text_underscores(latex: &str) -> String {
     out
 }
 
+fn upgrade_mitex_output_for_typst(converted: &str) -> String {
+    let bytes = converted.as_bytes();
+    let mut out = String::with_capacity(converted.len() + 8);
+    let mut index = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut in_string = false;
+
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if byte == b'\\' {
+                let step = next_escaped_step(converted, index);
+                out.push_str(&converted[index..(index + step)]);
+                index += step;
+                continue;
+            }
+            if byte == b'"' {
+                in_string = false;
+            }
+            out.push(byte as char);
+            index += 1;
+            continue;
+        }
+
+        if bracket_depth > 0 {
+            if byte == b'\\' {
+                let step = next_escaped_step(converted, index);
+                out.push_str(&converted[index..(index + step)]);
+                index += step;
+                continue;
+            }
+            if byte == b'[' {
+                bracket_depth += 1;
+            } else if byte == b']' {
+                bracket_depth -= 1;
+            }
+            let step = converted[index..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&converted[index..(index + step)]);
+            index += step;
+            continue;
+        }
+
+        if byte == b'\\' {
+            let step = next_escaped_step(converted, index);
+            out.push_str(&converted[index..(index + step)]);
+            index += step;
+            continue;
+        }
+
+        if byte == b'"' {
+            in_string = true;
+            out.push('"');
+            index += 1;
+            continue;
+        }
+
+        if byte == b'[' {
+            bracket_depth = 1;
+            out.push('[');
+            index += 1;
+            continue;
+        }
+
+        if byte == b'#'
+            && [
+                "#textmath[",
+                "#textmd[",
+                "#textnormal[",
+                "#textbf[",
+                "#textit[",
+                "#textrm[",
+                "#textup[",
+                "#textsf[",
+                "#texttt[",
+            ]
+            .iter()
+            .any(|prefix| converted[index..].starts_with(prefix))
+        {
+            while out.ends_with(' ') {
+                let without_space = &out[..out.len() - 1];
+                if without_space.ends_with('\\') {
+                    break;
+                }
+                out.pop();
+            }
+        }
+
+        let prev_byte = index.checked_sub(1).map(|prev| bytes[prev]);
+        if byte.is_ascii_alphabetic()
+            && !prev_byte
+                .is_some_and(|prev| prev.is_ascii_alphanumeric() || matches!(prev, b'.' | b'#'))
+        {
+            let token_start = index;
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index].is_ascii_alphanumeric() {
+                    index += 1;
+                } else if bytes[index] == b'.'
+                    && bytes
+                        .get(index + 1)
+                        .is_some_and(|next| next.is_ascii_alphabetic())
+                {
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+            let token = &converted[token_start..index];
+            let replacement = upgrade_typst_math_symbol(token).unwrap_or(token);
+            out.push_str(replacement);
+            continue;
+        }
+
+        let step = converted[index..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&converted[index..(index + step)]);
+        index += step;
+    }
+    out
+}
+
+fn upgrade_typst_math_symbol(token: &str) -> Option<&'static str> {
+    match token {
+        "angle.l" => Some("chevron.l"),
+        "angle.r" => Some("chevron.r"),
+        "sect" => Some("inter"),
+        "sect.big" => Some("inter.big"),
+        "sect.double" => Some("inter.double"),
+        "sect.sq" => Some("inter.sq"),
+        "ohm.inv" => Some("Omega.inv"),
+        "plus.circle" => Some("plus.o"),
+        "plus.circle.big" => Some("plus.o.big"),
+        "minus.circle" => Some("minus.o"),
+        "times.circle" => Some("times.o"),
+        "times.circle.big" => Some("times.o.big"),
+        "dot.circle" => Some("dot.o"),
+        "dot.circle.big" => Some("dot.o.big"),
+        "ast.circle" => Some("convolve.o"),
+        "dash.circle" => Some("dash.o"),
+        "circle.nested" => Some("compose.o"),
+        "bracket.l.double" => Some("bracket.stroked.l"),
+        "bracket.r.double" => Some("bracket.stroked.r"),
+        "gt.tri" => Some("gt.closed"),
+        "gt.tri.eq" => Some("gt.closed.eq"),
+        "gt.tri.not" => Some("gt.closed.not"),
+        "gt.tri.eq.not" => Some("gt.closed.eq.not"),
+        "lt.tri" => Some("lt.closed"),
+        "lt.tri.eq" => Some("lt.closed.eq"),
+        "lt.tri.not" => Some("lt.closed.not"),
+        "lt.tri.eq.not" => Some("lt.closed.eq.not"),
+        _ => None,
+    }
+}
+
+fn skip_hash_code_expr_in_math(math: &str, hash_index: usize) -> usize {
+    let bytes = math.as_bytes();
+    let mut index = hash_index + 1;
+    while index < bytes.len()
+        && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'_' | b'-' | b'.'))
+    {
+        index += 1;
+    }
+    loop {
+        match bytes.get(index).copied() {
+            Some(b'(') => {
+                let Some(end) = find_balanced_delimiter(math, index, b'(', b')') else {
+                    return bytes.len();
+                };
+                index = end;
+            }
+            Some(b'[') => {
+                let Some(end) = find_balanced_delimiter(math, index, b'[', b']') else {
+                    return bytes.len();
+                };
+                index = end;
+            }
+            Some(b'{') => {
+                let Some(end) = find_balanced_delimiter(math, index, b'{', b'}') else {
+                    return bytes.len();
+                };
+                index = end;
+            }
+            _ => break,
+        }
+    }
+    index
+}
+
+fn find_balanced_delimiter(text: &str, start: usize, open: u8, close: u8) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&open) {
+        return None;
+    }
+    let mut index = start + 1;
+    let mut depth = 1usize;
+    let mut in_string = false;
+    while index < bytes.len() && depth > 0 {
+        let byte = bytes[index];
+        if in_string {
+            if byte == b'\\' {
+                index += next_escaped_step(text, index);
+                continue;
+            }
+            if byte == b'"' {
+                in_string = false;
+                index += 1;
+                continue;
+            }
+            index += text[index..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        if byte == b'\\' {
+            index += next_escaped_step(text, index);
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            index += 1;
+            continue;
+        }
+        if byte == open {
+            depth += 1;
+            index += 1;
+        } else if byte == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(index + 1);
+            }
+            index += 1;
+        } else {
+            index += text[index..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    None
+}
+
+fn is_named_arg_key_in_math(bytes: &[u8], word_end: usize) -> bool {
+    let mut cursor = word_end;
+    while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+        cursor += 1;
+    }
+    bytes.get(cursor) == Some(&b':') && bytes.get(cursor + 1) != Some(&b'=')
+}
+
+fn might_need_native_math_repair(math: &str) -> bool {
+    let bytes = math.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => {
+                index += next_escaped_step(math, index);
+            }
+            b'"' => {
+                let (end, closed) = scan_typst_string(bytes, index);
+                if !closed {
+                    return true;
+                }
+                index = end;
+            }
+            b'#' => {
+                index = skip_hash_code_expr_in_math(math, index);
+            }
+            byte if byte.is_ascii_alphabetic() => {
+                let prev_is_dot = index > 0 && bytes[index - 1] == b'.';
+                let word_start = index;
+                while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+                    index += 1;
+                }
+                if prev_is_dot {
+                    continue;
+                }
+                let word = &math[word_start..index];
+                if bytes.get(index) == Some(&b'.')
+                    && bytes
+                        .get(index + 1)
+                        .is_some_and(|next| next.is_ascii_alphabetic())
+                {
+                    let mut dotted_end = index;
+                    while dotted_end < bytes.len() {
+                        if bytes[dotted_end].is_ascii_alphanumeric() {
+                            dotted_end += 1;
+                        } else if bytes[dotted_end] == b'.'
+                            && bytes
+                                .get(dotted_end + 1)
+                                .is_some_and(|next| next.is_ascii_alphabetic())
+                        {
+                            dotted_end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if upgrade_typst_math_symbol(&math[word_start..dotted_end]).is_some() {
+                        return true;
+                    }
+                    index = dotted_end;
+                    continue;
+                }
+                if word.len() >= 2
+                    && !is_named_arg_key_in_math(bytes, index)
+                    && !crate::world::is_defined_math_identifier(word)
+                {
+                    return true;
+                }
+            }
+            _ => {
+                index += math[index..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+    false
+}
+
+fn repair_unknown_typst_math_identifiers(math: &str) -> Option<String> {
+    let bytes = math.as_bytes();
+    let mut out = String::with_capacity(math.len() + 16);
+    let mut index = 0usize;
+    let mut changed = false;
+
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => {
+                let step = next_escaped_step(math, index);
+                out.push_str(&math[index..(index + step)]);
+                index += step;
+            }
+            b'"' => {
+                let (end, closed) = scan_typst_string(bytes, index);
+                if !closed {
+                    return None;
+                }
+                out.push_str(&math[index..end]);
+                index = end;
+            }
+            b'#' => {
+                let end = skip_hash_code_expr_in_math(math, index);
+                out.push_str(&math[index..end]);
+                index = end;
+            }
+            byte if byte.is_ascii_alphabetic() => {
+                let prev_is_dot = index > 0 && bytes[index - 1] == b'.';
+                let word_start = index;
+                while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+                    index += 1;
+                }
+                let word = &math[word_start..index];
+                let followed_by_dot_ident = bytes.get(index) == Some(&b'.')
+                    && bytes
+                        .get(index + 1)
+                        .is_some_and(|next| next.is_ascii_alphabetic());
+                if !prev_is_dot
+                    && !followed_by_dot_ident
+                    && word.len() >= 2
+                    && !is_named_arg_key_in_math(bytes, index)
+                    && !crate::world::is_defined_math_identifier(word)
+                {
+                    out.push('"');
+                    out.push_str(word);
+                    out.push('"');
+                    changed = true;
+                } else {
+                    out.push_str(word);
+                }
+            }
+            _ => {
+                let step = math[index..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&math[index..(index + step)]);
+                index += step;
+            }
+        }
+    }
+
+    changed.then_some(out)
+}
+
+fn extract_braced_group(text: &str, open_brace_index: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.get(open_brace_index) != Some(&b'{') {
+        return None;
+    }
+    let mut index = open_brace_index + 1;
+    let mut depth = 1usize;
+    while index < bytes.len() && depth > 0 {
+        match bytes[index] {
+            b'\\' => {
+                index += next_escaped_step(text, index);
+            }
+            b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&text[(open_brace_index + 1)..index], index + 1));
+                }
+                index += 1;
+            }
+            _ => {
+                index += text[index..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+    None
+}
+
+fn has_typst_math_syntax(math: &str) -> bool {
+    const TYPST_ONLY_BARE_SYMBOLS: &[&str] = &[
+        "approx", "times", "norm", "infinity", "degree", "perp", "equiv", "subset", "supset",
+        "union", "inter", "nabla", "alpha", "beta", "gamma", "delta", "epsilon", "theta", "lambda",
+        "sigma", "omega", "Delta", "Gamma", "Lambda", "Omega", "Sigma", "Theta",
+    ];
+
+    let bytes = math.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => {
+                let cmd_start = index + 1;
+                let mut cmd_end = cmd_start;
+                while cmd_end < bytes.len() && bytes[cmd_end].is_ascii_alphabetic() {
+                    cmd_end += 1;
+                }
+                if cmd_end > cmd_start {
+                    let cmd_name = &math[cmd_start..cmd_end];
+                    if LATEX_TEXT_COMMANDS.contains(&cmd_name) {
+                        let mut brace_pos = cmd_end;
+                        while brace_pos < bytes.len()
+                            && matches!(bytes[brace_pos], b' ' | b'\t' | b'*')
+                        {
+                            brace_pos += 1;
+                        }
+                        if let Some((_, after_group)) = extract_braced_group(math, brace_pos) {
+                            index = after_group;
+                            continue;
+                        }
+                    }
+                    index = cmd_end;
+                    continue;
+                }
+                index += next_escaped_step(math, index);
+            }
+            b'"' => {
+                let (_, closed) = scan_typst_string(bytes, index);
+                if closed {
+                    return true;
+                }
+                index += 1;
+            }
+            b'=' if matches!(bytes.get(index + 1), Some(b'>' | b'=')) => return true,
+            b'!' if bytes.get(index + 1) == Some(&b'=') => return true,
+            b'-' if bytes.get(index + 1) == Some(&b'>') => return true,
+            b'<' if matches!(bytes.get(index + 1), Some(b'-' | b'=')) => return true,
+            b'>' if bytes.get(index + 1) == Some(&b'=') => return true,
+            b'_' | b'^' if bytes.get(index + 1) == Some(&b'(') => return true,
+            byte if byte.is_ascii_alphabetic() => {
+                let word_start = index;
+                while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+                    index += 1;
+                }
+                let word = &math[word_start..index];
+                if TYPST_ONLY_BARE_SYMBOLS.contains(&word) {
+                    return true;
+                }
+                if matches!(word, "plus" | "minus")
+                    && (math[word_start..].starts_with("plus.minus")
+                        || math[word_start..].starts_with("minus.plus"))
+                {
+                    return true;
+                }
+            }
+            _ => {
+                index += math[index..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+    false
+}
+
+fn format_typst_math_string(content: &str) -> String {
+    let escaped = content.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+fn push_spaced_math_token(out: &mut String, token: &str, next_byte: Option<u8>) {
+    if token
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphabetic())
+        && out
+            .bytes()
+            .last()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'.')
+    {
+        out.push(' ');
+    }
+    out.push_str(token);
+    if token
+        .bytes()
+        .last()
+        .is_some_and(|byte| byte.is_ascii_alphabetic())
+        && next_byte.is_some_and(|byte| byte.is_ascii_alphanumeric())
+    {
+        out.push(' ');
+    }
+}
+
+fn map_latex_symbol_to_typst(command: &str) -> Option<&'static str> {
+    match command {
+        "langle" => Some("chevron.l"),
+        "rangle" => Some("chevron.r"),
+        "cdot" => Some("dot.c"),
+        "times" => Some("times"),
+        "div" => Some("div"),
+        "approx" => Some("approx"),
+        "pm" => Some("plus.minus"),
+        "mp" => Some("minus.plus"),
+        "leq" | "le" => Some("<="),
+        "geq" | "ge" => Some(">="),
+        "neq" | "ne" => Some("!="),
+        "to" | "rightarrow" => Some("->"),
+        "leftarrow" => Some("<-"),
+        "leftrightarrow" => Some("<->"),
+        "Rightarrow" | "implies" => Some("=>"),
+        "Leftarrow" => Some("arrow.l.double"),
+        "Leftrightarrow" | "iff" => Some("<=>"),
+        "infty" => Some("infinity"),
+        "partial" => Some("diff"),
+        "nabla" => Some("nabla"),
+        "in" => Some("in"),
+        "notin" => Some("in.not"),
+        "subset" => Some("subset"),
+        "subseteq" => Some("subset.eq"),
+        "supset" => Some("supset"),
+        "supseteq" => Some("supset.eq"),
+        "cup" => Some("union"),
+        "cap" => Some("inter"),
+        "setminus" => Some("without"),
+        "propto" => Some("prop"),
+        "equiv" => Some("equiv"),
+        "sim" => Some("tilde.op"),
+        "simeq" => Some("tilde.eq"),
+        "cong" => Some("tilde.equiv"),
+        "forall" => Some("forall"),
+        "exists" => Some("exists"),
+        "emptyset" | "varnothing" => Some("emptyset"),
+        "ldots" | "dots" => Some("dots.h"),
+        "cdots" => Some("dots.h.c"),
+        "vdots" => Some("dots.v"),
+        "ddots" => Some("dots.down"),
+        "circ" => Some("compose"),
+        "perp" => Some("perp"),
+        "parallel" => Some("parallel"),
+        "quad" => Some("quad"),
+        "qquad" => Some("wide"),
+        "varepsilon" => Some("epsilon"),
+        "varphi" => Some("phi.alt"),
+        "ell" => Some("ell"),
+        "prod" => Some("product"),
+        "int" => Some("integral"),
+        _ => None,
+    }
+}
+
+fn normalize_hybrid_typst_math(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut index = 0usize;
+
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => {
+                let (str_end, closed) = scan_typst_string(bytes, index);
+                if !closed {
+                    return None;
+                }
+                out.push_str(&input[index..str_end]);
+                index = str_end;
+            }
+            b'^' => {
+                if input[index..].starts_with("^\\circ")
+                    && !bytes
+                        .get(index + 6)
+                        .is_some_and(|next| next.is_ascii_alphabetic())
+                {
+                    let after = index + 6;
+                    push_spaced_math_token(&mut out, "degree", bytes.get(after).copied());
+                    index = after;
+                    continue;
+                }
+                if input[index..].starts_with("^{\\circ}") {
+                    let after = index + 8;
+                    push_spaced_math_token(&mut out, "degree", bytes.get(after).copied());
+                    index = after;
+                    continue;
+                }
+                if bytes.get(index + 1) == Some(&b'{') {
+                    let (inner, after) = extract_braced_group(input, index + 1)?;
+                    let normalized_inner = normalize_hybrid_typst_math(inner)?;
+                    out.push_str("^(");
+                    out.push_str(&normalized_inner);
+                    out.push(')');
+                    index = after;
+                    continue;
+                }
+                out.push('^');
+                index += 1;
+            }
+            b'_' => {
+                if bytes.get(index + 1) == Some(&b'{') {
+                    let (inner, after) = extract_braced_group(input, index + 1)?;
+                    let normalized_inner = normalize_hybrid_typst_math(inner)?;
+                    out.push_str("_(");
+                    out.push_str(&normalized_inner);
+                    out.push(')');
+                    index = after;
+                    continue;
+                }
+                out.push('_');
+                index += 1;
+            }
+            b'\\' => {
+                let cmd_start = index + 1;
+                let mut cmd_end = cmd_start;
+                while cmd_end < bytes.len() && bytes[cmd_end].is_ascii_alphabetic() {
+                    cmd_end += 1;
+                }
+                if cmd_end == cmd_start {
+                    let Some(escaped_byte) = bytes.get(cmd_start).copied() else {
+                        return None;
+                    };
+                    match escaped_byte {
+                        b'%' => out.push('%'),
+                        b',' => push_spaced_math_token(
+                            &mut out,
+                            "thin",
+                            bytes.get(cmd_start + 1).copied(),
+                        ),
+                        b':' | b'>' => push_spaced_math_token(
+                            &mut out,
+                            "med",
+                            bytes.get(cmd_start + 1).copied(),
+                        ),
+                        b';' | b' ' => push_spaced_math_token(
+                            &mut out,
+                            "thick",
+                            bytes.get(cmd_start + 1).copied(),
+                        ),
+                        b'!' => push_spaced_math_token(
+                            &mut out,
+                            "negthinspace",
+                            bytes.get(cmd_start + 1).copied(),
+                        ),
+                        b'|' => out.push_str("||"),
+                        b'\\' => out.push_str(" \\ "),
+                        b'{' | b'}' | b'_' | b'#' | b'&' | b'$' => {
+                            out.push('\\');
+                            out.push(escaped_byte as char);
+                        }
+                        _ => {
+                            let step = next_escaped_step(input, index);
+                            out.push_str(&input[index..(index + step)]);
+                            index += step;
+                            continue;
+                        }
+                    }
+                    index = cmd_start + 1;
+                    continue;
+                }
+
+                let command = &input[cmd_start..cmd_end];
+                let mut brace_pos = cmd_end;
+                while brace_pos < bytes.len() && matches!(bytes[brace_pos], b' ' | b'\t') {
+                    brace_pos += 1;
+                }
+
+                match command {
+                    "text" | "textmd" | "textnormal" | "hbox" | "mbox" => {
+                        let (inner, after) = extract_braced_group(input, brace_pos)?;
+                        out.push_str(&format_typst_math_string(inner));
+                        index = after;
+                    }
+                    "mathrm" | "textrm" | "textup" => {
+                        let (inner, after) = extract_braced_group(input, brace_pos)?;
+                        out.push_str("upright(");
+                        out.push_str(&format_typst_math_string(inner));
+                        out.push(')');
+                        index = after;
+                    }
+                    "textbf" => {
+                        let (inner, after) = extract_braced_group(input, brace_pos)?;
+                        out.push_str("bold(");
+                        out.push_str(&format_typst_math_string(inner));
+                        out.push(')');
+                        index = after;
+                    }
+                    "textit" => {
+                        let (inner, after) = extract_braced_group(input, brace_pos)?;
+                        out.push_str("italic(");
+                        out.push_str(&format_typst_math_string(inner));
+                        out.push(')');
+                        index = after;
+                    }
+                    "texttt" => {
+                        let (inner, after) = extract_braced_group(input, brace_pos)?;
+                        out.push_str("mono(");
+                        out.push_str(&format_typst_math_string(inner));
+                        out.push(')');
+                        index = after;
+                    }
+                    "textsf" => {
+                        let (inner, after) = extract_braced_group(input, brace_pos)?;
+                        out.push_str("sans(");
+                        out.push_str(&format_typst_math_string(inner));
+                        out.push(')');
+                        index = after;
+                    }
+                    "operatorname" => {
+                        let (inner, after) = extract_braced_group(input, brace_pos)?;
+                        out.push_str("op(");
+                        out.push_str(&format_typst_math_string(inner));
+                        out.push(')');
+                        index = after;
+                    }
+                    "mathbf" | "boldsymbol" | "bm" => {
+                        let (inner, after) = extract_braced_group(input, brace_pos)?;
+                        let normalized_inner = normalize_hybrid_typst_math(inner)?;
+                        out.push_str("bold(upright(");
+                        out.push_str(&normalized_inner);
+                        out.push_str("))");
+                        index = after;
+                    }
+                    "mathbb" | "mathcal" | "mathfrak" | "sqrt" | "hat" | "widehat" | "tilde"
+                    | "widetilde" | "bar" | "vec" | "overrightarrow" | "overline" | "underline"
+                    | "dot" | "ddot" => {
+                        let (inner, after) = extract_braced_group(input, brace_pos)?;
+                        let normalized_inner = normalize_hybrid_typst_math(inner)?;
+                        let wrapper = match command {
+                            "mathbb" => "bb",
+                            "mathcal" => "cal",
+                            "mathfrak" => "frak",
+                            "sqrt" => "sqrt",
+                            "hat" | "widehat" => "hat",
+                            "tilde" | "widetilde" => "tilde",
+                            "bar" => "macron",
+                            "vec" | "overrightarrow" => "arrow",
+                            "overline" => "overline",
+                            "underline" => "underline",
+                            "dot" => "dot",
+                            "ddot" => "dot.double",
+                            _ => return None,
+                        };
+                        push_spaced_math_token(&mut out, wrapper, None);
+                        out.push('(');
+                        out.push_str(&normalized_inner);
+                        out.push(')');
+                        index = after;
+                    }
+                    "frac" | "dfrac" | "tfrac" => {
+                        let (numerator, after_num) = extract_braced_group(input, brace_pos)?;
+                        let mut den_pos = after_num;
+                        while den_pos < bytes.len() && matches!(bytes[den_pos], b' ' | b'\t') {
+                            den_pos += 1;
+                        }
+                        let (denominator, after_den) = extract_braced_group(input, den_pos)?;
+                        let norm_num = normalize_hybrid_typst_math(numerator)?;
+                        let norm_den = normalize_hybrid_typst_math(denominator)?;
+                        let wrapper = match command {
+                            "dfrac" => "dfrac",
+                            "tfrac" => "tfrac",
+                            _ => "frac",
+                        };
+                        push_spaced_math_token(&mut out, wrapper, None);
+                        out.push('(');
+                        out.push_str(&norm_num);
+                        out.push_str(", ");
+                        out.push_str(&norm_den);
+                        out.push(')');
+                        index = after_den;
+                    }
+                    "left" | "right" => {
+                        index = brace_pos;
+                        if bytes.get(index) == Some(&b'.') {
+                            index += 1;
+                        }
+                    }
+                    _ => {
+                        if let Some(mapped) = map_latex_symbol_to_typst(command) {
+                            push_spaced_math_token(&mut out, mapped, bytes.get(cmd_end).copied());
+                            index = cmd_end;
+                        } else if crate::world::is_library_math_symbol(command)
+                            && bytes.get(brace_pos) != Some(&b'{')
+                        {
+                            push_spaced_math_token(&mut out, command, bytes.get(cmd_end).copied());
+                            index = cmd_end;
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+            }
+            _ => {
+                let step = input[index..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&input[index..(index + step)]);
+                index += step;
+            }
+        }
+    }
+
+    Some(out)
+}
+
 fn typst_math_snippet_compiles(snippet: &str) -> bool {
-    let Ok(world) =
-        crate::world::ZedTypstWorld::new("", snippet, crate::world::TypstFontCatalog::base())
-    else {
+    let Ok(world) = crate::world::ZedTypstWorld::new(
+        crate::world::MATH_SYMBOL_COMPAT_PREAMBLE,
+        snippet,
+        crate::world::TypstFontCatalog::base(),
+    ) else {
         return false;
     };
     typst::compile::<typst_layout::PagedDocument>(&world)
@@ -798,7 +1682,11 @@ fn preprocess_typst_segment_inner(
             if in_markup && bytes.get(cursor + 1) == Some(&b'(') {
                 if let Some(close_pos) = find_closing_subslice(segment_text, cursor + 2, "\\)") {
                     let math_inner = &segment_text[(cursor + 2)..close_pos];
-                    let converted = convert_math_to_typst(math_inner, false);
+                    let converted = convert_math_to_typst_with_fallback(
+                        math_inner,
+                        false,
+                        apply_streaming_tail,
+                    );
                     let end = close_pos + 2;
                     builder.push_replaced(&converted, cursor..end);
                     cursor = end;
@@ -809,7 +1697,8 @@ fn preprocess_typst_segment_inner(
             if in_markup && bytes.get(cursor + 1) == Some(&b'[') {
                 if let Some(close_pos) = find_closing_subslice(segment_text, cursor + 2, "\\]") {
                     let math_inner = &segment_text[(cursor + 2)..close_pos];
-                    let converted = convert_math_to_typst(math_inner, true);
+                    let converted =
+                        convert_math_to_typst_with_fallback(math_inner, true, apply_streaming_tail);
                     let end = close_pos + 2;
                     builder.push_replaced(&converted, cursor..end);
                     cursor = end;
@@ -830,11 +1719,24 @@ fn preprocess_typst_segment_inner(
             while cursor + tick_count < len && bytes[cursor + tick_count] == b'`' {
                 tick_count += 1;
             }
-            if in_markup && tick_count == 1 && is_orphan_single_backtick_at(segment_text, cursor) {
-                builder.push_replaced("\\`", cursor..(cursor + 1));
-                cursor += 1;
-                at_line_start = false;
-                continue;
+            if in_markup && tick_count == 1 {
+                if apply_streaming_tail
+                    && let Some(dollar_end) =
+                        try_scan_backtick_opened_dollar_math(segment_text, cursor)
+                {
+                    let inner = &segment_text[(cursor + 1)..(dollar_end - 1)];
+                    let converted = convert_math_to_typst_with_fallback(inner, false, true);
+                    builder.push_replaced(&converted, cursor..dollar_end);
+                    cursor = dollar_end;
+                    at_line_start = false;
+                    continue;
+                }
+                if is_orphan_single_backtick_at(segment_text, cursor) {
+                    builder.push_replaced("\\`", cursor..(cursor + 1));
+                    cursor += 1;
+                    at_line_start = false;
+                    continue;
+                }
             }
             let (raw_end, closed) = scan_inline_backticks(bytes, cursor);
             let global_range = (base_offset + cursor)..(base_offset + raw_end);
@@ -968,6 +1870,7 @@ fn preprocess_typst_segment_inner(
                 && closed
                 && !closed_by_backtick
                 && !looks_like_latex_math(inner)
+                && !(apply_streaming_tail && might_need_native_math_repair(inner))
                 && (!has_both_spaces || standalone_on_line)
             {
                 builder.push_passthrough(&segment_text[cursor..math_end], cursor);
@@ -979,7 +1882,11 @@ fn preprocess_typst_segment_inner(
                 } else {
                     inner.to_string()
                 };
-                let converted = convert_math_to_typst(&closed_inner, display_mode);
+                let converted = convert_math_to_typst_with_fallback(
+                    &closed_inner,
+                    display_mode,
+                    apply_streaming_tail,
+                );
                 builder.push_replaced(&converted, cursor..math_end);
             }
             cursor = math_end;
@@ -2022,24 +2929,59 @@ fn looks_like_digit_led_math(between: &str) -> bool {
     let mut stack: Vec<char> = Vec::new();
     let mut unquoted = String::with_capacity(between.len());
     let mut in_string = false;
-    let mut escaped = false;
-    for character in between.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if character == '\\' {
-            escaped = true;
-            continue;
-        }
-        if character == '"' {
-            in_string = !in_string;
-            unquoted.push(' ');
-            continue;
-        }
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
         if in_string {
+            if byte == b'\\' {
+                index += next_escaped_step(between, index);
+                continue;
+            }
+            if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
             continue;
         }
+        if byte == b'\\' {
+            let cmd_start = index + 1;
+            let mut cmd_end = cmd_start;
+            while cmd_end < bytes.len() && bytes[cmd_end].is_ascii_alphabetic() {
+                cmd_end += 1;
+            }
+            if cmd_end > cmd_start {
+                let cmd_name = &between[cmd_start..cmd_end];
+                if LATEX_TEXT_COMMANDS.contains(&cmd_name) {
+                    let mut brace_pos = cmd_end;
+                    while brace_pos < bytes.len() && matches!(bytes[brace_pos], b' ' | b'\t' | b'*')
+                    {
+                        brace_pos += 1;
+                    }
+                    if bytes.get(brace_pos) == Some(&b'{') {
+                        let Some((_, after_group)) = extract_braced_group(between, brace_pos)
+                        else {
+                            return false;
+                        };
+                        unquoted.push(' ');
+                        index = after_group;
+                        continue;
+                    }
+                }
+                unquoted.push(' ');
+                index = cmd_end;
+                continue;
+            }
+            unquoted.push(' ');
+            index += next_escaped_step(between, index);
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            unquoted.push(' ');
+            index += 1;
+            continue;
+        }
+        let character = between[index..].chars().next().unwrap_or('\0');
         match character {
             '(' => stack.push(')'),
             '[' => stack.push(']'),
@@ -2052,6 +2994,7 @@ fn looks_like_digit_led_math(between: &str) -> bool {
             _ => {}
         }
         unquoted.push(character);
+        index += character.len_utf8();
     }
     if in_string || !stack.is_empty() {
         return false;
@@ -2536,6 +3479,123 @@ fn scan_inline_backticks(bytes: &[u8], start: usize) -> (usize, bool) {
         }
     }
     (len, false)
+}
+
+fn try_scan_backtick_opened_dollar_math(text: &str, tick_pos: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(tick_pos) != Some(&b'`')
+        || (tick_pos > 0 && bytes[tick_pos - 1] == b'`')
+        || bytes.get(tick_pos + 1) == Some(&b'`')
+        || !single_tick_has_open_polarity(text, tick_pos)
+    {
+        return None;
+    }
+
+    let line_start = text[..tick_pos].rfind('\n').map_or(0, |idx| idx + 1);
+    let line_end = find_line_end(bytes, tick_pos);
+
+    let content_start = tick_pos + 1;
+    let mut cursor = content_start;
+    let mut in_string = false;
+    let mut stack: Vec<char> = Vec::new();
+    let mut dollar_end = None;
+    while cursor < line_end {
+        let byte = bytes[cursor];
+        if byte == b'\\' {
+            cursor = (cursor + next_escaped_step(text, cursor)).min(line_end);
+            continue;
+        }
+        if byte == b'"' {
+            in_string = !in_string;
+            cursor += 1;
+            continue;
+        }
+        if !in_string {
+            match byte {
+                b'`' => return None,
+                b'(' => stack.push(')'),
+                b'[' => stack.push(']'),
+                b'{' => stack.push('}'),
+                b')' | b']' | b'}' => {
+                    if stack.pop() != Some(byte as char) {
+                        return None;
+                    }
+                }
+                b'$' if cursor > content_start
+                    && stack.is_empty()
+                    && !bytes[cursor - 1].is_ascii_whitespace()
+                    && bytes.get(cursor + 1).is_some_and(|after| {
+                        matches!(
+                            *after,
+                            b' ' | b'\t' | b'\n' | b'\r' | b',' | b')' | b']' | b'.' | b';' | b':'
+                        )
+                    }) =>
+                {
+                    dollar_end = Some(cursor + 1);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        cursor += 1;
+    }
+
+    let dollar_end = dollar_end?;
+
+    // Verify that once `tick_pos..dollar_end` is treated as math instead of an
+    // unclosed inline code span, every remaining single backtick on the line pairs
+    // cleanly with open/close polarity.
+    let mut remaining_ticks: Vec<usize> = Vec::new();
+    let mut scan = line_start;
+    while scan < line_end {
+        if scan == tick_pos {
+            scan = dollar_end;
+            continue;
+        }
+        match bytes[scan] {
+            b'\\' => {
+                scan = (scan + next_escaped_step(text, scan)).min(line_end);
+            }
+            b'$' if !is_prose_currency_dollar(text, scan) => {
+                let (math_end, _, _, _) = scan_dollar_math(bytes, scan);
+                scan = math_end.max(scan + 1);
+            }
+            b'`' => {
+                let mut run = 0usize;
+                while scan + run < line_end && bytes[scan + run] == b'`' {
+                    run += 1;
+                }
+                if run == 1 {
+                    remaining_ticks.push(scan);
+                    scan += 1;
+                } else {
+                    let (raw_end, closed) = scan_inline_backticks(&bytes[..line_end], scan);
+                    if closed && raw_end > scan {
+                        scan = raw_end;
+                    } else {
+                        scan += run;
+                    }
+                }
+            }
+            _ => {
+                scan += text[scan..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+
+    if !remaining_ticks.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut pair_iter = remaining_ticks.into_iter();
+    while let (Some(open_pos), Some(close_pos)) = (pair_iter.next(), pair_iter.next()) {
+        if !single_tick_has_open_polarity(text, open_pos)
+            || !single_tick_has_close_polarity(text, close_pos)
+        {
+            return None;
+        }
+    }
+
+    Some(dollar_end)
 }
 
 fn is_orphan_single_backtick_at(text: &str, tick_pos: usize) -> bool {
