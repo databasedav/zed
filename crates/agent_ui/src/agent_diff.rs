@@ -1574,7 +1574,9 @@ impl AgentDiff {
             | AcpThreadEvent::NoticesUpdated
             | AcpThreadEvent::SubagentSpawned(_)
             | AcpThreadEvent::SubagentAssociationUpdated
+            | AcpThreadEvent::EntriesPrepended(_)
             | AcpThreadEvent::EntriesRemoved(_)
+            | AcpThreadEvent::EarlierHistoryStateUpdated
             | AcpThreadEvent::ToolAuthorizationRequested(_)
             | AcpThreadEvent::ToolAuthorizationReceived(_)
             | AcpThreadEvent::ElicitationRequested(_)

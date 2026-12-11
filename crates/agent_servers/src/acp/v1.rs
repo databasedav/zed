@@ -82,6 +82,7 @@ const ZED_CREATE_THREAD_META_KEY: &str = "zed_create_thread";
 const ZED_RENAME_THREAD_META_KEY: &str = "zed_rename_thread";
 const ZED_REPARENT_THREAD_META_KEY: &str = "zed_reparent_thread";
 const ZED_MANAGE_THREAD_QUEUE_META_KEY: &str = "zed_manage_thread_queue";
+const ZED_LOAD_EARLIER_HISTORY_META_KEY: &str = "zed_load_earlier_history";
 
 fn is_zero_usize(value: &usize) -> bool {
     *value == 0
@@ -188,6 +189,49 @@ struct ZedTruncateSessionRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonRpcResponse)]
 #[serde(rename_all = "camelCase")]
 struct ZedTruncateSessionResponse {}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcNotification)]
+#[notification(method = "_zed/history_window")]
+#[serde(rename_all = "camelCase")]
+struct ZedHistoryWindowNotification {
+    session_id: acp::SessionId,
+    #[serde(default)]
+    has_earlier: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor: Option<String>,
+    #[serde(default)]
+    omitted_steps: usize,
+    #[serde(default)]
+    omitted_user_turns: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_zed/load_earlier_history", response = ZedLoadEarlierHistoryResponse)]
+#[serde(rename_all = "camelCase")]
+struct ZedLoadEarlierHistoryRequest {
+    session_id: acp::SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_steps: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_user_turns: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+struct ZedLoadEarlierHistoryResponse {
+    #[serde(default)]
+    updates: Vec<serde_json::Value>,
+    #[serde(default)]
+    has_earlier: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
+    #[serde(default)]
+    omitted_steps: usize,
+    #[serde(default)]
+    omitted_user_turns: usize,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
 #[request(method = "_zed/list_native_models", response = ZedListNativeModelsResponse)]
@@ -1051,6 +1095,10 @@ fn client_builder(
             on_notification!(handle_zed_discard_last_assistant_message),
             agent_client_protocol::on_receive_notification!(),
         )
+        .on_receive_notification(
+            on_notification!(handle_zed_history_window),
+            agent_client_protocol::on_receive_notification!(),
+        )
 }
 
 fn client_capabilities_for_agent(agent_id: &AgentId) -> acp::ClientCapabilities {
@@ -1070,6 +1118,7 @@ fn client_capabilities_for_agent(agent_id: &AgentId) -> acp::ClientCapabilities 
         (ZED_MANAGE_THREAD_QUEUE_META_KEY.into(), true.into()),
         (ZED_TRUNCATE_SESSION_META_KEY.into(), true.into()),
         (ZED_VALIDATE_TYPST_META_KEY.into(), true.into()),
+        (ZED_LOAD_EARLIER_HISTORY_META_KEY.into(), true.into()),
     ]);
 
     meta.insert("zed_markup_format".into(), "typst".into());
@@ -2865,6 +2914,49 @@ impl AgentConnection for AcpConnection {
             sessions: self.sessions.clone(),
             dispatch_tx: self.dispatch_tx.clone(),
         }) as _)
+    }
+
+    fn load_earlier_history(
+        &self,
+        session_id: &acp_v2::SessionId,
+        cursor: Option<&str>,
+        cx: &mut App,
+    ) -> Option<Task<Result<acp_thread::EarlierHistoryPage>>> {
+        let connection = self.connection.clone();
+        let session_id = acp::SessionId::new(session_id.0.clone());
+        let cursor = cursor.map(ToOwned::to_owned);
+        Some(cx.foreground_executor().spawn(async move {
+            let response = connection
+                .send_request(ZedLoadEarlierHistoryRequest {
+                    session_id,
+                    cursor,
+                    max_steps: None,
+                    min_user_turns: None,
+                })
+                .block_task()
+                .await
+                .map_err(map_acp_error)?;
+            let mut updates = Vec::with_capacity(response.updates.len());
+            for raw_update in response.updates {
+                match serde_json::from_value::<acp::SessionUpdate>(raw_update) {
+                    Ok(update) => updates.push(update),
+                    Err(error) => {
+                        log::debug!(
+                            "Skipping unrecognized earlier-history session update: {error}"
+                        );
+                    }
+                }
+            }
+            Ok(acp_thread::EarlierHistoryPage {
+                updates,
+                next_state: acp_thread::EarlierHistoryState {
+                    has_earlier: response.has_earlier,
+                    cursor: response.next_cursor.map(SharedString::from),
+                    omitted_steps: response.omitted_steps,
+                    omitted_user_turns: response.omitted_user_turns,
+                },
+            })
+        }))
     }
 
     fn session_modes(
@@ -12222,6 +12314,230 @@ exit 7
                 "messageId": "msg-42",
             })
         );
+
+        let history_window_notif = ZedHistoryWindowNotification {
+            session_id: acp::SessionId::new("sess-1"),
+            has_earlier: true,
+            cursor: Some("114486".to_string()),
+            omitted_steps: 114486,
+            omitted_user_turns: 42,
+        };
+        assert_eq!(history_window_notif.method(), "_zed/history_window");
+        let untyped_hw = history_window_notif.to_untyped_message().unwrap();
+        assert_eq!(untyped_hw.method, "_zed/history_window");
+        assert_eq!(
+            untyped_hw.params,
+            serde_json::json!({
+                "sessionId": "sess-1",
+                "hasEarlier": true,
+                "cursor": "114486",
+                "omittedSteps": 114486,
+                "omittedUserTurns": 42,
+            })
+        );
+
+        let load_earlier_req = ZedLoadEarlierHistoryRequest {
+            session_id: acp::SessionId::new("sess-1"),
+            cursor: Some("114486".to_string()),
+            max_steps: None,
+            min_user_turns: None,
+        };
+        assert_eq!(load_earlier_req.method(), "_zed/load_earlier_history");
+        let untyped_load_earlier = load_earlier_req.to_untyped_message().unwrap();
+        assert_eq!(untyped_load_earlier.method, "_zed/load_earlier_history");
+        assert_eq!(
+            untyped_load_earlier.params,
+            serde_json::json!({
+                "sessionId": "sess-1",
+                "cursor": "114486",
+            })
+        );
+    }
+
+    #[gpui::test]
+    async fn test_acp_history_window_and_load_earlier_history_rpc(cx: &mut gpui::TestAppContext) {
+        init_settings_test(cx);
+        let fs = project::FakeFs::new(cx.executor());
+        let project = Project::test(fs, [std::path::Path::new("/a")], cx).await;
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let seen_cursors: Arc<std::sync::Mutex<Vec<Option<String>>>> = Arc::default();
+
+        let agent_future = Agent
+            .v1()
+            .name("fake-earlier-history-agent")
+            .on_receive_request(
+                async move |req: acp::InitializeRequest, responder, _cx| {
+                    assert_eq!(
+                        req.client_capabilities
+                            .meta
+                            .as_ref()
+                            .and_then(|meta| meta.get(ZED_LOAD_EARLIER_HISTORY_META_KEY)),
+                        Some(&serde_json::Value::Bool(true))
+                    );
+                    responder.respond(
+                        acp::InitializeResponse::new(req.protocol_version).agent_capabilities(
+                            acp::AgentCapabilities::default().load_session(true),
+                        ),
+                    )
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_req: acp::LoadSessionRequest, responder, connection_cx| {
+                    connection_cx
+                        .send_notification(acp::SessionNotification::new(
+                            "sess-paged",
+                            acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
+                                acp::ContentBlock::Text(acp::TextContent::new("latest turn")),
+                            )),
+                        ))
+                        .ok();
+                    connection_cx
+                        .send_notification(ZedHistoryWindowNotification {
+                            session_id: acp::SessionId::new("sess-paged"),
+                            has_earlier: true,
+                            cursor: Some("100".to_string()),
+                            omitted_steps: 100,
+                            omitted_user_turns: 2,
+                        })
+                        .ok();
+                    responder.respond(acp::LoadSessionResponse::new())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                {
+                    let seen_cursors = seen_cursors.clone();
+                    async move |req: ZedLoadEarlierHistoryRequest, responder, _cx| {
+                        seen_cursors.lock().unwrap().push(req.cursor);
+                        responder.respond(ZedLoadEarlierHistoryResponse {
+                            updates: vec![
+                                serde_json::json!({
+                                    "sessionUpdate": "unknown_future_variant_should_skip",
+                                    "foo": "bar"
+                                }),
+                                serde_json::to_value(acp::SessionUpdate::UserMessageChunk(
+                                    acp::ContentChunk::new(acp::ContentBlock::Text(
+                                        acp::TextContent::new("older turn"),
+                                    )),
+                                ))
+                                .unwrap(),
+                            ],
+                            has_earlier: false,
+                            next_cursor: None,
+                            omitted_steps: 0,
+                            omitted_user_turns: 0,
+                        })
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_to(agent_transport);
+        let _agent_io_task = cx.background_executor.spawn(async move {
+            agent_future.await.ok();
+        });
+
+        let sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>> = Rc::default();
+        let client_session_list = Rc::new(RefCell::new(None));
+        let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded::<ForegroundWork>();
+        let (connection_tx, connection_rx) = futures::channel::oneshot::channel();
+        let client_future = connect_client_future(
+            "zed-earlier-history-test",
+            client_transport,
+            dispatch_tx.clone(),
+            connection_tx,
+            futures::future::pending(),
+        );
+        let client_io_task = cx.background_executor.spawn(async move {
+            client_future.await.ok();
+        });
+        let client_conn = connection_rx.await.expect("client connection");
+        let init_response = client_conn
+            .send_request(
+                acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                    client_capabilities_for_agent(&AgentId::new("test-agent")),
+                ),
+            )
+            .block_task()
+            .await
+            .expect("initialize");
+
+        let request_elicitations = cx.new(|_| ElicitationStore::default());
+        let dispatch_context = ClientContext {
+            sessions: sessions.clone(),
+            session_list: client_session_list,
+            request_elicitations: request_elicitations.clone(),
+            active_request_scopes: None,
+            pending_session_updates: None,
+            accepts_subagent_updates: false,
+            auth_status: Default::default(),
+        };
+        let dispatch_task = cx.spawn(async move |mut cx| {
+            use futures::StreamExt as _;
+            while let Some(work) = dispatch_rx.next().await {
+                work.run(&mut cx, &dispatch_context);
+            }
+        });
+        let agent_server_store =
+            project.read_with(cx, |project, _| project.agent_server_store().downgrade());
+        let connection = Rc::new(cx.update(|cx| {
+            AcpConnection::new_for_test(
+                client_conn,
+                sessions,
+                init_response.agent_capabilities,
+                false,
+                request_elicitations,
+                agent_server_store,
+                client_io_task,
+                dispatch_tx,
+                dispatch_task,
+                cx,
+            )
+        }));
+
+        let work_dirs = PathList::new(&[std::path::Path::new("/a")]);
+        let thread = cx
+            .update(|cx| {
+                connection.clone().load_session(
+                    acp_v2::SessionId::new("sess-paged"),
+                    project.clone(),
+                    work_dirs,
+                    None,
+                    cx,
+                )
+            })
+            .await
+            .expect("load_session");
+        cx.run_until_parked();
+
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.has_earlier_history());
+            assert_eq!(
+                thread.earlier_history_state().cursor.as_deref(),
+                Some("100")
+            );
+            assert_eq!(thread.earlier_history_state().omitted_user_turns, 2);
+            assert_eq!(thread.entries().len(), 1);
+        });
+
+        let prepended = thread
+            .update(cx, |thread, cx| thread.load_earlier_history(cx))
+            .await
+            .expect("load_earlier_history");
+        assert_eq!(prepended, 1);
+        assert_eq!(
+            seen_cursors.lock().unwrap().as_slice(),
+            &[Some("100".to_string())]
+        );
+
+        thread.read_with(cx, |thread, cx| {
+            assert!(!thread.has_earlier_history());
+            assert_eq!(thread.entries().len(), 2);
+            assert_eq!(
+                thread.to_markdown(cx),
+                "## User\n\nolder turn\n\n## User\n\nlatest turn\n\n"
+            );
+        });
     }
 
     #[gpui::test]
@@ -14227,6 +14543,35 @@ fn handle_zed_discard_last_assistant_message(
                 thread.discard_last_assistant_response(cx);
             })
             .ok();
+    }
+}
+
+fn handle_zed_history_window(
+    notification: ZedHistoryWindowNotification,
+    cx: &mut AsyncApp,
+    ctx: &ClientContext,
+) {
+    let session_id = acp_v2::SessionId::new(notification.session_id.0);
+    let thread = {
+        let sessions = ctx.sessions.borrow();
+        sessions
+            .get(&session_id)
+            .map(|session| session.thread.clone())
+    };
+    if let Some(thread) = thread {
+        thread
+            .update(cx, |thread, cx| {
+                thread.set_earlier_history_state(
+                    acp_thread::EarlierHistoryState {
+                        has_earlier: notification.has_earlier,
+                        cursor: notification.cursor.map(SharedString::from),
+                        omitted_steps: notification.omitted_steps,
+                        omitted_user_turns: notification.omitted_user_turns,
+                    },
+                    cx,
+                );
+            })
+            .log_err();
     }
 }
 

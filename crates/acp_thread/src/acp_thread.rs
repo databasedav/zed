@@ -4514,6 +4514,21 @@ struct RunningTurn {
     send_task: Task<()>,
 }
 
+fn is_transcript_entry_update(update: &acp_v1::SessionUpdate) -> bool {
+    matches!(
+        update,
+        acp_v1::SessionUpdate::UserMessageChunk(_)
+            | acp_v1::SessionUpdate::AgentMessageChunk(_)
+            | acp_v1::SessionUpdate::AgentThoughtChunk(_)
+            | acp_v1::SessionUpdate::ToolCall(_)
+            | acp_v1::SessionUpdate::ToolCallUpdate(_)
+            | acp_v1::SessionUpdate::CompactionUpdate(_)
+            | acp_v1::SessionUpdate::CompactionSummaryChunk(_)
+            | acp_v1::SessionUpdate::SessionMessage(_)
+            | acp_v1::SessionUpdate::SessionMessageChunk(_)
+    )
+}
+
 fn stop_reason_from_v1(reason: &acp_v1::StopReason) -> Option<acp_v2::StopReason> {
     Some(match reason {
         acp_v1::StopReason::EndTurn => acp_v2::StopReason::EndTurn,
@@ -4585,6 +4600,9 @@ pub struct AcpThread {
     pending_subagent_continuation: bool,
     separate_next_assistant_chunk: bool,
     loading_history: bool,
+    earlier_history: EarlierHistoryState,
+    loading_earlier_history_task: Option<Task<()>>,
+    loading_earlier_history_waiters: Vec<oneshot::Sender<Result<usize, Arc<anyhow::Error>>>>,
     idle_sleep_prevention: IdleSleepPrevention,
     /// Cross-thread automation hop depth for loop prevention. Human prompts reset
     /// this to 0; incoming cross-thread messages set it to sender_hop + 1.
@@ -4732,7 +4750,9 @@ pub enum AcpThreadEvent {
     NoticesUpdated,
     TokenUsageUpdated(OutputTokensUpdate),
     EntryUpdated(usize),
+    EntriesPrepended(usize),
     EntriesRemoved(Range<usize>),
+    EarlierHistoryStateUpdated,
     ToolAuthorizationRequested(PermissionRequestId),
     ToolAuthorizationReceived(PermissionRequestId),
     ElicitationRequested(ElicitationEntryId),
@@ -4878,6 +4898,8 @@ impl AcpThread {
                 | AcpThreadEvent::TitleUpdated
                 | AcpThreadEvent::NoticesUpdated
                 | AcpThreadEvent::TokenUsageUpdated(_)
+                | AcpThreadEvent::EntriesPrepended(_)
+                | AcpThreadEvent::EarlierHistoryStateUpdated
                 | AcpThreadEvent::Retry(_)
                 | AcpThreadEvent::SubagentSpawned(_)
                 | AcpThreadEvent::SubagentAssociationUpdated
@@ -4961,6 +4983,9 @@ impl AcpThread {
             pending_subagent_continuation: false,
             separate_next_assistant_chunk: false,
             loading_history: false,
+            earlier_history: EarlierHistoryState::default(),
+            loading_earlier_history_task: None,
+            loading_earlier_history_waiters: Vec::new(),
             idle_sleep_prevention: IdleSleepPrevention::Inactive,
             cancelling_follow_up_task: None,
             follow_up_interrupts_in_flight: 0,
@@ -5033,6 +5058,227 @@ impl AcpThread {
             }
             cx.notify();
         }
+    }
+
+    pub fn earlier_history_state(&self) -> &EarlierHistoryState {
+        &self.earlier_history
+    }
+
+    pub fn has_earlier_history(&self) -> bool {
+        self.earlier_history.has_earlier
+    }
+
+    pub fn is_loading_earlier_history(&self) -> bool {
+        self.loading_earlier_history_task.is_some()
+    }
+
+    pub fn set_earlier_history_state(
+        &mut self,
+        state: EarlierHistoryState,
+        cx: &mut Context<Self>,
+    ) {
+        if self.earlier_history != state {
+            self.earlier_history = state;
+            cx.emit(AcpThreadEvent::EarlierHistoryStateUpdated);
+            cx.notify();
+        }
+    }
+
+    /// Loads one older page of transcript history from the backend connection and
+    /// atomically prepends it ahead of existing entries. Concurrent calls coalesce
+    /// onto the in-flight request.
+    pub fn load_earlier_history(&mut self, cx: &mut Context<Self>) -> Task<Result<usize>> {
+        if self.loading_earlier_history_task.is_some() {
+            let (sender, receiver) = oneshot::channel();
+            self.loading_earlier_history_waiters.push(sender);
+            return cx.spawn(async move |_, _| match receiver.await {
+                Ok(Ok(prepended)) => Ok(prepended),
+                Ok(Err(error)) => Err(anyhow!("{error}")),
+                Err(_) => Ok(0),
+            });
+        }
+        if !self.earlier_history.has_earlier {
+            return Task::ready(Ok(0));
+        }
+        let Some(fetch_task) = self.connection.load_earlier_history(
+            &self.session_info.session_id,
+            self.earlier_history.cursor.as_deref(),
+            cx,
+        ) else {
+            return Task::ready(Ok(0));
+        };
+
+        let (sender, receiver) = oneshot::channel();
+        self.loading_earlier_history_waiters.push(sender);
+        self.loading_earlier_history_task = Some(cx.spawn(async move |this, cx| {
+            let result = fetch_task.await;
+            this.update(cx, |this, cx| {
+                this.loading_earlier_history_task = None;
+                let waiters = mem::take(&mut this.loading_earlier_history_waiters);
+                match result {
+                    Ok(page) => {
+                        let prepended = this.prepend_earlier_history_page(page, cx);
+                        for waiter in waiters {
+                            if waiter.send(Ok(prepended)).is_err() {
+                                log::debug!("Earlier history waiter was dropped");
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let shared_error = Arc::new(error);
+                        cx.emit(AcpThreadEvent::EarlierHistoryStateUpdated);
+                        cx.notify();
+                        for waiter in waiters {
+                            if waiter.send(Err(shared_error.clone())).is_err() {
+                                log::debug!("Earlier history waiter was dropped");
+                            }
+                        }
+                    }
+                }
+            })
+            .log_err();
+        }));
+        cx.emit(AcpThreadEvent::EarlierHistoryStateUpdated);
+        cx.notify();
+
+        cx.spawn(async move |_, _| match receiver.await {
+            Ok(Ok(prepended)) => Ok(prepended),
+            Ok(Err(error)) => Err(anyhow!("{error}")),
+            Err(_) => Ok(0),
+        })
+    }
+
+    fn new_history_staging(&self) -> Self {
+        Self {
+            parent_session_id: self.parent_session_id.clone(),
+            session_info: self.session_info.clone(),
+            action_log: self.action_log.clone(),
+            shared_buffers: Default::default(),
+            entries: Default::default(),
+            notices: Vec::new(),
+            next_notice_id: 0,
+            elicitations: ElicitationStore::default(),
+            permission_requests: IndexMap::default(),
+            subagents: IndexMap::default(),
+            subagent_association: None,
+            plans: HashMap::default(),
+            visible_plan: None,
+            plan_change_count: 0,
+            provisional_title: None,
+            project: self.project.clone(),
+            running_turn: None,
+            turn_id: 0,
+            submissions: SessionSubmissions::new(SubmissionTransport::Completion),
+            activity: SessionActivity::default(),
+            received_session_state: false,
+            subagent_outcomes: Vec::new(),
+            reported_usage: None,
+            reported_live_telemetry: None,
+            local_stream_tracker: LocalStreamTracker::default(),
+            connection: self.connection.clone(),
+            token_usage: None,
+            usage_meta: None,
+            cost: None,
+            prompt_capabilities: self.prompt_capabilities.clone(),
+            available_commands: Vec::new(),
+            _observe_prompt_capabilities: Task::ready(Ok(())),
+            _idle_sleep_subscriptions: Vec::new(),
+            terminals: HashMap::default(),
+            pending_terminal_output: HashMap::default(),
+            pending_terminal_exit: HashMap::default(),
+            had_error: false,
+            local_execution_error: None,
+            draft_prompt: None,
+            draft_prompt_revision: 0,
+            ui_scroll_position: None,
+            streaming_text_buffer: None,
+            end_turn_at_next_boundary: false,
+            pending_subagent_continuation: false,
+            separate_next_assistant_chunk: false,
+            loading_history: true,
+            earlier_history: EarlierHistoryState::default(),
+            loading_earlier_history_task: None,
+            loading_earlier_history_waiters: Vec::new(),
+            idle_sleep_prevention: IdleSleepPrevention::Inactive,
+            cancelling_follow_up_task: None,
+            follow_up_interrupts_in_flight: 0,
+            cross_thread_hop: 0,
+            queued_user_message_meta: std::collections::VecDeque::new(),
+            image_claims: HashMap::default(),
+            claimed_entry_count: 0,
+        }
+    }
+
+    pub fn prepend_earlier_history_page(
+        &mut self,
+        page: EarlierHistoryPage,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        // Replay older updates into an isolated staging thread so concurrent live
+        // streaming, timers, usage, plans, and titles on `self` are untouched.
+        let staging = cx.new(|_| self.new_history_staging());
+        let (prepended, staged_terminals) = staging.update(cx, |staging, cx| {
+            for update in page.updates {
+                if !is_transcript_entry_update(&update) {
+                    continue;
+                }
+                if let Err(error) = staging.handle_session_update(update, cx) {
+                    log::debug!("Skipping malformed earlier-history update: {error}");
+                }
+            }
+            staging.flush_streaming_text(cx);
+            (
+                mem::take(&mut staging.entries),
+                mem::take(&mut staging.terminals),
+            )
+        });
+        drop(staging);
+
+        for (terminal_id, terminal) in staged_terminals {
+            self.terminals.entry(terminal_id).or_insert(terminal);
+        }
+
+        self.earlier_history = page.next_state;
+        let prepended_count = prepended.len();
+        if prepended_count > 0 {
+            self.entries.splice(0..0, prepended);
+            if let Some(running_turn) = self.running_turn.as_mut() {
+                running_turn.first_entry_index = running_turn
+                    .first_entry_index
+                    .saturating_add(prepended_count);
+            }
+            self.activity.shift_entry_indices(prepended_count);
+            for (entry_count, _) in &mut self.subagent_outcomes {
+                *entry_count = entry_count.saturating_add(prepended_count);
+            }
+            if let Some(scroll_position) = self.ui_scroll_position.as_mut() {
+                scroll_position.item_ix = scroll_position.item_ix.saturating_add(prepended_count);
+            }
+            if let Some(buffer) = self.streaming_text_buffer.as_mut() {
+                buffer.target.entry_index =
+                    buffer.target.entry_index.saturating_add(prepended_count);
+            }
+            for ix in 0..prepended_count {
+                self.claim_images(ix, cx);
+            }
+            self.claimed_entry_count = self.claimed_entry_count.saturating_add(prepended_count);
+
+            let prepended_tool_call_ids = self.entries[..prepended_count]
+                .iter()
+                .filter_map(|entry| match entry {
+                    AgentThreadEntry::ToolCall(call) => Some(call.id.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            for tool_call_id in prepended_tool_call_ids {
+                self.resolve_locations(tool_call_id, cx);
+            }
+            cx.emit(AcpThreadEvent::EntriesPrepended(prepended_count));
+        }
+
+        cx.emit(AcpThreadEvent::EarlierHistoryStateUpdated);
+        cx.notify();
+        prepended_count
     }
 
     pub fn parent_session_id(&self) -> Option<&acp_v2::SessionId> {
@@ -31018,5 +31264,148 @@ mod tests {
                 other => panic!("expected live AssistantMessage, got {other:?}"),
             }
         });
+    }
+
+    #[gpui::test]
+    async fn test_load_earlier_history_prepends_entries_and_shifts_indices(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let connection =
+            Rc::new(StubAgentConnection::new().with_load_earlier_history_support(true));
+        let thread = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), PathList::default(), cx)
+            })
+            .await
+            .unwrap();
+
+        let observed_events = Rc::new(RefCell::new(Vec::<String>::new()));
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&thread, {
+                let observed_events = observed_events.clone();
+                move |_, event, _| match event {
+                    AcpThreadEvent::EntriesPrepended(count) => {
+                        observed_events
+                            .borrow_mut()
+                            .push(format!("prepended:{count}"));
+                    }
+                    AcpThreadEvent::EarlierHistoryStateUpdated => {
+                        observed_events.borrow_mut().push("state_updated".into());
+                    }
+                    _ => {}
+                }
+            })
+        });
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::SessionInfoUpdate(
+                        acp_v1::SessionInfoUpdate::new().title("Live Thread Title"),
+                    ),
+                    cx,
+                )
+                .unwrap();
+            thread.set_earlier_history_state(
+                EarlierHistoryState {
+                    has_earlier: true,
+                    cursor: Some("100".into()),
+                    omitted_steps: 100,
+                    omitted_user_turns: 3,
+                },
+                cx,
+            );
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk::new(
+                        acp_v1::ContentBlock::Text(acp_v1::TextContent::new("recent user")),
+                    )),
+                    cx,
+                )
+                .unwrap();
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                        acp_v1::ContentBlock::Text(acp_v1::TextContent::new("recent assistant")),
+                    )),
+                    cx,
+                )
+                .unwrap();
+            thread.set_ui_scroll_position(Some(gpui::ListOffset {
+                item_ix: 1,
+                offset_in_item: gpui::px(12.),
+            }));
+        });
+
+        let deferred = connection.defer_next_earlier_history_page();
+        let (task_a, task_b) = thread.update(cx, |thread, cx| {
+            let task_a = thread.load_earlier_history(cx);
+            let task_b = thread.load_earlier_history(cx);
+            assert!(thread.is_loading_earlier_history());
+            (task_a, task_b)
+        });
+
+        // Concurrent requests coalesce onto a single connection RPC.
+        let calls = connection.take_load_earlier_history_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1.as_deref(), Some("100"));
+
+        deferred
+            .send(Ok(EarlierHistoryPage {
+                updates: vec![
+                    acp_v1::SessionUpdate::SessionInfoUpdate(
+                        acp_v1::SessionInfoUpdate::new().title("Stale Historical Title"),
+                    ),
+                    acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk::new(
+                        acp_v1::ContentBlock::Text(acp_v1::TextContent::new("earlier user")),
+                    )),
+                    acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                        acp_v1::ContentBlock::Text(acp_v1::TextContent::new("earlier assistant")),
+                    )),
+                ],
+                next_state: EarlierHistoryState {
+                    has_earlier: false,
+                    cursor: None,
+                    omitted_steps: 0,
+                    omitted_user_turns: 0,
+                },
+            }))
+            .unwrap();
+
+        assert_eq!(task_a.await.unwrap(), 2);
+        assert_eq!(task_b.await.unwrap(), 2);
+
+        thread.read_with(cx, |thread, cx| {
+            assert!(!thread.is_loading_earlier_history());
+            assert!(!thread.has_earlier_history());
+            assert_eq!(thread.title().as_deref(), Some("Live Thread Title"));
+            assert_eq!(thread.entries().len(), 4);
+            assert_eq!(thread.claimed_entry_count, 4);
+            assert_eq!(
+                thread.ui_scroll_position(),
+                Some(gpui::ListOffset {
+                    item_ix: 3,
+                    offset_in_item: gpui::px(12.),
+                })
+            );
+            assert_eq!(
+                thread.to_markdown(cx),
+                concat!(
+                    "## User\n\nearlier user\n\n",
+                    "## Assistant\n\nearlier assistant\n\n",
+                    "## User\n\nrecent user\n\n",
+                    "## Assistant\n\nrecent assistant\n\n",
+                )
+            );
+            match &thread.entries()[0] {
+                AgentThreadEntry::UserMessage(msg) => assert_eq!(msg.timestamp, None),
+                other => panic!("expected prepended UserMessage, got {other:?}"),
+            }
+        });
+        assert!(observed_events.borrow().iter().any(|e| e == "prepended:2"));
     }
 }

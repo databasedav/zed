@@ -385,27 +385,60 @@ impl EntryViewState {
                         editor.set_source_message(source_blocks, window, cx);
                         editor
                     });
-                    cx.subscribe(&message_editor, move |_, editor, event, cx| {
-                        cx.emit(EntryViewEvent {
-                            entry_index: index,
-                            view_event: ViewEvent::MessageEditorEvent(editor, event.clone()),
-                        })
-                    })
-                    .detach();
-                    let inner_editor = message_editor.read(cx).editor().clone();
-                    cx.subscribe(&inner_editor, move |_, editor, event: &EditorEvent, cx| {
-                        if matches!(event, EditorEvent::SelectionsChanged { local: true }) {
+                    cx.subscribe(&message_editor, move |this, editor, event, cx| {
+                        if let Some(entry_index) = this.entries.iter().position(|entry| {
+                            matches!(
+                                entry,
+                                Entry::UserMessage {
+                                    editor: existing,
+                                    ..
+                                } if existing == &editor
+                            )
+                        }) {
                             cx.emit(EntryViewEvent {
-                                entry_index: index,
-                                view_event: ViewEvent::MessageEditorSelectionChanged(editor),
+                                entry_index,
+                                view_event: ViewEvent::MessageEditorEvent(editor, event.clone()),
                             });
                         }
                     })
                     .detach();
-                    cx.observe(&inner_editor, move |_, editor, cx| {
-                        if editor.read(cx).has_autoscroll_request() {
+                    let inner_editor = message_editor.read(cx).editor().clone();
+                    cx.subscribe(
+                        &inner_editor,
+                        move |this, editor, event: &EditorEvent, cx| {
+                            if matches!(event, EditorEvent::SelectionsChanged { local: true })
+                                && let Some(entry_index) = this.entries.iter().position(|entry| {
+                                    matches!(
+                                        entry,
+                                        Entry::UserMessage {
+                                            editor: existing,
+                                            ..
+                                        } if existing.read(cx).editor() == &editor
+                                    )
+                                })
+                            {
+                                cx.emit(EntryViewEvent {
+                                    entry_index,
+                                    view_event: ViewEvent::MessageEditorSelectionChanged(editor),
+                                });
+                            }
+                        },
+                    )
+                    .detach();
+                    cx.observe(&inner_editor, move |this, editor, cx| {
+                        if editor.read(cx).has_autoscroll_request()
+                            && let Some(entry_index) = this.entries.iter().position(|entry| {
+                                matches!(
+                                    entry,
+                                    Entry::UserMessage {
+                                        editor: existing,
+                                        ..
+                                    } if existing.read(cx).editor() == &editor
+                                )
+                            })
+                        {
                             cx.emit(EntryViewEvent {
-                                entry_index: index,
+                                entry_index,
                                 view_event: ViewEvent::MessageEditorSelectionChanged(editor),
                             });
                         }
@@ -539,13 +572,23 @@ impl EntryViewState {
                                 create_multibuffer_diff_editor(multibuffer.clone(), window, cx);
                             cx.subscribe(&editor, {
                                 let diff = diff.clone();
-                                let entry_index = index;
-                                move |_this, _editor, event: &EditorEvent, cx| {
+                                move |this, _editor, event: &EditorEvent, cx| {
                                     if let EditorEvent::OpenExcerptsRequested {
                                         selections_by_buffer,
                                         split,
                                     } = event
                                     {
+                                        let Some(entry_index) =
+                                            this.entries.iter().position(|entry| {
+                                                matches!(
+                                                    entry,
+                                                    Entry::ToolCall(tool_call)
+                                                        if tool_call.content.contains_key(&diff_id)
+                                                )
+                                            })
+                                        else {
+                                            return;
+                                        };
                                         if let Some((buffer_id, (ranges, _))) =
                                             selections_by_buffer.iter().next()
                                         {
@@ -668,6 +711,43 @@ impl EntryViewState {
         } else {
             self.entries[index] = entry;
         }
+    }
+
+    pub fn prepend_entries(
+        &mut self,
+        count: usize,
+        thread: &Entity<AcpThread>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let existing = std::mem::take(&mut self.entries);
+        self.expanded_compactions = self
+            .expanded_compactions
+            .iter()
+            .map(|&entry_ix| entry_ix.saturating_add(count))
+            .collect();
+        self.expanded_thinking_blocks = self
+            .expanded_thinking_blocks
+            .iter()
+            .map(|&(entry_ix, chunk_ix)| (entry_ix.saturating_add(count), chunk_ix))
+            .collect();
+        self.user_toggled_thinking_blocks = self
+            .user_toggled_thinking_blocks
+            .iter()
+            .map(|&(entry_ix, chunk_ix)| (entry_ix.saturating_add(count), chunk_ix))
+            .collect();
+        self.auto_expanded_thinking_block = self
+            .auto_expanded_thinking_block
+            .map(|(entry_ix, chunk_ix)| (entry_ix.saturating_add(count), chunk_ix));
+
+        self.entries.reserve(count + existing.len());
+        for index in 0..count {
+            self.sync_entry_initial(index, thread, window, cx);
+        }
+        self.entries.extend(existing);
     }
 
     pub fn remove(&mut self, range: Range<usize>) {

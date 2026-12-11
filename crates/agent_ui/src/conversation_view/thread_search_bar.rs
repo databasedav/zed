@@ -201,6 +201,7 @@ impl ThreadSearchBar {
                         event,
                         AcpThreadEvent::NewEntry
                             | AcpThreadEvent::EntryUpdated(_)
+                            | AcpThreadEvent::EntriesPrepended(_)
                             | AcpThreadEvent::EntriesRemoved(_)
                     )
                 {

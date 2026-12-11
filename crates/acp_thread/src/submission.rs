@@ -436,6 +436,10 @@ impl SessionActivity {
         self.first_entry_index
     }
 
+    pub(crate) fn shift_entry_indices(&mut self, delta: usize) {
+        self.first_entry_index = self.first_entry_index.saturating_add(delta);
+    }
+
     pub(crate) fn update(&mut self, state: acp_v2::StateUpdate, first_entry_index: usize) {
         self.state = Some(state);
         let current = self.phase();

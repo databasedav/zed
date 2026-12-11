@@ -114,6 +114,22 @@ pub struct StreamingLoadSession {
     pub ready: Task<Result<()>>,
 }
 
+/// Pagination metadata for sessions whose initial replay loaded only a recent window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EarlierHistoryState {
+    pub has_earlier: bool,
+    pub cursor: Option<SharedString>,
+    pub omitted_steps: usize,
+    pub omitted_user_turns: usize,
+}
+
+/// One page of older session updates returned by [`AgentConnection::load_earlier_history`].
+#[derive(Clone, Debug, Default)]
+pub struct EarlierHistoryPage {
+    pub updates: Vec<acp_v1::SessionUpdate>,
+    pub next_state: EarlierHistoryState,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AgentDescriptionFormat {
     #[default]
@@ -183,6 +199,17 @@ pub trait AgentConnection {
         _title: Option<SharedString>,
         _cx: &mut App,
     ) -> Option<Task<Result<StreamingLoadSession>>> {
+        None
+    }
+
+    /// Fetch an older page of session history strictly before `cursor` (or the
+    /// earliest currently loaded window boundary when `cursor` is `None`).
+    fn load_earlier_history(
+        &self,
+        _session_id: &acp_v2::SessionId,
+        _cursor: Option<&str>,
+        _cx: &mut App,
+    ) -> Option<Task<Result<EarlierHistoryPage>>> {
         None
     }
 
@@ -1157,6 +1184,10 @@ mod test_support {
         supports_subagent_messaging: bool,
         subagent_message_calls:
             Arc<Mutex<Vec<(acp_v2::SessionId, acp_v2::SessionId, String, bool)>>>,
+        supports_load_earlier_history: bool,
+        load_earlier_history_calls: Arc<Mutex<Vec<(acp_v2::SessionId, Option<String>)>>>,
+        next_earlier_history_pages:
+            Arc<Mutex<VecDeque<oneshot::Receiver<Result<EarlierHistoryPage>>>>>,
         agent_id: AgentId,
         telemetry_id: SharedString,
         prompt_capabilities_rx: watch::Receiver<acp_v2::PromptCapabilities>,
@@ -1214,6 +1245,9 @@ mod test_support {
                 steer_at_boundary_calls: Default::default(),
                 supports_subagent_messaging: false,
                 subagent_message_calls: Default::default(),
+                supports_load_earlier_history: false,
+                load_earlier_history_calls: Default::default(),
+                next_earlier_history_pages: Default::default(),
                 agent_id: AgentId::new("stub"),
                 telemetry_id: "stub".into(),
                 prompt_capabilities_rx: watch::Receiver::constant(
@@ -1314,6 +1348,29 @@ mod test_support {
             let (sender, receiver) = oneshot::channel();
             self.next_close_responses.lock().push_back(receiver);
             sender
+        }
+
+        pub fn with_load_earlier_history_support(mut self, supports: bool) -> Self {
+            self.supports_load_earlier_history = supports;
+            self
+        }
+
+        pub fn enqueue_earlier_history_page(&self, page: Result<EarlierHistoryPage>) {
+            let (sender, receiver) = oneshot::channel();
+            assert!(sender.send(page).is_ok());
+            self.next_earlier_history_pages.lock().push_back(receiver);
+        }
+
+        pub fn defer_next_earlier_history_page(
+            &self,
+        ) -> oneshot::Sender<Result<EarlierHistoryPage>> {
+            let (sender, receiver) = oneshot::channel();
+            self.next_earlier_history_pages.lock().push_back(receiver);
+            sender
+        }
+
+        pub fn take_load_earlier_history_calls(&self) -> Vec<(acp_v2::SessionId, Option<String>)> {
+            std::mem::take(&mut *self.load_earlier_history_calls.lock())
         }
 
         /// Makes a session this connection did not create, such as an ACP subagent, known to
@@ -1751,6 +1808,23 @@ mod test_support {
                 match self.next_title_response.lock().take() {
                     Some(response) => cx.spawn(async move |_| response.await?),
                     None => Task::ready(Ok(title)),
+                }
+            })
+        }
+
+        fn load_earlier_history(
+            &self,
+            session_id: &acp_v2::SessionId,
+            cursor: Option<&str>,
+            cx: &mut App,
+        ) -> Option<Task<Result<EarlierHistoryPage>>> {
+            self.supports_load_earlier_history.then(|| {
+                self.load_earlier_history_calls
+                    .lock()
+                    .push((session_id.clone(), cursor.map(ToOwned::to_owned)));
+                match self.next_earlier_history_pages.lock().pop_front() {
+                    Some(receiver) => cx.spawn(async move |_| receiver.await?),
+                    None => Task::ready(Ok(EarlierHistoryPage::default())),
                 }
             })
         }

@@ -852,6 +852,19 @@ struct AgentMessageFeedItem {
     card: AgentMessageCardModel,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EarlierNavigationKind {
+    PreviousChatMessage,
+    PreviousTranscriptEntry,
+    PreviousUserMessageScroll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingEarlierNavigation {
+    kind: EarlierNavigationKind,
+    remaining_pages: usize,
+}
+
 pub struct ThreadView {
     pub(crate) root_thread_id: ThreadId,
     pub session_id: acp_v2::SessionId,
@@ -928,6 +941,11 @@ pub struct ThreadView {
     _save_task: Option<Task<()>>,
     _draft_resolve_task: Option<Task<()>>,
     _sandbox_status_refresh_task: Option<Task<()>>,
+    pending_earlier_navigation: Option<PendingEarlierNavigation>,
+    _load_earlier_history_task: Option<Task<()>>,
+    load_earlier_history_generation: u64,
+    last_scroll_top_for_earlier_history: Option<ListOffset>,
+    at_top_for_earlier_history: bool,
     pub hovered_edited_file_buttons: Option<usize>,
     pub current_submission: Option<SubmissionId>,
     revealed_unsettled_submissions: HashSet<SubmissionId>,
@@ -1675,6 +1693,11 @@ impl ThreadView {
             _save_task: None,
             _draft_resolve_task: None,
             _sandbox_status_refresh_task: None,
+            pending_earlier_navigation: None,
+            _load_earlier_history_task: None,
+            load_earlier_history_generation: 0,
+            last_scroll_top_for_earlier_history: None,
+            at_top_for_earlier_history: false,
             hovered_edited_file_buttons: None,
             current_submission,
             revealed_unsettled_submissions,
@@ -1708,22 +1731,47 @@ impl ThreadView {
         let thread_view = cx.entity().downgrade();
 
         this.list_state
-            .set_scroll_handler(move |_event, _window, cx| {
+            .set_scroll_handler(move |event, _window, cx| {
                 let list_state = list_state_for_scroll.clone();
                 let thread_view = thread_view.clone();
+                let is_scrolled = event.is_scrolled;
+                let is_following_tail = event.is_following_tail;
                 // N.B. We must defer because the scroll handler is called while the
                 // ListState's RefCell is mutably borrowed. Reading logical_scroll_top()
                 // directly would panic from a double borrow.
                 cx.defer(move |cx| {
                     let scroll_top = list_state.logical_scroll_top();
-                    let _ = thread_view.update(cx, |this, cx| {
-                        if let Some(thread) = this.as_native_thread(cx) {
-                            thread.update(cx, |thread, _cx| {
-                                thread.set_ui_scroll_position(Some(scroll_top));
+                    if thread_view
+                        .update(cx, |this, cx| {
+                            if let Some(thread) = this.as_native_thread(cx) {
+                                thread.update(cx, |thread, _cx| {
+                                    thread.set_ui_scroll_position(Some(scroll_top));
+                                });
+                            }
+                            let is_at_top =
+                                scroll_top.item_ix == 0 && scroll_top.offset_in_item <= px(2.);
+                            let prev_top = this.last_scroll_top_for_earlier_history;
+                            this.last_scroll_top_for_earlier_history = Some(scroll_top);
+                            let scrolled_upward = prev_top.is_some_and(|prev| {
+                                scroll_top.item_ix < prev.item_ix
+                                    || (scroll_top.item_ix == prev.item_ix
+                                        && scroll_top.offset_in_item < prev.offset_in_item)
                             });
-                        }
-                        this.schedule_save(cx);
-                    });
+                            if this.at_top_for_earlier_history != is_at_top {
+                                this.at_top_for_earlier_history = is_at_top;
+                                if this.thread.read(cx).has_earlier_history() {
+                                    cx.notify();
+                                }
+                            }
+                            if is_scrolled && !is_following_tail && is_at_top && scrolled_upward {
+                                this.request_load_earlier_history(cx);
+                            }
+                            this.schedule_save(cx);
+                        })
+                        .is_err()
+                    {
+                        log::debug!("ThreadView dropped before deferred scroll update");
+                    }
                 });
             });
 
@@ -13295,25 +13343,289 @@ impl ThreadView {
         self.scroll_to_end(cx);
     }
 
+    pub(crate) fn request_load_earlier_history(&mut self, cx: &mut Context<Self>) {
+        let should_load = {
+            let thread = self.thread.read(cx);
+            thread.has_earlier_history() && !thread.is_loading_earlier_history()
+        };
+        if !should_load {
+            return;
+        }
+        self.load_earlier_history_generation = self.load_earlier_history_generation.wrapping_add(1);
+        let generation = self.load_earlier_history_generation;
+        let thread = self.thread.clone();
+        self._load_earlier_history_task = Some(cx.spawn(async move |this, cx| {
+            let load_task = thread.update(cx, |thread, cx| thread.load_earlier_history(cx));
+            match load_task.await {
+                Ok(0) => {
+                    this.update(cx, |this, cx| {
+                        if this.load_earlier_history_generation == generation {
+                            this._load_earlier_history_task = None;
+                        }
+                        if let Some(pending) = this.pending_earlier_navigation.take() {
+                            if pending.remaining_pages > 1
+                                && this.thread.read(cx).has_earlier_history()
+                            {
+                                this.pending_earlier_navigation = Some(PendingEarlierNavigation {
+                                    kind: pending.kind,
+                                    remaining_pages: pending.remaining_pages - 1,
+                                });
+                                this.request_load_earlier_history(cx);
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .log_err();
+                }
+                Ok(_) => {
+                    this.update(cx, |this, cx| {
+                        if this.load_earlier_history_generation == generation {
+                            this._load_earlier_history_task = None;
+                        }
+                        cx.notify();
+                    })
+                    .log_err();
+                }
+                Err(error) => {
+                    log::warn!("Failed to load earlier thread history: {error:#}");
+                    this.update(cx, |this, cx| {
+                        if this.load_earlier_history_generation == generation {
+                            this._load_earlier_history_task = None;
+                        }
+                        this.pending_earlier_navigation = None;
+                        cx.notify();
+                    })
+                    .log_err();
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn handle_entries_prepended(
+        &mut self,
+        count: usize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(selected) = self.selected_transcript_entry.as_mut() {
+            *selected = selected.saturating_add(count);
+        }
+        if let Some(editing) = self.editing_message.as_mut() {
+            *editing = editing.saturating_add(count);
+        }
+        self.markdown_source_editors = std::mem::take(&mut self.markdown_source_editors)
+            .into_iter()
+            .map(|(entry_index, editor)| (entry_index.saturating_add(count), editor))
+            .collect();
+        self.painted_entry_editor_layouts = std::mem::take(&mut self.painted_entry_editor_layouts)
+            .into_iter()
+            .map(|(entry_index, layout)| (entry_index.saturating_add(count), layout))
+            .collect();
+        if let Some(last_scroll_top) = self.last_scroll_top_for_earlier_history.as_mut() {
+            last_scroll_top.item_ix = last_scroll_top.item_ix.saturating_add(count);
+        }
+
+        if let Some(pending) = self.pending_earlier_navigation.take() {
+            let entries = self.thread.read(cx).entries();
+            let search_end = match pending.kind {
+                EarlierNavigationKind::PreviousChatMessage
+                | EarlierNavigationKind::PreviousTranscriptEntry => self
+                    .selected_transcript_entry
+                    .unwrap_or(count)
+                    .min(entries.len()),
+                EarlierNavigationKind::PreviousUserMessageScroll => count.min(entries.len()),
+            };
+            let target = (0..search_end).rev().find(|&index| {
+                entries
+                    .get(index)
+                    .is_some_and(|entry| self.matches_earlier_navigation(pending.kind, entry, cx))
+            });
+            if let Some(target) = target {
+                match pending.kind {
+                    EarlierNavigationKind::PreviousChatMessage
+                    | EarlierNavigationKind::PreviousTranscriptEntry => {
+                        self.select_transcript_entry(target, cx);
+                    }
+                    EarlierNavigationKind::PreviousUserMessageScroll => {
+                        self.list_state.scroll_to(ListOffset {
+                            item_ix: target,
+                            offset_in_item: px(0.),
+                        });
+                    }
+                }
+                self.maybe_prefetch_earlier_history_for(pending.kind, target, cx);
+            } else if pending.remaining_pages > 1 && self.thread.read(cx).has_earlier_history() {
+                self.pending_earlier_navigation = Some(PendingEarlierNavigation {
+                    kind: pending.kind,
+                    remaining_pages: pending.remaining_pages - 1,
+                });
+                self.request_load_earlier_history(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_earlier_history_state_updated(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.thread.read(cx).has_earlier_history()
+            && !self.thread.read(cx).is_loading_earlier_history()
+        {
+            self.pending_earlier_navigation = None;
+        }
+        cx.notify();
+    }
+
+    fn matches_earlier_navigation(
+        &self,
+        kind: EarlierNavigationKind,
+        entry: &AgentThreadEntry,
+        cx: &App,
+    ) -> bool {
+        match kind {
+            EarlierNavigationKind::PreviousChatMessage => {
+                Self::is_navigable_chat_message_entry(entry, self.is_subagent(), cx)
+            }
+            EarlierNavigationKind::PreviousTranscriptEntry => {
+                Self::is_navigable_transcript_entry(entry, cx)
+            }
+            EarlierNavigationKind::PreviousUserMessageScroll => {
+                self.thread.read(cx).is_user_authored_scroll_target(entry)
+            }
+        }
+    }
+
+    fn maybe_prefetch_earlier_history_for(
+        &mut self,
+        kind: EarlierNavigationKind,
+        current_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.thread.read(cx).has_earlier_history() {
+            return;
+        }
+        let entries = self.thread.read(cx).entries();
+        let has_older_loaded_match = (0..current_index).any(|index| {
+            entries
+                .get(index)
+                .is_some_and(|entry| self.matches_earlier_navigation(kind, entry, cx))
+        });
+        if !has_older_loaded_match {
+            self.request_load_earlier_history(cx);
+        }
+    }
+
+    fn render_earlier_history_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let thread = self.thread.read(cx);
+        let is_loading = thread.is_loading_earlier_history();
+        let state = thread.earlier_history_state();
+        let has_earlier = state.has_earlier;
+        let omitted_user_turns = state.omitted_user_turns;
+
+        let scroll_top = self.list_state.logical_scroll_top();
+        let is_at_top = scroll_top.item_ix == 0 && scroll_top.offset_in_item <= px(2.);
+        let show_loading = is_loading && (is_at_top || self.pending_earlier_navigation.is_some());
+        let show_load_button = !is_loading && has_earlier && is_at_top;
+
+        if !show_loading && !show_load_button {
+            return None;
+        }
+
+        let label: SharedString = if is_loading {
+            "Loading earlier messages…".into()
+        } else if omitted_user_turns == 1 {
+            "Load earlier messages (1 older turn)".into()
+        } else if omitted_user_turns > 1 {
+            format!("Load earlier messages ({omitted_user_turns} older turns)").into()
+        } else {
+            "Load earlier messages".into()
+        };
+
+        Some(
+            h_flex()
+                .absolute()
+                .top_2()
+                .left_0()
+                .right_0()
+                .justify_center()
+                .child(
+                    h_flex()
+                        .id("load-earlier-history-pill")
+                        .occlude()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_full()
+                        .bg(cx.theme().colors().elevated_surface_background)
+                        .border_1()
+                        .border_color(cx.theme().colors().border_variant)
+                        .shadow_md()
+                        .when(!is_loading, |this| {
+                            this.cursor_pointer()
+                                .hover(|style| style.bg(cx.theme().colors().element_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request_load_earlier_history(cx);
+                                }))
+                        })
+                        .child(if is_loading {
+                            Icon::new(IconName::LoadCircle)
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted)
+                                .with_rotate_animation(2)
+                                .into_any_element()
+                        } else {
+                            Icon::new(IconName::ArrowUp)
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted)
+                                .into_any_element()
+                        })
+                        .child(
+                            Label::new(label)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn scroll_output_to_previous_message(
         &mut self,
         _: &ScrollOutputToPreviousMessage,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let thread = self.thread.read(cx);
-        let entries = thread.entries();
         let current_ix = self.list_state.logical_scroll_top().item_ix;
-        if let Some(target_ix) = (0..current_ix).rev().find(|&i| {
-            entries
-                .get(i)
-                .is_some_and(|entry| thread.is_user_authored_scroll_target(entry))
-        }) {
+        let target_ix = {
+            let thread = self.thread.read(cx);
+            let entries = thread.entries();
+            (0..current_ix).rev().find(|&i| {
+                entries
+                    .get(i)
+                    .is_some_and(|entry| thread.is_user_authored_scroll_target(entry))
+            })
+        };
+        if let Some(target_ix) = target_ix {
+            self.pending_earlier_navigation = None;
             self.list_state.scroll_to(ListOffset {
                 item_ix: target_ix,
                 offset_in_item: px(0.),
             });
+            self.maybe_prefetch_earlier_history_for(
+                EarlierNavigationKind::PreviousUserMessageScroll,
+                target_ix,
+                cx,
+            );
             cx.notify();
+        } else if self.thread.read(cx).has_earlier_history() {
+            self.pending_earlier_navigation = Some(PendingEarlierNavigation {
+                kind: EarlierNavigationKind::PreviousUserMessageScroll,
+                remaining_pages: 5,
+            });
+            self.request_load_earlier_history(cx);
         }
     }
 
@@ -13323,6 +13635,7 @@ impl ThreadView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_earlier_navigation = None;
         let thread = self.thread.read(cx);
         let entries = thread.entries();
         let current_ix = self.list_state.logical_scroll_top().item_ix;
@@ -13391,24 +13704,36 @@ impl ThreadView {
 
     fn select_previous_transcript_entry_matching(
         &mut self,
-        predicate: impl Fn(&AgentThreadEntry, &App) -> bool,
+        kind: EarlierNavigationKind,
         cx: &mut Context<Self>,
     ) {
-        let entries = self.thread.read(cx).entries();
-        let end = self
-            .selected_transcript_entry
-            .unwrap_or_else(|| {
-                self.list_state
-                    .logical_scroll_top()
-                    .item_ix
-                    .saturating_add(1)
+        let target = {
+            let entries = self.thread.read(cx).entries();
+            let end = self
+                .selected_transcript_entry
+                .unwrap_or_else(|| {
+                    self.list_state
+                        .logical_scroll_top()
+                        .item_ix
+                        .saturating_add(1)
+                })
+                .min(entries.len());
+            (0..end).rev().find(|&index| {
+                entries
+                    .get(index)
+                    .is_some_and(|entry| self.matches_earlier_navigation(kind, entry, cx))
             })
-            .min(entries.len());
-        let target = (0..end)
-            .rev()
-            .find(|&index| entries.get(index).is_some_and(|entry| predicate(entry, cx)));
+        };
         if let Some(target) = target {
+            self.pending_earlier_navigation = None;
             self.select_transcript_entry(target, cx);
+            self.maybe_prefetch_earlier_history_for(kind, target, cx);
+        } else if self.thread.read(cx).has_earlier_history() {
+            self.pending_earlier_navigation = Some(PendingEarlierNavigation {
+                kind,
+                remaining_pages: 5,
+            });
+            self.request_load_earlier_history(cx);
         }
     }
 
@@ -13417,6 +13742,7 @@ impl ThreadView {
         predicate: impl Fn(&AgentThreadEntry, &App) -> bool,
         cx: &mut Context<Self>,
     ) {
+        self.pending_earlier_navigation = None;
         let entries = self.thread.read(cx).entries();
         let start = self
             .selected_transcript_entry
@@ -13438,7 +13764,10 @@ impl ThreadView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_previous_transcript_entry_matching(Self::is_navigable_transcript_entry, cx);
+        self.select_previous_transcript_entry_matching(
+            EarlierNavigationKind::PreviousTranscriptEntry,
+            cx,
+        );
     }
 
     fn select_next_transcript_entry(
@@ -13456,9 +13785,8 @@ impl ThreadView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_subagent = self.is_subagent();
         self.select_previous_transcript_entry_matching(
-            |entry, cx| Self::is_navigable_chat_message_entry(entry, is_subagent, cx),
+            EarlierNavigationKind::PreviousChatMessage,
             cx,
         );
     }
@@ -20342,8 +20670,12 @@ impl Render for ThreadView {
             .map(|this| {
                 if has_messages {
                     this.flex_1()
+                        .relative()
                         .size_full()
                         .child(self.render_entries(cx))
+                        .when_some(self.render_earlier_history_pill(cx), |this, pill| {
+                            this.child(pill)
+                        })
                         .vertical_scrollbar_for(&list_state, window, cx)
                         .into_any()
                 } else {

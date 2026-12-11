@@ -372,6 +372,7 @@ impl Conversation {
                     | AcpThreadEvent::StatusChanged
                     | AcpThreadEvent::TitleUpdated
                     | AcpThreadEvent::EntryUpdated(_)
+                    | AcpThreadEvent::EntriesPrepended(_)
                     | AcpThreadEvent::EntriesRemoved(_)
                     | AcpThreadEvent::SubagentSpawned(_)
                     | AcpThreadEvent::SubagentAssociationUpdated
@@ -389,6 +390,7 @@ impl Conversation {
                     }
                     AcpThreadEvent::SubmissionUpdated(_)
                     | AcpThreadEvent::TokenUsageUpdated(_)
+                    | AcpThreadEvent::EarlierHistoryStateUpdated
                     | AcpThreadEvent::Retry(_)
                     | AcpThreadEvent::ConnectionLost
                     | AcpThreadEvent::LoadError(_)
@@ -819,7 +821,9 @@ fn affects_thread_metadata(event: &AcpThreadEvent) -> bool {
         | AcpThreadEvent::ActivityConfirmedIdle
         | AcpThreadEvent::StatusChanged
         | AcpThreadEvent::SubmissionUpdated(_)
+        | AcpThreadEvent::EntriesPrepended(_)
         | AcpThreadEvent::EntriesRemoved(_)
+        | AcpThreadEvent::EarlierHistoryStateUpdated
         | AcpThreadEvent::Retry(_)
         | AcpThreadEvent::TokenUsageUpdated(_)
         | AcpThreadEvent::PromptCapabilitiesUpdated
@@ -2490,6 +2494,50 @@ impl ConversationView {
                 }
                 if !is_loading_history {
                     self.load_subagent_session_for_entry(thread, index, cx);
+                }
+            }
+            AcpThreadEvent::EntriesPrepended(count) => {
+                let count = *count;
+                if count > 0
+                    && let Some(active) = self.thread_view(&session_id)
+                {
+                    let entry_view_state = active.read(cx).entry_view_state.clone();
+                    let list_state = active.read(cx).list_state.clone();
+                    let was_following_tail = list_state.is_following_tail();
+                    let prev_scroll_top = list_state.logical_scroll_top();
+                    entry_view_state.update(cx, |view_state, cx| {
+                        view_state.prepend_entries(count, thread, window, cx);
+                        list_state.splice_focusable(
+                            0..0,
+                            (0..count).map(|index| {
+                                view_state
+                                    .entry(index)
+                                    .and_then(|entry| entry.focus_handle(cx))
+                            }),
+                        );
+                    });
+                    if !was_following_tail
+                        && list_state.logical_scroll_top().item_ix == prev_scroll_top.item_ix
+                    {
+                        list_state.scroll_to(gpui::ListOffset {
+                            item_ix: prev_scroll_top.item_ix.saturating_add(count),
+                            offset_in_item: prev_scroll_top.offset_in_item,
+                        });
+                    }
+                    active.update(cx, |active, cx| {
+                        active.handle_entries_prepended(count, window, cx);
+                        for index in 0..count {
+                            active.sync_elicitation_state_for_entry(index, window, cx);
+                        }
+                        active.sync_editor_mode(cx);
+                    });
+                }
+            }
+            AcpThreadEvent::EarlierHistoryStateUpdated => {
+                if let Some(active) = self.thread_view(&session_id) {
+                    active.update(cx, |active, cx| {
+                        active.handle_earlier_history_state_updated(window, cx);
+                    });
                 }
             }
             AcpThreadEvent::EntriesRemoved(range) => {
@@ -27212,5 +27260,174 @@ pub(crate) mod tests {
             cx.debug_bounds("assistant-message-timestamp-1").is_none(),
             "assistant message timestamp should hide again once toggled off"
         );
+    }
+
+    #[gpui::test]
+    async fn test_select_previous_chat_message_loads_earlier_history_and_prefetches(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let connection = StubAgentConnection::new().with_load_earlier_history_support(true);
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("latest reply".into()),
+        )]);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("latest prompt", cx))
+            .await
+            .expect("prompt should succeed");
+        thread
+            .update(cx, |thread, cx| {
+                thread.handle_session_update(
+                    acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk::new(
+                        "followup prompt".into(),
+                    )),
+                    cx,
+                )
+            })
+            .expect("followup prompt");
+        cx.run_until_parked();
+
+        thread.update(cx, |thread, cx| {
+            thread.set_earlier_history_state(
+                acp_thread::EarlierHistoryState {
+                    has_earlier: true,
+                    cursor: Some("page-1".into()),
+                    omitted_steps: 200,
+                    omitted_user_turns: 3,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        // Page 1 has only a tool call (no chat message) to verify automatic multi-page chaining.
+        let page1_tx = connection.defer_next_earlier_history_page();
+        // Page 2 has an older user/assistant turn.
+        connection.enqueue_earlier_history_page(Ok(acp_thread::EarlierHistoryPage {
+            updates: vec![
+                acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk::new(
+                    "earlier prompt".into(),
+                )),
+                acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                    "earlier reply".into(),
+                )),
+            ],
+            next_state: acp_thread::EarlierHistoryState {
+                has_earlier: true,
+                cursor: Some("page-3".into()),
+                omitted_steps: 50,
+                omitted_user_turns: 1,
+            },
+        }));
+        // Page 3 has the earliest user turn and exhausts history.
+        connection.enqueue_earlier_history_page(Ok(acp_thread::EarlierHistoryPage {
+            updates: vec![acp_v1::SessionUpdate::UserMessageChunk(
+                acp_v1::ContentChunk::new("earliest prompt".into()),
+            )],
+            next_state: acp_thread::EarlierHistoryState {
+                has_earlier: false,
+                cursor: None,
+                omitted_steps: 0,
+                omitted_user_turns: 0,
+            },
+        }));
+
+        cx.focus(&thread_view);
+        cx.run_until_parked();
+
+        // Start selection on the newest chat message ("followup prompt", entry 2).
+        for _ in 0..3 {
+            cx.dispatch_action(SelectNextChatMessage);
+        }
+        cx.run_until_parked();
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.selected_transcript_entry_for_tests()),
+            Some(2)
+        );
+        assert!(connection.take_load_earlier_history_calls().is_empty());
+
+        // 1. First press selects "latest reply" (entry 1); entry 0 is still ahead, so no prefetch yet.
+        cx.dispatch_action(SelectPreviousChatMessage);
+        cx.run_until_parked();
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.selected_transcript_entry_for_tests()),
+            Some(1)
+        );
+        assert!(connection.take_load_earlier_history_calls().is_empty());
+
+        // 2. Second press lands on earliest loaded chat message (entry 0) and silently prefetches page-1.
+        cx.dispatch_action(SelectPreviousChatMessage);
+        cx.run_until_parked();
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.selected_transcript_entry_for_tests()),
+            Some(0)
+        );
+        let calls = connection.take_load_earlier_history_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1.as_deref(), Some("page-1"));
+
+        // 3. Pressing again while page-1 is still in flight queues pending navigation without duplicating RPCs.
+        cx.dispatch_action(SelectPreviousChatMessage);
+        cx.run_until_parked();
+        assert!(connection.take_load_earlier_history_calls().is_empty());
+
+        // 4. Resolving tool-only page-1 chains automatically into page-2 and jumps to "earlier reply".
+        page1_tx
+            .send(Ok(acp_thread::EarlierHistoryPage {
+                updates: vec![acp_v1::SessionUpdate::ToolCall(
+                    acp_v1::ToolCall::new("tc-old-1", "Read file")
+                        .status(acp_v1::ToolCallStatus::Completed),
+                )],
+                next_state: acp_thread::EarlierHistoryState {
+                    has_earlier: true,
+                    cursor: Some("page-2".into()),
+                    omitted_steps: 120,
+                    omitted_user_turns: 2,
+                },
+            }))
+            .unwrap();
+        cx.run_until_parked();
+
+        // Layout is now: [0: earlier prompt, 1: earlier reply, 2: tc-old-1, 3: latest prompt, 4: latest reply, 5: followup prompt].
+        assert_eq!(thread.read_with(cx, |t, _| t.entries().len()), 6);
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.selected_transcript_entry_for_tests()),
+            Some(1),
+            "pending navigation should skip tool-only page-1 and select earlier reply"
+        );
+        let calls = connection.take_load_earlier_history_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1.as_deref(), Some("page-2"));
+
+        // 5. Stepping to "earlier prompt" (index 0) silently prefetches page-3 and shifts selection to index 1
+        // without stealing focus onto "earliest prompt" prematurely.
+        cx.dispatch_action(SelectPreviousChatMessage);
+        cx.run_until_parked();
+        let calls = connection.take_load_earlier_history_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1.as_deref(), Some("page-3"));
+        assert_eq!(thread.read_with(cx, |t, _| t.entries().len()), 7);
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.selected_transcript_entry_for_tests()),
+            Some(1),
+            "silent prefetch should keep selection on earlier prompt (shifted 0 -> 1)"
+        );
+        assert!(!thread.read_with(cx, |t, _| t.has_earlier_history()));
+
+        // 6. Final press jumps instantaneously to prefetched "earliest prompt" (index 0).
+        cx.dispatch_action(SelectPreviousChatMessage);
+        cx.run_until_parked();
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.selected_transcript_entry_for_tests()),
+            Some(0)
+        );
+        assert!(connection.take_load_earlier_history_calls().is_empty());
     }
 }
