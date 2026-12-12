@@ -1207,4 +1207,156 @@ Cross-checking the 7-arm factor-isolation ablation, the exported camera telemetr
             "expected strict validator not to mask unknown LaTeX command as quoted string"
         );
     }
+
+    #[test]
+    fn escapes_file_line_anchors_and_prose_hash_tokens_and_repairs_alphanumeric_math_idents() {
+        let catalog = TypstFontCatalog::base();
+        let style = TypstRenderStyle {
+            page_width_pt: Some(680.0),
+            ..TypstRenderStyle::default()
+        };
+
+        let anchors_and_prose = r#"= Heading
+
+- See #link("file:///tmp/m1_hravatar_clean.py#L2839-L2876")[m1_hravatar_clean.py#L2839-L2876], #link("file:///tmp/m1_kernels.py#L1281")[m1_kernels.py#L1281], and #link("file:///tmp/m1_export_and_io.py#L497")[#L497].
+- Also check README.md#getting-started, standalone #L3816, range #L10-20., #link("https://example.com#install")[#install], #v1.5.2, #PR-82, #todo, #define MAX 10, and #include <vector>.
+- Valid Typst still works: #let custom_var = "hello"; #custom_var #sym.arrow.r #link("https://example.com")[#strong[Go]]."#;
+
+        assert_eq!(
+            validate_typst_document(anchors_and_prose),
+            Vec::new(),
+            "expected file#L anchors, link-body anchors, and prose # directives to pass strict validation"
+        );
+
+        let seg = PreparedTypstSegment::new(
+            anchors_and_prose,
+            0..anchors_and_prose.len(),
+            &HashMap::default(),
+            catalog.clone(),
+        );
+        let layout = seg.layout_for_style(&style);
+        let rendered = layout.rendered_text();
+        for expected in [
+            "m1_hravatar_clean.py#L2839-L2876",
+            "m1_kernels.py#L1281",
+            "#L497",
+            "README.md#getting-started",
+            "#L3816",
+            "#L10-20.",
+            "#install",
+            "#v1.5.2",
+            "#PR-82",
+            "#todo",
+            "#define",
+            "MAX 10",
+            "#include <vector>",
+            "hello",
+            "→",
+            "Go",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "expected rendered output to contain {expected:?}, got:\n{rendered}"
+            );
+        }
+        assert!(
+            !rendered.contains("#link(") && !rendered.contains("#strong["),
+            "expected rich Typst links without plain-text fallback, got:\n{rendered}"
+        );
+        assert_eq!(layout.links().len(), 5);
+
+        let subagent_excerpt = r#"= Post-Fail Ruling
+
+- `man5050`: `-180deg = 27.447 dB` $[+12.69 "dB" "vs" v3]$ and $L1 + L2 <= p90$.
+
+=== Root Cause B — $plus.minus 90 degree$ Ear Pinna Starvation
+
+- *Symmetric `1:1` Visual & Array Evidence:* Comparing #link("file:///tmp/s3.png")[s3.png] vs #link("file:///tmp/vk.png")[vk.png] with #link("file:///tmp/m1_mesh_kinematics.py#L372-L417")[m1_mesh_kinematics.py#L372-L417] and #link("file:///tmp/m1_export_and_io.py#L497")[m1_export_and_io.py#L497] (`cov_p50 = 0.31x` $= 69%$ open void).
+
+== 3. Binding Next Step
+
+1. *Visual-Hull `l_alpha`:*
+   - Because `pred_alpha == 1.0`, $\partial L_"alpha" / \partial h_v = 0$ identically on the forehead, and pure LaTeX $\frac{\partial f}{\partial x} + \hbar + \aleph_0$ compiles cleanly too.
+   - *Subtract-before-add:* Remove `1.5 * compute_stage3_metric_depth_loss` (#link("file:///tmp/m1_hravatar_clean.py#L4308-L4314")[m1_hravatar_clean.py#L4308-L4314]).
+   - In `_shared_base_pbr_impl` (#link("file:///tmp/m1_kernels.py#L1281-L1284")[m1_kernels.py#L1281-L1284]), $\pi (0.55 s)^2 approx 0.95 s^2$ guarantees watertight tessellation."#;
+
+        let (norm_subagent, _) = preprocess_typst_segment(subagent_excerpt, 0, &HashMap::default());
+        let world = ZedTypstWorld::new(&style.build_preamble(), &norm_subagent, catalog.clone())
+            .expect("world creation");
+        let compiled = typst::compile::<typst_layout::PagedDocument>(&world);
+        assert!(
+            compiled.output.is_ok(),
+            "expected full subagent excerpt to compile cleanly without salvage fallback, got {:?}\nnormalized:\n{norm_subagent}",
+            compiled.output.err().map(|errs| errs
+                .into_iter()
+                .map(|diag| diag.message.to_string())
+                .collect::<Vec<_>>())
+        );
+
+        let subagent_seg = PreparedTypstSegment::new(
+            subagent_excerpt,
+            0..subagent_excerpt.len(),
+            &HashMap::default(),
+            catalog,
+        );
+        let subagent_layout = subagent_seg.layout_for_style(&style);
+        let subagent_rendered = subagent_layout.rendered_text();
+        let subagent_unwrapped = subagent_rendered.replace('\n', "");
+        for forbidden in [
+            "#link(",
+            "\\partial",
+            "\\pi",
+            "diff",
+            "planck",
+            "alef",
+            "*Subtract",
+            "*Symmetric",
+        ] {
+            assert!(
+                !subagent_rendered.contains(forbidden),
+                "expected no fallback or raw LaTeX/removed-symbol artifact {forbidden:?}, got:\n{subagent_rendered}"
+            );
+        }
+        for expected in [
+            "v3",
+            "±90°",
+            "m1_mesh_kinematics.py#L372-L417",
+            "m1_hravatar_clean.py#L4308-L4314",
+            "m1_kernels.py#L1281-L1284",
+            "𝜕",
+            "ℏ",
+            "ℵ",
+            "𝜋",
+            "≈",
+        ] {
+            assert!(
+                subagent_unwrapped.contains(expected),
+                "expected rendered subagent excerpt to contain {expected:?}, got:\n{subagent_rendered}"
+            );
+        }
+        let unique_urls: collections::HashSet<&str> = subagent_layout
+            .links()
+            .iter()
+            .map(|region| region.destination_url.as_ref())
+            .collect();
+        assert_eq!(unique_urls.len(), 6, "got links: {unique_urls:?}");
+
+        let bad_alnum_math = "Delta $[+12.69 \"dB\" \"vs\" v3]$.";
+        let alnum_diags = validate_typst_document(bad_alnum_math);
+        assert!(
+            alnum_diags
+                .iter()
+                .any(|diag| diag.message.contains("unknown variable: v3")),
+            "expected strict validator to still report unquoted math identifier `v3`, got {alnum_diags:?}"
+        );
+
+        let bad_call = "Broken #nonexistent_typst_fn() call.";
+        let call_diags = validate_typst_document(bad_call);
+        assert!(
+            call_diags.iter().any(|diag| diag
+                .message
+                .contains("unknown variable: nonexistent_typst_fn")),
+            "expected strict validator to still report nonexistent Typst calls, got {call_diags:?}"
+        );
+    }
 }

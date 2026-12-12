@@ -609,8 +609,15 @@ fn convert_math_to_typst_with_fallback(
             if typst_math_snippet_compiles(&candidate) {
                 return candidate;
             }
+            let upgraded = upgrade_mitex_output_for_typst(normalized.trim());
+            if upgraded != normalized.trim() {
+                let upgraded_candidate = wrap_math(upgraded.trim());
+                if typst_math_snippet_compiles(&upgraded_candidate) {
+                    return upgraded_candidate;
+                }
+            }
             if allow_fallback
-                && let Some(repaired) = repair_unknown_typst_math_identifiers(normalized.trim())
+                && let Some(repaired) = repair_unknown_typst_math_identifiers(upgraded.trim())
             {
                 let repaired_candidate = wrap_math(repaired.trim());
                 if typst_math_snippet_compiles(&repaired_candidate) {
@@ -633,8 +640,15 @@ fn convert_math_to_typst_with_fallback(
             if typst_math_snippet_compiles(&candidate) {
                 return candidate;
             }
+            let upgraded = upgrade_mitex_output_for_typst(normalized.trim());
+            if upgraded != normalized.trim() {
+                let upgraded_candidate = wrap_math(upgraded.trim());
+                if typst_math_snippet_compiles(&upgraded_candidate) {
+                    return upgraded_candidate;
+                }
+            }
             if allow_fallback
-                && let Some(repaired) = repair_unknown_typst_math_identifiers(normalized.trim())
+                && let Some(repaired) = repair_unknown_typst_math_identifiers(upgraded.trim())
             {
                 let repaired_candidate = wrap_math(repaired.trim());
                 if typst_math_snippet_compiles(&repaired_candidate) {
@@ -879,25 +893,58 @@ fn upgrade_mitex_output_for_typst(converted: &str) -> String {
 
 fn upgrade_typst_math_symbol(token: &str) -> Option<&'static str> {
     match token {
+        "diff" => Some("partial"),
+        "planck.reduce" => Some("planck"),
+        "alef" => Some("aleph"),
         "angle.l" => Some("chevron.l"),
         "angle.r" => Some("chevron.r"),
+        "angle.l.double" => Some("chevron.l.double"),
+        "angle.r.double" => Some("chevron.r.double"),
+        "angle.l.dot" => Some("chevron.l.dot"),
+        "angle.r.dot" => Some("chevron.r.dot"),
+        "angle.l.curly" => Some("chevron.l.curly"),
+        "angle.r.curly" => Some("chevron.r.curly"),
+        "angle.oblique" => Some("angle.obtuse"),
+        "angle.right.sq" => Some("angle.right.square"),
+        "angle.spheric.top" => Some("angle.spheric.t"),
         "sect" => Some("inter"),
         "sect.big" => Some("inter.big"),
         "sect.double" => Some("inter.double"),
         "sect.sq" => Some("inter.sq"),
+        "integral.sect" => Some("integral.inter"),
         "ohm.inv" => Some("Omega.inv"),
+        "bar.circle" | "bar.v.circle" => Some("bar.v.o"),
+        "backslash.circle" => Some("backslash.o"),
         "plus.circle" => Some("plus.o"),
         "plus.circle.big" => Some("plus.o.big"),
+        "plus.circle.arrow" => Some("plus.o.arrow"),
         "minus.circle" => Some("minus.o"),
+        "div.circle" => Some("div.o"),
         "times.circle" => Some("times.o"),
         "times.circle.big" => Some("times.o.big"),
         "dot.circle" => Some("dot.o"),
         "dot.circle.big" => Some("dot.o.big"),
+        "eq.circle" => Some("eq.o"),
+        "gt.circle" => Some("gt.o"),
+        "lt.circle" => Some("lt.o"),
+        "parallel.circle" => Some("parallel.o"),
+        "perp.circle" => Some("perp.o"),
         "ast.circle" => Some("convolve.o"),
         "dash.circle" => Some("dash.o"),
         "circle.nested" => Some("compose.o"),
+        "paren.l.double" => Some("paren.l.stroked"),
+        "paren.r.double" => Some("paren.r.stroked"),
+        "brace.l.double" => Some("brace.l.stroked"),
+        "brace.r.double" => Some("brace.r.stroked"),
         "bracket.l.double" => Some("bracket.stroked.l"),
         "bracket.r.double" => Some("bracket.stroked.r"),
+        "shell.l.double" => Some("shell.l.stroked"),
+        "shell.r.double" => Some("shell.r.stroked"),
+        "tack.r.double" => Some("tack.rr"),
+        "tack.r.double.not" => Some("tack.rr.not"),
+        "tack.l.double" => Some("tack.ll"),
+        "tack.t.double" => Some("tack.tt"),
+        "tack.b.double" => Some("tack.bb"),
         "gt.tri" => Some("gt.closed"),
         "gt.tri.eq" => Some("gt.closed.eq"),
         "gt.tri.not" => Some("gt.closed.not"),
@@ -1021,7 +1068,7 @@ fn might_need_native_math_repair(math: &str) -> bool {
             byte if byte.is_ascii_alphabetic() => {
                 let prev_is_dot = index > 0 && bytes[index - 1] == b'.';
                 let word_start = index;
-                while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+                while index < bytes.len() && bytes[index].is_ascii_alphanumeric() {
                     index += 1;
                 }
                 if prev_is_dot {
@@ -1097,7 +1144,7 @@ fn repair_unknown_typst_math_identifiers(math: &str) -> Option<String> {
             byte if byte.is_ascii_alphabetic() => {
                 let prev_is_dot = index > 0 && bytes[index - 1] == b'.';
                 let word_start = index;
-                while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+                while index < bytes.len() && bytes[index].is_ascii_alphanumeric() {
                     index += 1;
                 }
                 let word = &math[word_start..index];
@@ -1282,7 +1329,7 @@ fn map_latex_symbol_to_typst(command: &str) -> Option<&'static str> {
         "Leftarrow" => Some("arrow.l.double"),
         "Leftrightarrow" | "iff" => Some("<=>"),
         "infty" => Some("infinity"),
-        "partial" => Some("diff"),
+        "partial" => Some("partial"),
         "nabla" => Some("nabla"),
         "in" => Some("in"),
         "notin" => Some("in.not"),
@@ -1639,6 +1686,7 @@ fn preprocess_typst_segment_inner(
     let mut mode_stack: Vec<PreprocessMode> = Vec::new();
     let mut root_emph_open = false;
     let mut root_strong_open = false;
+    let defined_let_bindings = collect_defined_typst_let_bindings(segment_text);
 
     while cursor < len {
         let in_markup = mode_stack.last().is_none_or(|mode| {
@@ -2157,6 +2205,21 @@ fn preprocess_typst_segment_inner(
         if current_byte == b'#' {
             if let Some(after_ident) = scan_typst_hash_expr(segment_text, cursor + 1) {
                 let ident = &segment_text[(cursor + 1)..after_ident];
+                if in_markup
+                    && should_escape_markup_hash_ident(
+                        segment_text,
+                        cursor,
+                        ident,
+                        after_ident,
+                        inside_explicit_link,
+                        &defined_let_bindings,
+                    )
+                {
+                    builder.push_replaced("\\#", cursor..(cursor + 1));
+                    cursor += 1;
+                    at_line_start = false;
+                    continue;
+                }
                 builder.push_passthrough(&segment_text[cursor..after_ident], cursor);
                 cursor = after_ident;
                 if bytes.get(cursor) == Some(&b'(') {
@@ -3261,6 +3324,239 @@ fn scan_typst_hash_expr(text: &str, ident_start: usize) -> Option<usize> {
         }
     }
     Some(ident_start + end_rel)
+}
+
+fn collect_defined_typst_let_bindings(text: &str) -> collections::HashSet<&str> {
+    let mut bindings = collections::HashSet::default();
+    if !text.contains("#let") {
+        return bindings;
+    }
+    let bytes = text.as_bytes();
+    let mut cursor = 0usize;
+    while let Some(relative_match) = text[cursor..].find("#let") {
+        let position = cursor + relative_match + 4;
+        cursor = position;
+        let Some(&after_let) = bytes.get(position) else {
+            break;
+        };
+        if !matches!(after_let, b' ' | b'\t') {
+            continue;
+        }
+        let mut name_start = position;
+        while name_start < bytes.len() && matches!(bytes[name_start], b' ' | b'\t') {
+            name_start += 1;
+        }
+        let Some(first_character) = text
+            .get(name_start..)
+            .and_then(|slice| slice.chars().next())
+        else {
+            continue;
+        };
+        if !first_character.is_alphabetic() && first_character != '_' {
+            continue;
+        }
+        let mut name_end = name_start + first_character.len_utf8();
+        for (relative_offset, character) in text[name_end..].char_indices() {
+            if character.is_alphanumeric() || character == '_' || character == '-' {
+                name_end = name_start
+                    + first_character.len_utf8()
+                    + relative_offset
+                    + character.len_utf8();
+            } else {
+                break;
+            }
+        }
+        bindings.insert(&text[name_start..name_end]);
+    }
+    bindings
+}
+
+fn is_typst_hash_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "let"
+            | "set"
+            | "show"
+            | "import"
+            | "include"
+            | "if"
+            | "for"
+            | "while"
+            | "context"
+            | "return"
+            | "break"
+            | "continue"
+            | "none"
+            | "auto"
+            | "true"
+            | "false"
+    )
+}
+
+fn is_known_typst_dotted_stdlib_path(ident: &str) -> bool {
+    let Some((head, tail)) = ident.split_once('.') else {
+        return false;
+    };
+    if tail.is_empty() {
+        return false;
+    }
+    matches!(
+        head,
+        "sym"
+            | "emoji"
+            | "math"
+            | "calc"
+            | "color"
+            | "luma"
+            | "rgb"
+            | "cmyk"
+            | "oklab"
+            | "oklch"
+            | "linear"
+            | "text"
+            | "page"
+            | "par"
+            | "align"
+            | "numbering"
+            | "counter"
+            | "state"
+            | "query"
+            | "here"
+            | "locate"
+            | "layout"
+            | "style"
+            | "measure"
+            | "metadata"
+            | "selector"
+            | "regex"
+            | "str"
+            | "int"
+            | "float"
+            | "bool"
+            | "bytes"
+            | "array"
+            | "dictionary"
+            | "content"
+            | "type"
+            | "version"
+            | "datetime"
+            | "duration"
+            | "sys"
+            | "std"
+    )
+}
+
+fn is_line_anchor_ident(ident: &str) -> bool {
+    let Some(rest) = ident.strip_prefix('L') else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.is_empty() || !first.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(second) => {
+            if parts.next().is_some() {
+                return false;
+            }
+            let digits = second.strip_prefix('L').unwrap_or(second);
+            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+        }
+    }
+}
+
+fn is_prose_hash_directive_or_tag(ident: &str, segment_text: &str, after_ident: usize) -> bool {
+    if matches!(
+        ident,
+        "define"
+            | "ifdef"
+            | "ifndef"
+            | "endif"
+            | "elif"
+            | "pragma"
+            | "undef"
+            | "error"
+            | "warning"
+            | "region"
+            | "endregion"
+            | "todo"
+            | "TODO"
+            | "fixme"
+            | "FIXME"
+            | "hack"
+            | "HACK"
+            | "note"
+            | "NOTE"
+    ) {
+        return true;
+    }
+    if ident == "include" {
+        let rest = segment_text.get(after_ident..).unwrap_or("");
+        if rest.trim_start_matches([' ', '\t']).starts_with('<') {
+            return true;
+        }
+    }
+    if let Some(after_version_prefix) = ident.strip_prefix('v') {
+        if after_version_prefix
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    if let Some((prefix, suffix)) = ident.split_once('-') {
+        if matches!(prefix, "pr" | "PR" | "issue" | "ISSUE" | "bug" | "BUG")
+            && !suffix.is_empty()
+            && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn should_escape_markup_hash_ident(
+    segment_text: &str,
+    hash_index: usize,
+    ident: &str,
+    after_ident: usize,
+    inside_explicit_link: bool,
+    defined_let_bindings: &collections::HashSet<&str>,
+) -> bool {
+    if matches!(
+        segment_text.as_bytes().get(after_ident).copied(),
+        Some(b'(' | b'[' | b'{')
+    ) {
+        return false;
+    }
+    let base_ident = ident.trim_end_matches('.');
+    if base_ident.is_empty() {
+        return true;
+    }
+    if defined_let_bindings.contains(base_ident) || is_known_typst_dotted_stdlib_path(base_ident) {
+        return false;
+    }
+    let attached_to_preceding_token =
+        segment_text[..hash_index]
+            .chars()
+            .next_back()
+            .is_some_and(|character| {
+                character.is_alphanumeric() || matches!(character, '_' | '.' | '/' | '-' | '~')
+            });
+    if attached_to_preceding_token {
+        return true;
+    }
+    if is_line_anchor_ident(base_ident)
+        || is_prose_hash_directive_or_tag(base_ident, segment_text, after_ident)
+    {
+        return true;
+    }
+    inside_explicit_link && !is_typst_hash_keyword(base_ident)
 }
 
 fn compute_streaming_closing_tail(normalized: &str) -> String {
