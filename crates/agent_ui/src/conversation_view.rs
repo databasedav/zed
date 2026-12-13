@@ -18241,7 +18241,9 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_escape_cancels_generation_from_conversation_focus(cx: &mut TestAppContext) {
+    async fn test_escape_does_not_cancel_generation_from_conversation_focus(
+        cx: &mut TestAppContext,
+    ) {
         init_test(cx);
 
         let (setup, cx) = setup_generating_thread(cx).await;
@@ -18260,12 +18262,12 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         setup.thread.read_with(cx, |thread, _cx| {
-            assert_eq!(thread.status(), ThreadStatus::Idle);
+            assert_eq!(thread.status(), ThreadStatus::Generating);
         });
     }
 
     #[gpui::test]
-    async fn test_escape_cancels_generation_from_editor_focus(cx: &mut TestAppContext) {
+    async fn test_escape_does_not_cancel_generation_from_editor_focus(cx: &mut TestAppContext) {
         init_test(cx);
 
         let (setup, cx) = setup_generating_thread(cx).await;
@@ -18279,6 +18281,30 @@ pub(crate) mod tests {
 
         setup.message_editor.update_in(cx, |_, window, cx| {
             window.dispatch_action(editor::actions::Cancel.boxed_clone(), cx);
+        });
+
+        cx.run_until_parked();
+
+        setup.thread.read_with(cx, |thread, _cx| {
+            assert_eq!(thread.status(), ThreadStatus::Generating);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_stop_generation_action_cancels_generation(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let (setup, cx) = setup_generating_thread(cx).await;
+
+        let focus_handle = setup
+            .conversation_view
+            .read_with(cx, |view, cx| view.focus_handle(cx));
+        cx.update(|window, cx| {
+            window.focus(&focus_handle, cx);
+        });
+
+        setup.conversation_view.update_in(cx, |_, window, cx| {
+            window.dispatch_action(crate::StopGeneration.boxed_clone(), cx);
         });
 
         cx.run_until_parked();
@@ -18321,7 +18347,7 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_menu_cancel_closes_thread_search_before_cancelling_generation(
+    async fn test_menu_cancel_closes_thread_search_without_cancelling_generation(
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
@@ -18365,12 +18391,18 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         setup.thread.read_with(cx, |thread, _cx| {
-            assert_eq!(thread.status(), ThreadStatus::Idle);
+            assert_eq!(
+                thread.status(),
+                ThreadStatus::Generating,
+                "subsequent menu::Cancel must also not cancel generation"
+            );
         });
     }
 
     #[gpui::test]
-    async fn test_ctrl_c_in_acp_thread_does_not_cancel_generation(cx: &mut TestAppContext) {
+    async fn test_ctrl_c_and_escape_in_acp_thread_do_not_cancel_generation(
+        cx: &mut TestAppContext,
+    ) {
         init_test(cx);
         cx.update(|cx| {
             for asset_path in [
@@ -18410,7 +18442,11 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         setup.thread.read_with(cx, |thread, _cx| {
-            assert_eq!(thread.status(), ThreadStatus::Idle);
+            assert_eq!(
+                thread.status(),
+                ThreadStatus::Generating,
+                "escape in AcpThread transcript must not abort generation"
+            );
         });
     }
 

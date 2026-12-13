@@ -1954,12 +1954,8 @@ impl ThreadView {
                 {
                     return;
                 }
-                if self.is_subagent() {
-                    if self.is_active_thread_view(cx) {
-                        self.focus_handle.focus(window, cx);
-                    }
-                } else if self.has_cancellable_activity(cx) {
-                    self.cancel_generation_with_reason("message_editor_cancel", cx);
+                if self.is_subagent() && self.is_active_thread_view(cx) {
+                    self.focus_handle.focus(window, cx);
                 }
             }
             MessageEditorEvent::Focus => {
@@ -11175,7 +11171,7 @@ impl ThreadView {
                                 } else {
                                     "Stop Generation"
                                 },
-                                &editor::actions::Cancel,
+                                &crate::StopGeneration,
                                 cx,
                             )
                         })
@@ -21180,11 +21176,12 @@ impl Render for ThreadView {
                 {
                     return;
                 }
-                if this.parent_session_id.is_none() && this.has_cancellable_activity(cx) {
-                    this.cancel_generation_with_reason("acp_thread_menu_cancel", cx);
-                    return;
-                }
                 cx.propagate();
+            }))
+            .on_action(cx.listener(|this, _: &crate::StopGeneration, _window, cx| {
+                if this.parent_session_id.is_none() && this.has_cancellable_activity(cx) {
+                    this.cancel_generation_with_reason("stop_generation_action", cx);
+                }
             }))
             .on_action(cx.listener(
                 |this, _: &super::thread_search_bar::DismissThreadSearch, window, cx| {

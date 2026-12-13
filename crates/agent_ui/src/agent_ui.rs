@@ -373,6 +373,8 @@ actions!(
         OpenAddContextMenu,
         /// Interrupts the current generation and sends the message immediately.
         SendImmediately,
+        /// Stops the active agent generation in the current thread.
+        StopGeneration,
         /// Sends the next queued message immediately.
         SendNextQueuedMessage,
         /// Removes the first message from the queue (the next one to be sent).
