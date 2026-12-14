@@ -128,6 +128,12 @@ fn start_memory_usage_logging(
         let mut last_logged_resident: Option<u64> = None;
         let mut last_logged_at = Instant::now();
         loop {
+            #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "mimalloc")))]
+            unsafe {
+                // Return freed glibc arenas to the OS before sampling RSS so long-lived
+                // agent/image workloads do not retain unused pages indefinitely.
+                libc::malloc_trim(0);
+            }
             let refreshed = system.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&[pid]),
                 false,

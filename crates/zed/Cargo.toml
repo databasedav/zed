@@ -248,6 +248,7 @@ gpui = { workspace = true, features = ["profiler", "windows-manifest"] }
 windows_resources.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
 sandbox_linux.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]

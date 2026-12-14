@@ -550,6 +550,9 @@ impl LanguageServer {
             .spawn()
             .with_context(|| format!("failed to spawn command {command:?}",))?;
 
+        #[cfg(target_os = "linux")]
+        raise_child_oom_score_adj(server.id(), LSP_LINUX_OOM_SCORE_ADJ);
+
         let stdin = server.stdin.take().unwrap();
         let stdout = server.stdout.take().unwrap();
         let stderr = server.stderr.take().unwrap();
@@ -2161,6 +2164,27 @@ impl FakeLanguageServer {
     }
 }
 
+#[cfg(target_os = "linux")]
+const LSP_LINUX_OOM_SCORE_ADJ: i32 = 400;
+
+/// Best-effort raises a spawned language server's Linux OOM-killer priority so heavy
+/// servers (e.g. rust-analyzer across multiple workspaces) are reclaimed before the
+/// editor process itself under memory pressure.
+#[cfg(target_os = "linux")]
+fn raise_child_oom_score_adj(pid: u32, target_adj: i32) {
+    let target_adj = target_adj.clamp(0, 1000);
+    let path = format!("/proc/{pid}/oom_score_adj");
+    if let Ok(existing) = std::fs::read_to_string(&path)
+        && let Ok(current) = existing.trim().parse::<i32>()
+        && current >= target_adj
+    {
+        return;
+    }
+    if let Err(error) = std::fs::write(&path, format!("{target_adj}\n")) {
+        log::debug!("failed to set {path} to {target_adj}: {error}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2722,5 +2746,28 @@ mod tests {
 
     fn framed_test_message(payload: &str) -> Vec<u8> {
         format!("Content-Length: {}\r\n\r\n{payload}", payload.len()).into_bytes()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_raise_child_oom_score_adj_updates_subprocess() {
+        let mut child = util::command::new_command("sleep")
+            .arg("5")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        raise_child_oom_score_adj(pid, LSP_LINUX_OOM_SCORE_ADJ);
+        let value = std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj"))
+            .expect("read child oom_score_adj")
+            .trim()
+            .parse::<i32>()
+            .expect("parse child oom_score_adj");
+        child.kill().expect("kill sleep child");
+        futures_lite::future::block_on(child.status()).expect("wait sleep child");
+        assert!(
+            value >= LSP_LINUX_OOM_SCORE_ADJ,
+            "expected child oom_score_adj >= {LSP_LINUX_OOM_SCORE_ADJ}, got {value}"
+        );
     }
 }

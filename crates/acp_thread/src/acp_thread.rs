@@ -43,9 +43,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::to_string_pretty;
 use settings::{Settings, SettingsStore};
 use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::fmt::{Formatter, Write};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::process::ExitStatus;
 use std::rc::Rc;
@@ -65,6 +67,21 @@ use util::markdown::{MarkdownCodeBlock, MarkdownEscaped};
 use util::path_list::PathList;
 use util::{ResultExt, paths::PathStyle};
 use uuid::Uuid;
+
+pub const DISPLAY_TERMINAL_MAX_SCROLL_HISTORY_LINES: usize = 1_500;
+const MAX_SHARED_BUFFERS: usize = 64;
+const MAX_SUBAGENT_SHARED_BUFFERS: usize = 8;
+const MAX_INVISIBLE_EXTERNAL_WORKTREES: usize = 32;
+const MAX_CLAIMED_IMAGE_ASSETS: usize = 32;
+const MAX_SUBAGENT_CLAIMED_IMAGE_ASSETS: usize = 4;
+const MAX_WARM_SUBAGENT_IMAGE_CLAIMS: usize = 4;
+const MAX_RETAINED_TOOL_SOURCE_BYTES: usize = 4 * 1024;
+
+fn hash_str(value: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
 
 pub(crate) enum MetadataUpdate {
     V1(MaybeUndefined<acp_v2::Meta>),
@@ -2348,14 +2365,24 @@ impl ToolCall {
     async fn resolve_location(
         location: ToolCallLocation,
         project: WeakEntity<Project>,
+        allow_external: bool,
         cx: &mut AsyncApp,
     ) -> Option<ResolvedLocation> {
         let buffer = project
             .update(cx, |project, cx| {
                 if let Some(path) = project.project_path_for_absolute_path(&location.path, cx) {
                     Some(project.open_buffer(path, cx))
-                } else if project.path_style(cx).is_absolute(&location.path) {
-                    Some(project.open_local_buffer(&location.path, cx))
+                } else if allow_external && project.path_style(cx).is_absolute(&location.path) {
+                    let diagnostics = project.worktree_store().read(cx).diagnostics(cx);
+                    let invisible_worktrees = diagnostics
+                        .live_worktrees
+                        .saturating_add(diagnostics.loading_worktrees)
+                        .saturating_sub(diagnostics.visible_worktrees);
+                    if invisible_worktrees < MAX_INVISIBLE_EXTERNAL_WORKTREES {
+                        Some(project.open_local_buffer(&location.path, cx))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -2389,6 +2416,7 @@ impl ToolCall {
     fn resolve_locations(
         &self,
         project: Entity<Project>,
+        allow_external: bool,
         cx: &mut App,
     ) -> Task<Vec<Option<ResolvedLocation>>> {
         let locations = self.locations.clone();
@@ -2396,7 +2424,9 @@ impl ToolCall {
             cx.spawn(async move |project, cx| {
                 let mut new_locations = Vec::new();
                 for location in locations {
-                    new_locations.push(Self::resolve_location(location, project.clone(), cx).await);
+                    new_locations.push(
+                        Self::resolve_location(location, project.clone(), allow_external, cx).await,
+                    );
                 }
                 new_locations
             })
@@ -3050,10 +3080,25 @@ impl MessageContent {
     }
 }
 
+#[derive(Debug, PartialEq, Eq, Clone)]
+enum ImageSourceKind {
+    Image,
+    EmbeddedBlob,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+struct ImageSourceFingerprint {
+    kind: ImageSourceKind,
+    mime_type: String,
+    data_len: usize,
+    data_hash: u64,
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct ContentBlock {
     render: RenderBlock,
     source: Option<acp_v2::ContentBlock>,
+    image_fingerprint: Option<ImageSourceFingerprint>,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -3086,6 +3131,65 @@ impl ContentBlock {
         Self {
             render: RenderBlock::Markdown { markdown },
             source: None,
+            image_fingerprint: None,
+        }
+    }
+
+    fn image_source_fingerprint(block: &acp_v2::ContentBlock) -> Option<ImageSourceFingerprint> {
+        match block {
+            acp_v2::ContentBlock::Image(image) => Some(ImageSourceFingerprint {
+                kind: ImageSourceKind::Image,
+                mime_type: image.mime_type.as_ref().to_owned(),
+                data_len: image.data.len(),
+                data_hash: hash_str(&image.data),
+            }),
+            acp_v2::ContentBlock::Resource(resource) => match &resource.resource {
+                acp_v2::EmbeddedResourceResource::BlobResourceContents(blob) => {
+                    Some(ImageSourceFingerprint {
+                        kind: ImageSourceKind::EmbeddedBlob,
+                        mime_type: blob
+                            .mime_type
+                            .as_ref()
+                            .map(|mime_type| mime_type.as_ref().to_owned())
+                            .unwrap_or_default(),
+                        data_len: blob.blob.len(),
+                        data_hash: hash_str(&blob.blob),
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn retained_tool_source(
+        render: &RenderBlock,
+        block: acp_v2::ContentBlock,
+    ) -> Option<acp_v2::ContentBlock> {
+        match render {
+            RenderBlock::EmbeddedResource { .. }
+            | RenderBlock::ResourceLink
+            | RenderBlock::Unsupported { .. } => Some(block),
+            RenderBlock::Markdown { .. } => {
+                let payload_bytes = match &block {
+                    acp_v2::ContentBlock::Text(text) => text.text.len(),
+                    _ => 0,
+                };
+                (payload_bytes <= MAX_RETAINED_TOOL_SOURCE_BYTES).then_some(block)
+            }
+            RenderBlock::Image { .. } => {
+                let payload_bytes = match &block {
+                    acp_v2::ContentBlock::Image(image) => image.data.len(),
+                    acp_v2::ContentBlock::Resource(resource) => match &resource.resource {
+                        acp_v2::EmbeddedResourceResource::BlobResourceContents(blob) => {
+                            blob.blob.len()
+                        }
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                (payload_bytes <= MAX_RETAINED_TOOL_SOURCE_BYTES).then_some(block)
+            }
         }
     }
 
@@ -3113,13 +3217,20 @@ impl ContentBlock {
             }
             block => {
                 let render = Self::render_from_source(&block, language_registry, cx);
+                let image_fingerprint = matches!(render, RenderBlock::Image { .. })
+                    .then(|| Self::image_source_fingerprint(&block))
+                    .flatten();
                 let source = match render {
                     RenderBlock::EmbeddedResource { .. }
                     | RenderBlock::ResourceLink
                     | RenderBlock::Unsupported { .. } => Some(block),
                     RenderBlock::Markdown { .. } | RenderBlock::Image { .. } => None,
                 };
-                Self { render, source }
+                Self {
+                    render,
+                    source,
+                    image_fingerprint,
+                }
             }
         }
     }
@@ -3130,9 +3241,14 @@ impl ContentBlock {
         cx: &mut App,
     ) -> Self {
         let render = Self::render_from_source(&block, language_registry, cx);
+        let image_fingerprint = matches!(render, RenderBlock::Image { .. })
+            .then(|| Self::image_source_fingerprint(&block))
+            .flatten();
+        let source = Self::retained_tool_source(&render, block);
         Self {
             render,
-            source: Some(block),
+            source,
+            image_fingerprint,
         }
     }
 
@@ -3142,70 +3258,53 @@ impl ContentBlock {
         language_registry: &Arc<LanguageRegistry>,
         cx: &mut App,
     ) {
-        let reused = match (self.source.as_ref(), &block) {
-            (Some(acp_v2::ContentBlock::Text(old)), acp_v2::ContentBlock::Text(new))
-                if matches!(self.render, RenderBlock::Markdown { .. }) =>
-            {
-                if old.text != new.text {
-                    self.update_text_in_place(&block, cx);
+        let incoming_image_fingerprint = Self::image_source_fingerprint(&block);
+        let reused = match (&mut self.render, self.source.as_ref(), &block) {
+            (RenderBlock::Markdown { markdown }, _, acp_v2::ContentBlock::Text(new)) => {
+                if markdown.read(cx).source().as_ref() != new.text.as_str() {
+                    update_markdown_in_place(markdown, &new.text, cx);
                 }
                 true
             }
-            (Some(acp_v2::ContentBlock::Image(old)), acp_v2::ContentBlock::Image(new)) => {
-                if old.data == new.data && old.mime_type == new.mime_type {
-                    if let RenderBlock::Image { uri, .. } = &mut self.render {
-                        *uri = Self::image_uri_from_source(&block).map(SharedString::new);
-                    }
+            (RenderBlock::Image { uri, .. }, _, acp_v2::ContentBlock::Image(_))
+            | (RenderBlock::Image { uri, .. }, _, acp_v2::ContentBlock::Resource(_)) => {
+                if self.image_fingerprint.is_some()
+                    && self.image_fingerprint == incoming_image_fingerprint
+                {
+                    *uri = Self::image_uri_from_source(&block).map(SharedString::new);
                     true
                 } else {
                     false
                 }
             }
-            (Some(acp_v2::ContentBlock::Resource(old)), acp_v2::ContentBlock::Resource(new)) => {
-                match (&old.resource, &new.resource) {
-                    (
-                        acp_v2::EmbeddedResourceResource::TextResourceContents(_),
-                        acp_v2::EmbeddedResourceResource::TextResourceContents(new),
-                    ) => {
-                        if let RenderBlock::EmbeddedResource {
-                            markdown: Some(markdown),
-                        } = &self.render
-                        {
-                            update_markdown_in_place(
-                                markdown,
-                                &Self::text_resource_markdown(new),
-                                cx,
-                            );
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    (
-                        acp_v2::EmbeddedResourceResource::BlobResourceContents(old),
-                        acp_v2::EmbeddedResourceResource::BlobResourceContents(new),
-                    ) => {
-                        if old.blob == new.blob && old.mime_type == new.mime_type {
-                            if let RenderBlock::Image { uri, .. } = &mut self.render {
-                                *uri = Self::image_uri_from_source(&block).map(SharedString::new);
-                            }
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    _ => false,
+            (
+                RenderBlock::EmbeddedResource {
+                    markdown: Some(markdown),
+                },
+                Some(acp_v2::ContentBlock::Resource(old)),
+                acp_v2::ContentBlock::Resource(new),
+            ) => match (&old.resource, &new.resource) {
+                (
+                    acp_v2::EmbeddedResourceResource::TextResourceContents(_),
+                    acp_v2::EmbeddedResourceResource::TextResourceContents(new),
+                ) => {
+                    update_markdown_in_place(markdown, &Self::text_resource_markdown(new), cx);
+                    true
                 }
-            }
-            (Some(acp_v2::ContentBlock::Audio(_)), acp_v2::ContentBlock::Audio(_))
-            | (Some(acp_v2::ContentBlock::Other(_)), acp_v2::ContentBlock::Other(_)) => true,
-            (Some(previous), _) => previous == &block,
+                _ => false,
+            },
+            (_, Some(acp_v2::ContentBlock::Audio(_)), acp_v2::ContentBlock::Audio(_))
+            | (_, Some(acp_v2::ContentBlock::Other(_)), acp_v2::ContentBlock::Other(_)) => true,
+            (_, Some(previous), _) => previous == &block,
             _ => false,
         };
         if !reused {
             self.render = Self::render_from_source(&block, language_registry, cx);
         }
-        self.source = Some(block);
+        self.image_fingerprint = matches!(self.render, RenderBlock::Image { .. })
+            .then_some(incoming_image_fingerprint)
+            .flatten();
+        self.source = Self::retained_tool_source(&self.render, block);
     }
 
     fn render_from_source(
@@ -3371,6 +3470,7 @@ impl ContentBlock {
                 markdown: Self::create_markdown(content, language_registry, cx),
             },
             source: None,
+            image_fingerprint: None,
         }
     }
 
@@ -3728,7 +3828,7 @@ pub enum ToolCallContent {
     },
     Diff(Entity<Diff>),
     LegacyDiff {
-        source: acp_v1::Diff,
+        fingerprint: LegacyDiffFingerprint,
         diff: Entity<Diff>,
     },
     Terminal {
@@ -3744,6 +3844,38 @@ pub enum ToolCallContent {
         source: acp_v2::ToolCallContent,
         markdown: Entity<Markdown>,
     },
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub struct LegacyDiffFingerprint {
+    pub path: PathBuf,
+    pub old_text: Option<(usize, u64)>,
+    pub new_text: (usize, u64),
+    pub meta: Option<acp_v1::Meta>,
+}
+
+impl LegacyDiffFingerprint {
+    fn from_diff(diff: &acp_v1::Diff) -> Self {
+        Self {
+            path: diff.path.clone(),
+            old_text: diff
+                .old_text
+                .as_deref()
+                .map(|text| (text.len(), hash_str(text))),
+            new_text: (diff.new_text.len(), hash_str(&diff.new_text)),
+            meta: diff.meta.clone(),
+        }
+    }
+
+    fn matches_content(&self, diff: &acp_v1::Diff) -> bool {
+        self.path == diff.path
+            && self.old_text
+                == diff
+                    .old_text
+                    .as_deref()
+                    .map(|text| (text.len(), hash_str(text)))
+            && self.new_text == (diff.new_text.len(), hash_str(&diff.new_text))
+    }
 }
 
 #[derive(Debug)]
@@ -3889,15 +4021,16 @@ impl ToolCallContent {
                 meta: content.meta,
             },
             PreparedToolCallContent::LegacyDiff(source) => {
+                let fingerprint = LegacyDiffFingerprint::from_diff(&source);
                 let diff = cx.new(|_| {
                     Diff::finalized(
                         source.path.to_string_lossy().into_owned(),
-                        source.old_text.clone(),
-                        source.new_text.clone(),
+                        source.old_text,
+                        source.new_text,
                         language_registry.clone(),
                     )
                 });
-                Self::LegacyDiff { source, diff }
+                Self::LegacyDiff { fingerprint, diff }
             }
             PreparedToolCallContent::Terminal { terminal, meta } => {
                 Self::Terminal { terminal, meta }
@@ -3944,12 +4077,11 @@ impl ToolCallContent {
                 block.update_tool_content(content.content, language_registry, cx);
                 *meta = content.meta;
             }
-            (Self::LegacyDiff { source, .. }, PreparedToolCallContent::LegacyDiff(new_source))
-                if source.path == new_source.path
-                    && source.old_text == new_source.old_text
-                    && source.new_text == new_source.new_text =>
-            {
-                *source = new_source;
+            (
+                Self::LegacyDiff { fingerprint, .. },
+                PreparedToolCallContent::LegacyDiff(new_source),
+            ) if fingerprint.matches_content(&new_source) => {
+                fingerprint.meta = new_source.meta;
             }
             (
                 Self::Terminal { terminal, meta },
@@ -4629,7 +4761,7 @@ pub struct AcpThread {
     plan_change_count: u64,
     project: Entity<Project>,
     action_log: Entity<ActionLog>,
-    shared_buffers: HashMap<Entity<Buffer>, BufferSnapshot>,
+    shared_buffers: IndexMap<Entity<Buffer>, BufferSnapshot>,
     turn_id: u32,
     running_turn: Option<RunningTurn>,
     cancelling_follow_up_task: Option<(u32, futures::future::Shared<Task<()>>)>,
@@ -4680,9 +4812,8 @@ pub struct AcpThread {
     /// Optional metadata queued for the next local user message pushed into this thread
     /// (used to tag native subagent prompts and steers with sender metadata).
     queued_user_message_meta: std::collections::VecDeque<acp_v2::Meta>,
-    /// One GPUI asset claim per image ID that has entered `entries`. Replaced images keep
-    /// their claim until truncation or release.
-    image_claims: HashMap<u64, Arc<gpui::Image>>,
+    /// Bounded LRU of GPUI asset claims for decoded images in this thread.
+    image_claims: IndexMap<u64, Arc<gpui::Image>>,
     /// Number of leading entries whose images `NewEntry` has claimed.
     claimed_entry_count: usize,
 }
@@ -4985,7 +5116,7 @@ impl AcpThread {
                 | AcpThreadEvent::WorkingDirectoriesUpdated => {}
             });
         cx.on_release(|this, cx| {
-            for (_, image) in this.image_claims.drain() {
+            for (_, image) in this.image_claims.drain(..) {
                 image.release_asset(cx);
             }
         })
@@ -5061,7 +5192,7 @@ impl AcpThread {
             follow_up_interrupts_in_flight: 0,
             cross_thread_hop: 0,
             queued_user_message_meta: std::collections::VecDeque::new(),
-            image_claims: HashMap::default(),
+            image_claims: IndexMap::default(),
             claimed_entry_count: 0,
         }
     }
@@ -5274,7 +5405,7 @@ impl AcpThread {
             follow_up_interrupts_in_flight: 0,
             cross_thread_hop: 0,
             queued_user_message_meta: std::collections::VecDeque::new(),
-            image_claims: HashMap::default(),
+            image_claims: IndexMap::default(),
             claimed_entry_count: 0,
         }
     }
@@ -7703,15 +7834,61 @@ impl AcpThread {
         })
     }
 
+    fn claim_image_with_limit(&mut self, image: &Arc<gpui::Image>, limit: usize, cx: &mut App) {
+        let id = image.id();
+        if let Some(existing) = self.image_claims.shift_remove(&id) {
+            self.image_claims.insert(id, existing);
+        } else {
+            image.claim_asset(cx);
+            self.image_claims.insert(id, image.clone());
+        }
+        while self.image_claims.len() > limit {
+            if let Some((_, evicted)) = self.image_claims.shift_remove_index(0) {
+                evicted.release_asset(cx);
+            }
+        }
+    }
+
     fn claim_images(&mut self, ix: usize, cx: &mut App) {
         let Some(entry) = self.entries.get(ix) else {
             return;
         };
-        for image in entry.images() {
-            self.image_claims.entry(image.id()).or_insert_with(|| {
-                image.claim_asset(cx);
-                image.clone()
-            });
+        let limit = if self.parent_session_id.is_some() {
+            MAX_SUBAGENT_CLAIMED_IMAGE_ASSETS
+        } else {
+            MAX_CLAIMED_IMAGE_ASSETS
+        };
+        let images: Vec<Arc<gpui::Image>> = entry.images().into_iter().cloned().collect();
+        let start = images.len().saturating_sub(limit);
+        for image in &images[start..] {
+            self.claim_image_with_limit(image, limit, cx);
+        }
+    }
+
+    pub fn is_image_claimed(&self, image_id: u64) -> bool {
+        self.image_claims.contains_key(&image_id)
+    }
+
+    pub fn touch_image_claim(&mut self, image: &Arc<gpui::Image>, cx: &mut App) {
+        self.claim_image_with_limit(image, MAX_CLAIMED_IMAGE_ASSETS, cx);
+    }
+
+    pub fn release_image_claims(&mut self, cx: &mut App) {
+        for (_, image) in self.image_claims.drain(..) {
+            image.release_asset(cx);
+        }
+    }
+
+    fn remember_shared_buffer(&mut self, buffer: Entity<Buffer>, snapshot: BufferSnapshot) {
+        let limit = if self.parent_session_id.is_some() {
+            MAX_SUBAGENT_SHARED_BUFFERS
+        } else {
+            MAX_SHARED_BUFFERS
+        };
+        self.shared_buffers.shift_remove(&buffer);
+        self.shared_buffers.insert(buffer, snapshot);
+        while self.shared_buffers.len() > limit {
+            self.shared_buffers.shift_remove_index(0);
         }
     }
 
@@ -7741,7 +7918,16 @@ impl AcpThread {
             .flat_map(AgentThreadEntry::images)
             .map(|image| image.id())
             .collect::<HashSet<_>>();
-        for (_, image) in self.image_claims.extract_if(|id, _| !images.contains(id)) {
+        let mut evicted_images = Vec::new();
+        self.image_claims.retain(|id, image| {
+            if images.contains(id) {
+                true
+            } else {
+                evicted_images.push(image.clone());
+                false
+            }
+        });
+        for image in evicted_images {
             image.release_asset(cx);
         }
         for id in removed_requests {
@@ -7971,6 +8157,20 @@ impl AcpThread {
             }
         });
         self.subagents.insert(session_id.clone(), subagent);
+        if self.subagents.len() > MAX_WARM_SUBAGENT_IMAGE_CLAIMS {
+            let release_count = self.subagents.len() - MAX_WARM_SUBAGENT_IMAGE_CLAIMS;
+            let older_subagents: Vec<Entity<AcpThread>> = self
+                .subagents
+                .values()
+                .take(release_count)
+                .cloned()
+                .collect();
+            for older_subagent in older_subagents {
+                if older_subagent.read(cx).status() != ThreadStatus::Generating {
+                    older_subagent.update(cx, |sub, cx| sub.release_image_claims(cx));
+                }
+            }
+        }
         self.sync_parent_driven_subagent_activity(&session_id, cx);
         cx.emit(AcpThreadEvent::SubagentSpawned(session_id));
     }
@@ -8776,11 +8976,12 @@ impl AcpThread {
     pub fn resolve_locations(&mut self, id: acp_v2::ToolCallId, cx: &mut Context<Self>) {
         let project = self.project.clone();
         let should_update_agent_location = self.parent_session_id.is_none();
+        let allow_external = should_update_agent_location && !self.loading_history;
         let Some((_, tool_call)) = self.tool_call_mut(&id) else {
             return;
         };
         let expected_locations = tool_call.locations.clone();
-        let task = tool_call.resolve_locations(project, cx);
+        let task = tool_call.resolve_locations(project, allow_external, cx);
         cx.spawn(async move |this, cx| {
             let resolved_locations = task.await;
 
@@ -8793,9 +8994,13 @@ impl AcpThread {
                 }
                 let project = this.project.clone();
 
-                for location in resolved_locations.iter().flatten() {
-                    this.shared_buffers
-                        .insert(location.buffer.clone(), location.buffer.read(cx).snapshot());
+                if should_update_agent_location {
+                    for location in resolved_locations.iter().flatten() {
+                        this.remember_shared_buffer(
+                            location.buffer.clone(),
+                            location.buffer.read(cx).snapshot(),
+                        );
+                    }
                 }
                 let Some((ix, tool_call)) = this.tool_call_mut(&id) else {
                     return;
@@ -10838,7 +11043,7 @@ impl AcpThread {
 
                 let snapshot = buffer.update(cx, |buffer, _| buffer.snapshot());
                 this.update(cx, |this, _| {
-                    this.shared_buffers.insert(buffer.clone(), snapshot.clone());
+                    this.remember_shared_buffer(buffer.clone(), snapshot.clone());
                 })?;
                 snapshot
             };
@@ -11221,7 +11426,7 @@ impl AcpThread {
         let builder = ::terminal::TerminalBuilder::new_display_only(
             ::terminal::terminal_settings::CursorShape::default(),
             ::terminal::terminal_settings::AlternateScroll::On,
-            None,
+            Some(DISPLAY_TERMINAL_MAX_SCROLL_HISTORY_LINES),
             0,
             cx.background_executor(),
             self.project.read(cx).path_style(cx),
@@ -13319,12 +13524,15 @@ mod tests {
                 &languages,
                 cx,
             );
-            let ToolCallContent::LegacyDiff { source, diff } = &content else {
+            let ToolCallContent::LegacyDiff { fingerprint, diff } = &content else {
                 panic!("legacy diff")
             };
             assert_eq!(diff, &original);
             assert_eq!(
-                source.meta.as_ref().and_then(|meta| meta.get("revision")),
+                fingerprint
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get("revision")),
                 Some(&serde_json::json!(1))
             );
             content.update_from_prepared(
@@ -13334,10 +13542,10 @@ mod tests {
                 &languages,
                 cx,
             );
-            let ToolCallContent::LegacyDiff { source, diff } = &content else {
+            let ToolCallContent::LegacyDiff { fingerprint, diff } = &content else {
                 panic!("legacy diff")
             };
-            assert_eq!(source.old_text.as_deref(), Some(""));
+            assert_eq!(fingerprint.old_text.map(|(len, _)| len), Some(0));
             assert_ne!(diff, &original);
             let previous = diff.clone();
             content.update_from_prepared(
@@ -13347,10 +13555,10 @@ mod tests {
                 &languages,
                 cx,
             );
-            let ToolCallContent::LegacyDiff { source, diff } = &content else {
+            let ToolCallContent::LegacyDiff { fingerprint, diff } = &content else {
                 panic!("legacy diff")
             };
-            assert_eq!(source.path, PathBuf::from("second.rs"));
+            assert_eq!(fingerprint.path, PathBuf::from("second.rs"));
             assert_ne!(diff, &previous);
             let native_diff = cx.new(|_| {
                 Diff::finalized(
@@ -31537,5 +31745,262 @@ mod tests {
             }
         });
         assert!(observed_events.borrow().iter().any(|e| e == "prepended:2"));
+    }
+
+    #[gpui::test]
+    fn test_tool_content_drops_duplicate_image_and_text_sources(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let languages = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+
+            let mut png_bytes = Vec::new();
+            let image_buffer = image::RgbaImage::from_fn(96, 96, |x, y| {
+                image::Rgba([
+                    ((x * 37 + y * 13) % 256) as u8,
+                    ((x * 11 + y * 53) % 256) as u8,
+                    ((x ^ y) % 256) as u8,
+                    255,
+                ])
+            });
+            image::DynamicImage::ImageRgba8(image_buffer)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut png_bytes),
+                    image::ImageFormat::Png,
+                )
+                .expect("encode large png");
+            use base64::Engine as _;
+            let large_base64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+            assert!(large_base64.len() > MAX_RETAINED_TOOL_SOURCE_BYTES);
+            let large_image = acp_v2::ContentBlock::Image(acp_v2::ImageContent::new(
+                large_base64.clone(),
+                "image/png",
+            ));
+
+            let mut image_block = ContentBlock::new_tool_content(large_image, &languages, cx);
+            assert!(
+                image_block.source.is_none(),
+                "large tool image blocks should not retain raw base64 source after decoding"
+            );
+            let original_image = image_block.image().expect("decoded image").0.clone();
+
+            let updated_same_image = acp_v2::ContentBlock::Image(
+                acp_v2::ImageContent::new(large_base64, "image/png")
+                    .uri("file:///tmp/updated.png".to_string()),
+            );
+            image_block.update_tool_content(updated_same_image, &languages, cx);
+            assert!(image_block.source.is_none());
+            assert!(Arc::ptr_eq(
+                image_block.image().expect("reused image").0,
+                &original_image
+            ));
+            assert_eq!(image_block.image_uri(), Some("file:///tmp/updated.png"));
+
+            let large_text = "x".repeat(MAX_RETAINED_TOOL_SOURCE_BYTES + 256);
+            let updated_large_text = format!("{large_text} plus more");
+            let mut text_block = ContentBlock::new_tool_content(large_text.into(), &languages, cx);
+            assert!(
+                text_block.source.is_none(),
+                "large tool markdown blocks should not duplicate raw text source"
+            );
+            let original_markdown = text_block.markdown().expect("markdown").clone();
+            text_block.update_tool_content(updated_large_text.clone().into(), &languages, cx);
+            assert!(text_block.source.is_none());
+            assert_eq!(text_block.markdown(), Some(&original_markdown));
+            assert_eq!(
+                text_block.text_content(cx),
+                Some(updated_large_text.as_str())
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_image_claims_evict_lru_and_reclaim_on_touch(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        let cx = cx.add_empty_window();
+
+        let make_unique_image = |index: usize| {
+            let mut png_bytes = Vec::new();
+            let image_buffer = image::RgbaImage::from_pixel(
+                2,
+                2,
+                image::Rgba([(index % 255) as u8, 128, 64, 255]),
+            );
+            image::DynamicImage::ImageRgba8(image_buffer)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut png_bytes),
+                    image::ImageFormat::Png,
+                )
+                .expect("encode png");
+            use base64::Engine as _;
+            acp_v2::ContentBlock::Image(acp_v2::ImageContent::new(
+                base64::engine::general_purpose::STANDARD.encode(png_bytes),
+                "image/png",
+            ))
+        };
+
+        let mut images = Vec::new();
+        for index in 0..(MAX_CLAIMED_IMAGE_ASSETS + 4) {
+            let image = thread.update(cx, |thread, cx| {
+                thread.push_user_content_block(None, make_unique_image(index), cx);
+                let image = (*thread
+                    .entries()
+                    .last()
+                    .expect("entry")
+                    .images()
+                    .last()
+                    .expect("image"))
+                .clone();
+                thread.push_assistant_content_block(format!("ack {index}").into(), false, cx);
+                image
+            });
+            cx.update(|window, cx| image.clone().get_render_image(window, cx));
+            images.push(image);
+        }
+
+        thread.read_with(cx, |thread, cx| {
+            assert_eq!(thread.image_claims.len(), MAX_CLAIMED_IMAGE_ASSETS);
+            assert!(!thread.is_image_claimed(images[0].id()));
+            assert!(!images[0].is_asset_cached(cx));
+            assert!(thread.is_image_claimed(images.last().expect("last").id()));
+            assert!(images.last().expect("last").is_asset_cached(cx));
+        });
+
+        let evicted_first = images[0].clone();
+        cx.update(|window, cx| evicted_first.clone().get_render_image(window, cx));
+        thread.update(cx, |thread, cx| {
+            thread.touch_image_claim(&evicted_first, cx);
+        });
+        thread.read_with(cx, |thread, cx| {
+            assert_eq!(thread.image_claims.len(), MAX_CLAIMED_IMAGE_ASSETS);
+            assert!(thread.is_image_claimed(evicted_first.id()));
+            assert!(evicted_first.is_asset_cached(cx));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_external_tool_locations_are_bounded_and_skipped_for_subagents_and_history(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({
+                "in_workspace.rs": "fn main() {}\n",
+            }),
+        )
+        .await;
+        let mut external_files = serde_json::Map::new();
+        for index in 0..(MAX_INVISIBLE_EXTERNAL_WORKTREES + 6) {
+            external_files.insert(
+                format!("outside_{index}.rs"),
+                serde_json::Value::String(format!("fn f{index}() {{}}\n")),
+            );
+        }
+        fs.insert_tree(
+            path!("/external"),
+            serde_json::Value::Object(external_files),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        let connection = Rc::new(StubAgentConnection::new());
+
+        // Subagents and history replay must never create invisible single-file worktrees.
+        let subagent = cx.new(|cx| {
+            AcpThread::new(
+                Some(acp_v2::SessionId::new("parent")),
+                None,
+                None,
+                connection.clone(),
+                project.clone(),
+                cx.new(|_| ActionLog::new(project.clone())),
+                acp_v2::SessionId::new("sub-ext-location-test"),
+                watch::Receiver::constant(acp_v2::PromptCapabilities::new()),
+                cx,
+            )
+        });
+        let initial_worktrees = project.read_with(cx, |project, cx| project.worktrees(cx).count());
+        subagent.update(cx, |thread, cx| {
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new("sub-ext-read").locations(vec![
+                        acp_v2::ToolCallLocation::new(acp_v2::AbsolutePath::new(path!(
+                            "/external/outside_0.rs"
+                        ))),
+                    ]),
+                    cx,
+                )
+                .expect("subagent external tool call");
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            project.read_with(cx, |project, cx| project.worktrees(cx).count()),
+            initial_worktrees,
+            "subagent external locations must not create invisible worktrees"
+        );
+
+        let root = cx.new(|cx| {
+            AcpThread::new(
+                None,
+                None,
+                None,
+                connection,
+                project.clone(),
+                cx.new(|_| ActionLog::new(project.clone())),
+                acp_v2::SessionId::new("root-ext-location-test"),
+                watch::Receiver::constant(acp_v2::PromptCapabilities::new()),
+                cx,
+            )
+        });
+        root.update(cx, |thread, cx| {
+            thread.set_loading_history(true, cx);
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new("hist-ext-read").locations(vec![
+                        acp_v2::ToolCallLocation::new(acp_v2::AbsolutePath::new(path!(
+                            "/external/outside_0.rs"
+                        ))),
+                    ]),
+                    cx,
+                )
+                .expect("history external tool call");
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            project.read_with(cx, |project, cx| project.worktrees(cx).count()),
+            initial_worktrees,
+            "history replay external locations must not create invisible worktrees"
+        );
+
+        // Live root thread caps invisible single-file worktrees at MAX_INVISIBLE_EXTERNAL_WORKTREES.
+        root.update(cx, |thread, cx| {
+            thread.set_loading_history(false, cx);
+            for index in 0..(MAX_INVISIBLE_EXTERNAL_WORKTREES + 6) {
+                thread
+                    .upsert_wire_tool_call(
+                        acp_v2::ToolCallUpdate::new(format!("live-ext-{index}")).locations(vec![
+                            acp_v2::ToolCallLocation::new(acp_v2::AbsolutePath::new(format!(
+                                "{}/outside_{index}.rs",
+                                path!("/external")
+                            ))),
+                        ]),
+                        cx,
+                    )
+                    .expect("live external tool call");
+            }
+        });
+        cx.run_until_parked();
+
+        let diagnostics = project.read_with(cx, |project, cx| {
+            project.worktree_store().read(cx).diagnostics(cx)
+        });
+        let invisible_worktrees = diagnostics
+            .live_worktrees
+            .saturating_sub(diagnostics.visible_worktrees);
+        assert!(
+            invisible_worktrees <= MAX_INVISIBLE_EXTERNAL_WORKTREES,
+            "expected <= {MAX_INVISIBLE_EXTERNAL_WORKTREES} invisible worktrees, got {invisible_worktrees}"
+        );
     }
 }

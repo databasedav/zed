@@ -14759,7 +14759,7 @@ fn handle_session_notification(
                 let builder = TerminalBuilder::new_display_only(
                     CursorShape::default(),
                     AlternateScroll::On,
-                    None,
+                    Some(acp_thread::DISPLAY_TERMINAL_MAX_SCROLL_HISTORY_LINES),
                     0,
                     cx.background_executor(),
                     thread.project().read(cx).path_style(cx),

@@ -18992,6 +18992,16 @@ impl ThreadView {
         include_context_menu: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
+        if !self.thread.read(cx).is_image_claimed(image.id()) {
+            let thread = self.thread.clone();
+            let image = image.clone();
+            cx.spawn(async move |_, cx| {
+                thread.update(cx, |thread, cx| {
+                    thread.touch_image_claim(&image, cx);
+                });
+            })
+            .detach();
+        }
         let image_key = match tool_call {
             Some(tool_call) => InlineImageKey::ToolCall {
                 tool_call_id: tool_call.id.clone(),
