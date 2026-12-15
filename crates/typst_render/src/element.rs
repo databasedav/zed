@@ -8,7 +8,7 @@ use std::sync::Arc;
 use collections::{FxHasher, HashMap};
 use gpui::{
     App, AvailableSpace, Background, Bounds, ContentMask, Corners, Element, ElementId, FillOptions,
-    FillRule as GpuiFillRule, GlobalElementId, GlyphId, Hsla, InspectorElementId, LayoutId,
+    FillRule as GpuiFillRule, FontId, GlobalElementId, GlyphId, Hsla, InspectorElementId, LayoutId,
     LineCap as GpuiLineCap, LineJoin as GpuiLineJoin, PathBuilder, PathStyle, Pixels, Point,
     RenderImage, SharedString, Size, StrokeOptions, Style, TransformationMatrix, Window, point, px,
     quad, size,
@@ -19,7 +19,7 @@ use smallvec::SmallVec;
 use typst::WorldExt;
 use typst::layout::{Abs, Frame, FrameItem, GroupItem, Point as TypstPoint, Ratio, Transform};
 use typst::model::Destination;
-use typst::text::TextItem;
+use typst::text::{FontInstance, TextItem};
 use typst::visualize::{
     Color, Curve, CurveItem, FillRule, FixedStroke, Geometry, Gradient, Image as TypstImage,
     ImageKind, LineCap, LineJoin, Paint, RatioOrAngle, Shape,
@@ -33,7 +33,8 @@ use crate::preprocess::{
     segment_typst_document,
 };
 use crate::world::{
-    TypstFontCatalog, TypstRenderStyle, ZedTypstWorld, resolve_gpui_font_id, user_typst_preamble,
+    TypstFontCatalog, TypstRenderStyle, ZedTypstWorld, font_instance_cache_key,
+    resolve_gpui_font_id, user_typst_preamble,
 };
 
 const INTER_PAGE_GAP_PT: f64 = 8.0;
@@ -234,6 +235,8 @@ impl CompiledTypstLayout {
     }
 }
 
+const MAX_CACHED_LAYOUTS: usize = 8;
+
 pub struct PreparedTypstSegment {
     normalized_typst: SharedString,
     raw_fallback_text: SharedString,
@@ -241,8 +244,11 @@ pub struct PreparedTypstSegment {
     source_range: Range<usize>,
     inline_code_spans: Vec<TypstInlineCodeSpan>,
     font_catalog: Arc<TypstFontCatalog>,
-    cached_layouts: Mutex<SmallVec<[(TypstRenderStyle, Arc<CompiledTypstLayout>); 2]>>,
+    cached_layouts:
+        Mutex<SmallVec<[(TypstRenderStyle, Arc<CompiledTypstLayout>); MAX_CACHED_LAYOUTS]>>,
     linked_variant: Mutex<Option<(Vec<(Range<usize>, SharedString)>, Arc<PreparedTypstSegment>)>>,
+    #[cfg(test)]
+    compile_count: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for PreparedTypstSegment {
@@ -274,6 +280,8 @@ impl PreparedTypstSegment {
             font_catalog,
             cached_layouts: Mutex::new(SmallVec::new()),
             linked_variant: Mutex::new(None),
+            #[cfg(test)]
+            compile_count: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -297,6 +305,8 @@ impl PreparedTypstSegment {
             font_catalog,
             cached_layouts: Mutex::new(SmallVec::new()),
             linked_variant: Mutex::new(None),
+            #[cfg(test)]
+            compile_count: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -344,14 +354,64 @@ impl PreparedTypstSegment {
         self.normalized_typst.as_ref()
     }
 
+    pub fn raw_fallback_text(&self) -> &str {
+        self.raw_fallback_text.as_ref()
+    }
+
+    pub fn last_compiled_style(&self) -> Option<TypstRenderStyle> {
+        self.cached_layouts
+            .lock()
+            .last()
+            .map(|(style, _)| style.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_page_widths(&self) -> Vec<Option<f32>> {
+        self.cached_layouts
+            .lock()
+            .iter()
+            .map(|(style, _)| style.page_width_pt)
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_compile_count(&self) {
+        self.compile_count
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compile_count(&self) -> usize {
+        self.compile_count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn last_linked_variant_prewarm(
+        &self,
+    ) -> Option<(Vec<(Range<usize>, SharedString)>, TypstRenderStyle)> {
+        let guard = self.linked_variant.lock();
+        let (links, segment) = guard.as_ref()?;
+        let style = segment.last_compiled_style()?;
+        Some((links.clone(), style))
+    }
+
     pub fn layout_for_style(&self, style: &TypstRenderStyle) -> Arc<CompiledTypstLayout> {
         let quantized_style = quantize_style(style);
         {
-            let cache = self.cached_layouts.lock();
-            if let Some((_, existing)) = cache.iter().find(|(key, _)| *key == quantized_style) {
-                return existing.clone();
+            let mut cache = self.cached_layouts.lock();
+            if let Some(position) = cache.iter().position(|(key, _)| *key == quantized_style) {
+                let compiled = cache[position].1.clone();
+                let last_index = cache.len().saturating_sub(1);
+                if position != last_index {
+                    let entry = cache.remove(position);
+                    cache.push(entry);
+                }
+                return compiled;
             }
         }
+
+        #[cfg(test)]
+        self.compile_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         let compiled = Arc::new(compile_typst_with_fallback(
             &self.normalized_typst,
@@ -363,7 +423,16 @@ impl PreparedTypstSegment {
         ));
 
         let mut cache = self.cached_layouts.lock();
-        if cache.len() >= 2 {
+        if let Some(position) = cache.iter().position(|(key, _)| *key == quantized_style) {
+            let existing = cache[position].1.clone();
+            let last_index = cache.len().saturating_sub(1);
+            if position != last_index {
+                let entry = cache.remove(position);
+                cache.push(entry);
+            }
+            return existing;
+        }
+        if cache.len() >= MAX_CACHED_LAYOUTS {
             cache.remove(0);
         }
         cache.push((quantized_style, compiled.clone()));
@@ -637,17 +706,23 @@ fn try_compile_with_preamble(
                 ));
             }
             Err(diagnostics) => {
-                if let Some(first_diag) = diagnostics.first() {
-                    if let Some(diag_range) = world.range(first_diag.span) {
-                        if abort_on_preamble_error && diag_range.start < world.preamble_byte_len() {
-                            log::warn!(
-                                "Error in user Typst config (typst.typ); falling back to built-in preamble: {}",
-                                first_diag.message
-                            );
-                            return None;
-                        }
-                    }
+                let first_error_byte = diagnostics
+                    .first()
+                    .and_then(|first_diag| world.range(first_diag.span))
+                    .map(|diag_range| diag_range.start);
+                if let Some(first_diag) = diagnostics.first()
+                    && let Some(diag_start) = first_error_byte
+                    && abort_on_preamble_error
+                    && diag_start < world.preamble_byte_len()
+                {
+                    log::warn!(
+                        "Error in user Typst config (typst.typ); falling back to built-in preamble: {}",
+                        first_diag.message
+                    );
+                    return None;
                 }
+                let first_body_error_byte = first_error_byte
+                    .map(|diag_start| diag_start.saturating_sub(world.preamble_byte_len()));
                 if let Some(salvaged) = try_salvage_typst_blocks(
                     preamble,
                     normalized_typst,
@@ -655,6 +730,7 @@ fn try_compile_with_preamble(
                     offset_map,
                     source_range.clone(),
                     font_catalog.clone(),
+                    first_body_error_byte,
                 ) {
                     return Some(salvaged);
                 }
@@ -691,16 +767,99 @@ fn try_salvage_typst_blocks(
     offset_map: &OffsetMap,
     source_range: Range<usize>,
     font_catalog: Arc<TypstFontCatalog>,
+    first_body_error_byte: Option<usize>,
 ) -> Option<CompiledTypstLayout> {
     let primary_blocks = split_top_level_typst_blocks(normalized_typst, true);
-    let mut candidate_blocks: Vec<Range<usize>> = Vec::with_capacity(primary_blocks.len());
-    for block_range in primary_blocks {
+    if primary_blocks.is_empty() {
+        return None;
+    }
+
+    // Fast path for mid-stream trailing syntax errors (e.g. an unclosed `#table(`
+    // at the end of a long document): optimistically keep the entire prefix before
+    // the failing block, salvage only the tail blocks, and validate everything in
+    // one single Typst compile instead of compiling every preceding block.
+    if let Some(error_byte) = first_body_error_byte
+        && primary_blocks.len() > 1
+    {
+        let error_block_index = primary_blocks
+            .iter()
+            .position(|range| range.end > error_byte)
+            .unwrap_or(primary_blocks.len() - 1);
+        if error_block_index > 0 {
+            let prefix_range = primary_blocks[0].start..primary_blocks[error_block_index - 1].end;
+            let prefix_slice = &normalized_typst[prefix_range.clone()];
+            if !prefix_slice.trim().is_empty() && !has_unclosed_typst_delimiters(prefix_slice) {
+                let mut fast_pieces =
+                    Vec::with_capacity(primary_blocks.len() - error_block_index + 1);
+                fast_pieces.push(SalvagedPiece::ValidNormalized(prefix_range));
+                salvage_block_ranges(
+                    preamble,
+                    normalized_typst,
+                    raw_fallback_text,
+                    offset_map,
+                    &source_range,
+                    &font_catalog,
+                    &primary_blocks[error_block_index..],
+                    &mut fast_pieces,
+                );
+                if let Some(compiled) = compile_salvaged_pieces(
+                    preamble,
+                    normalized_typst,
+                    offset_map,
+                    source_range.clone(),
+                    font_catalog.clone(),
+                    &fast_pieces,
+                ) {
+                    return Some(compiled);
+                }
+            }
+        }
+    }
+
+    let mut pieces: Vec<SalvagedPiece> = Vec::with_capacity(primary_blocks.len() + 1);
+    let any_valid_typst = salvage_block_ranges(
+        preamble,
+        normalized_typst,
+        raw_fallback_text,
+        offset_map,
+        &source_range,
+        &font_catalog,
+        &primary_blocks,
+        &mut pieces,
+    );
+    if !any_valid_typst {
+        return None;
+    }
+
+    compile_salvaged_pieces(
+        preamble,
+        normalized_typst,
+        offset_map,
+        source_range,
+        font_catalog,
+        &pieces,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn salvage_block_ranges(
+    preamble: &str,
+    normalized_typst: &str,
+    raw_fallback_text: &str,
+    offset_map: &OffsetMap,
+    source_range: &Range<usize>,
+    font_catalog: &Arc<TypstFontCatalog>,
+    blocks: &[Range<usize>],
+    pieces: &mut Vec<SalvagedPiece>,
+) -> bool {
+    let mut candidate_blocks: Vec<Range<usize>> = Vec::with_capacity(blocks.len());
+    for block_range in blocks {
         let slice = &normalized_typst[block_range.clone()];
         if slice.trim().is_empty() {
             continue;
         }
         if has_unclosed_typst_delimiters(slice)
-            && compile_snippet_first_error(preamble, slice, &font_catalog).is_some()
+            && compile_snippet_first_error(preamble, slice, font_catalog).is_some()
         {
             let sub_blocks = split_top_level_typst_blocks(slice, false);
             if sub_blocks.len() > 1 {
@@ -713,19 +872,13 @@ fn try_salvage_typst_blocks(
                 continue;
             }
         }
-        candidate_blocks.push(block_range);
+        candidate_blocks.push(block_range.clone());
     }
 
-    if candidate_blocks.is_empty() {
-        return None;
-    }
-
-    let mut pieces: Vec<SalvagedPiece> = Vec::with_capacity(candidate_blocks.len() + 1);
     let mut any_valid_typst = false;
-
     for block_range in candidate_blocks {
         let block_slice = &normalized_typst[block_range.clone()];
-        match compile_snippet_first_error(preamble, block_slice, &font_catalog) {
+        match compile_snippet_first_error(preamble, block_slice, font_catalog) {
             None => {
                 any_valid_typst = true;
                 pieces.push(SalvagedPiece::ValidNormalized(block_range));
@@ -746,7 +899,7 @@ fn try_salvage_typst_blocks(
                     let prefix_slice = &block_slice[..prefix_end];
                     (!prefix_slice.trim().is_empty()
                         && !has_unclosed_typst_delimiters(prefix_slice)
-                        && compile_snippet_first_error(preamble, prefix_slice, &font_catalog)
+                        && compile_snippet_first_error(preamble, prefix_slice, font_catalog)
                             .is_none())
                     .then_some(prefix_end)
                 } else {
@@ -758,7 +911,7 @@ fn try_salvage_typst_blocks(
                     let suffix_slice = &block_slice[suffix_start..];
                     (!suffix_slice.trim().is_empty()
                         && !has_unclosed_typst_delimiters(suffix_slice)
-                        && compile_snippet_first_error(preamble, suffix_slice, &font_catalog)
+                        && compile_snippet_first_error(preamble, suffix_slice, font_catalog)
                             .is_none())
                     .then_some(suffix_start)
                 } else {
@@ -781,7 +934,7 @@ fn try_salvage_typst_blocks(
                         normalized_typst,
                         raw_fallback_text,
                         offset_map,
-                        &source_range,
+                        source_range,
                     );
                     if !raw_bad_line.trim().is_empty() {
                         pieces.push(SalvagedPiece::EscapedPlain(escape_typst_plain_text(
@@ -805,7 +958,7 @@ fn try_salvage_typst_blocks(
                         normalized_typst,
                         raw_fallback_text,
                         offset_map,
-                        &source_range,
+                        source_range,
                     );
                     pieces.push(SalvagedPiece::EscapedPlain(escape_typst_plain_text(
                         raw_tail,
@@ -818,7 +971,7 @@ fn try_salvage_typst_blocks(
                     normalized_typst,
                     raw_fallback_text,
                     offset_map,
-                    &source_range,
+                    source_range,
                 );
                 pieces.push(SalvagedPiece::EscapedPlain(escape_typst_plain_text(
                     raw_block,
@@ -827,10 +980,17 @@ fn try_salvage_typst_blocks(
         }
     }
 
-    if !any_valid_typst {
-        return None;
-    }
+    any_valid_typst
+}
 
+fn compile_salvaged_pieces(
+    preamble: &str,
+    normalized_typst: &str,
+    offset_map: &OffsetMap,
+    source_range: Range<usize>,
+    font_catalog: Arc<TypstFontCatalog>,
+    pieces: &[SalvagedPiece],
+) -> Option<CompiledTypstLayout> {
     let mut combined = String::with_capacity(normalized_typst.len() + 32);
     let mut map_segments: Vec<(Range<usize>, Option<Range<usize>>, &OffsetMap)> =
         Vec::with_capacity(pieces.len());
@@ -1439,11 +1599,16 @@ impl Element for TypstFrameElement {
 
         let segment = self.segment.clone();
         let base_style = self.base_style.clone();
+        let mut element_style = Style::default();
+        element_style.min_size.width = px(0.0).into();
         let layout_id = window.request_measured_layout(
-            Style::default(),
+            element_style,
             move |known_dimensions, available_space, _window, _cx| {
                 let mut measure_style = base_style.clone();
                 if let Some(known_width) = known_dimensions.width {
+                    if known_width <= px(1.0) {
+                        return size(known_width, known_dimensions.height.unwrap_or(px(0.0)));
+                    }
                     measure_style.page_width_pt = Some(f32::from(known_width).max(32.0));
                 } else {
                     match available_space.width {
@@ -1451,7 +1616,9 @@ impl Element for TypstFrameElement {
                             measure_style.page_width_pt = Some(f32::from(avail_width).max(32.0));
                         }
                         AvailableSpace::MinContent => {
-                            measure_style.page_width_pt = Some(160.0);
+                            // Block-level Typst segments reflow to fit their container width; avoid
+                            // triggering an extra full Typst compile just for Flexbox min-content probes.
+                            return size(px(0.0), known_dimensions.height.unwrap_or(px(0.0)));
                         }
                         AvailableSpace::MaxContent => {
                             measure_style.page_width_pt = None;
@@ -1508,12 +1675,25 @@ impl Element for TypstFrameElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let content_mask_bounds = window.content_mask().bounds;
+        let cull_pad = px(16.0);
+        let padded_element_bounds = Bounds {
+            origin: bounds.origin - point(cull_pad, cull_pad),
+            size: bounds.size + size(cull_pad * 2.0, cull_pad * 2.0),
+        };
+        if !padded_element_bounds.intersects(&content_mask_bounds) {
+            return;
+        }
+
         for (source_range, highlight_color) in &self.highlights {
             for local_rect in compiled.local_bounds_for_source_range(source_range.clone()) {
                 let highlight_bounds = Bounds {
                     origin: bounds.origin + local_rect.origin,
                     size: local_rect.size,
                 };
+                if !highlight_bounds.intersects(&content_mask_bounds) {
+                    continue;
+                }
                 window.paint_quad(quad(
                     highlight_bounds,
                     px(2.0),
@@ -1525,30 +1705,62 @@ impl Element for TypstFrameElement {
             }
         }
 
+        let mut font_cache = SmallVec::new();
         let mut painter = FramePainter {
             element_origin: bounds.origin,
             fallback_color: self.base_style.text_color,
+            content_mask_bounds,
             compiled,
+            font_cache: &mut font_cache,
             window,
             cx,
         };
 
         for (page_offset, frame) in &compiled.pages {
+            let page_bounds = Bounds {
+                origin: bounds.origin
+                    + point(
+                        px(page_offset.x.to_pt() as f32),
+                        px(page_offset.y.to_pt() as f32),
+                    )
+                    - point(cull_pad, cull_pad),
+                size: size(
+                    px(frame.width().to_pt() as f32),
+                    px(frame.height().to_pt() as f32),
+                ) + size(cull_pad * 2.0, cull_pad * 2.0),
+            };
+            if !page_bounds.intersects(&content_mask_bounds) {
+                continue;
+            }
             let page_transform = Transform::translate(page_offset.x, page_offset.y);
             painter.paint_frame(frame, page_transform);
         }
     }
 }
 
-struct FramePainter<'a, 'b> {
+type FontIdCacheEntry = ((usize, usize, u32, u16), FontId);
+
+struct FramePainter<'a, 'b, 'c> {
     element_origin: Point<Pixels>,
     fallback_color: Hsla,
+    content_mask_bounds: Bounds<Pixels>,
     compiled: &'a CompiledTypstLayout,
+    font_cache: &'c mut SmallVec<[FontIdCacheEntry; 8]>,
     window: &'a mut Window,
     cx: &'b mut App,
 }
 
-impl FramePainter<'_, '_> {
+impl FramePainter<'_, '_, '_> {
+    fn resolve_font_id(&mut self, font_instance: &FontInstance) -> Option<FontId> {
+        let key = font_instance_cache_key(font_instance);
+        if let Some((_, font_id)) = self.font_cache.iter().find(|(cached, _)| *cached == key) {
+            return Some(*font_id);
+        }
+        let font_id = resolve_gpui_font_id(self.window.text_system(), font_instance).log_err()?;
+        self.font_cache.push((key, font_id));
+        Some(font_id)
+    }
+
     fn paint_frame(&mut self, frame: &Frame, transform: Transform) {
         for (pos, item) in frame.items() {
             let item_transform = transform.pre_concat(Transform::translate(pos.x, pos.y));
@@ -1582,10 +1794,14 @@ impl FramePainter<'_, '_> {
                 self.element_origin + point(px(x0.min(x1) as f32), px(y0.min(y1) as f32)),
                 self.element_origin + point(px(x0.max(x1) as f32), px(y0.max(y1) as f32)),
             );
-            let intersected = self.window.content_mask().bounds.intersect(&clip_bounds);
+            let intersected = self.content_mask_bounds.intersect(&clip_bounds);
+            if intersected.size.width <= px(0.0) || intersected.size.height <= px(0.0) {
+                return;
+            }
             let element_origin = self.element_origin;
             let fallback_color = self.fallback_color;
             let compiled = self.compiled;
+            let font_cache = &mut *self.font_cache;
             let cx = &mut *self.cx;
             self.window.with_content_mask(
                 Some(ContentMask {
@@ -1595,7 +1811,9 @@ impl FramePainter<'_, '_> {
                     let mut nested = FramePainter {
                         element_origin,
                         fallback_color,
+                        content_mask_bounds: intersected,
                         compiled,
+                        font_cache,
                         window,
                         cx,
                     };
@@ -1611,19 +1829,34 @@ impl FramePainter<'_, '_> {
         if text_item.glyphs.is_empty() {
             return;
         }
-        let Some(font_id) =
-            resolve_gpui_font_id(self.window.text_system(), &text_item.font).log_err()
-        else {
-            return;
-        };
-
-        let glyph_color = paint_to_hsla(&text_item.fill, self.fallback_color);
         let sx = transform.sx.get() as f32;
         let ky = transform.ky.get() as f32;
         let kx = transform.kx.get() as f32;
         let sy = transform.sy.get() as f32;
         let is_uniform_upright =
             ky.abs() < 1e-4 && kx.abs() < 1e-4 && sx > 0.0 && (sx - sy).abs() < 1e-4;
+
+        if is_uniform_upright
+            && text_item
+                .glyphs
+                .iter()
+                .all(|glyph| glyph.y_advance.get() == 0.0)
+        {
+            let (_, base_y) = apply_typst_transform(transform, 0.0, 0.0);
+            let baseline_y = self.element_origin.y + px(base_y as f32);
+            let vertical_pad = px(((text_item.size.to_pt() as f32) * sx * 4.0).max(24.0));
+            if baseline_y + vertical_pad < self.content_mask_bounds.top()
+                || baseline_y - vertical_pad > self.content_mask_bounds.bottom()
+            {
+                return;
+            }
+        }
+
+        let Some(font_id) = self.resolve_font_id(&text_item.font) else {
+            return;
+        };
+
+        let glyph_color = paint_to_hsla(&text_item.fill, self.fallback_color);
 
         let mut cursor_x = Abs::zero();
         let mut cursor_y = Abs::zero();
@@ -1747,8 +1980,10 @@ impl FramePainter<'_, '_> {
                     origin: self.element_origin + point(px(left), px(top)),
                     size: size(px(w), px(h)),
                 };
-                self.window
-                    .paint_quad(gpui::fill(bounds, typst_color_to_hsla(color)));
+                if bounds.intersects(&self.content_mask_bounds) {
+                    self.window
+                        .paint_quad(gpui::fill(bounds, typst_color_to_hsla(color)));
+                }
                 true
             }
             Geometry::Curve(curve) if shape.stroke.is_none() && (sx - sy).abs() <= 1e-4 => {
@@ -1784,14 +2019,16 @@ impl FramePainter<'_, '_> {
                     origin: self.element_origin + point(px(left), px(top)),
                     size: size(px(w), px(h)),
                 };
-                self.window.paint_quad(quad(
-                    bounds,
-                    corners,
-                    typst_color_to_hsla(color),
-                    gpui::Edges::default(),
-                    Hsla::transparent_black(),
-                    gpui::BorderStyle::default(),
-                ));
+                if bounds.intersects(&self.content_mask_bounds) {
+                    self.window.paint_quad(quad(
+                        bounds,
+                        corners,
+                        typst_color_to_hsla(color),
+                        gpui::Edges::default(),
+                        Hsla::transparent_black(),
+                        gpui::BorderStyle::default(),
+                    ));
+                }
                 true
             }
             Geometry::Line(end_point) if shape.fill.is_none() => {
@@ -1828,8 +2065,10 @@ impl FramePainter<'_, '_> {
                         origin: self.element_origin + point(px(left), px(top)),
                         size: size(px(width), px(thickness)),
                     };
-                    self.window
-                        .paint_quad(gpui::fill(bounds, typst_color_to_hsla(color)));
+                    if bounds.intersects(&self.content_mask_bounds) {
+                        self.window
+                            .paint_quad(gpui::fill(bounds, typst_color_to_hsla(color)));
+                    }
                     true
                 } else if dx <= 1e-3 && dy > 0.0 {
                     let thickness = ((stroke.thickness.to_pt() * sx) as f32).max(min_hairline_px);
@@ -1845,8 +2084,10 @@ impl FramePainter<'_, '_> {
                         origin: self.element_origin + point(px(left), px(top)),
                         size: size(px(thickness), px(height)),
                     };
-                    self.window
-                        .paint_quad(gpui::fill(bounds, typst_color_to_hsla(color)));
+                    if bounds.intersects(&self.content_mask_bounds) {
+                        self.window
+                            .paint_quad(gpui::fill(bounds, typst_color_to_hsla(color)));
+                    }
                     true
                 } else {
                     false
@@ -1875,6 +2116,9 @@ impl FramePainter<'_, '_> {
             origin: self.element_origin + point(px(left), px(top)),
             size: size(px(width), px(height)),
         };
+        if !target_bounds.intersects(&self.content_mask_bounds) {
+            return;
+        }
 
         let mut hasher = FxHasher::default();
         image.hash(&mut hasher);

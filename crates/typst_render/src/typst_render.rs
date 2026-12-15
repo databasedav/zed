@@ -1359,4 +1359,119 @@ Cross-checking the 7-arm factor-isolation ablation, the exported camera telemetr
             "expected strict validator to still report nonexistent Typst calls, got {call_diags:?}"
         );
     }
+
+    #[gpui::test]
+    fn typst_list_layout_compiles_once_and_caches_repeats(cx: &mut TestAppContext) {
+        use gpui::{IntoElement, ListAlignment, ListState, Styled, list};
+
+        let base_para = "= Layout Caching Overview\n\n\
+Short check: *bold* and `inline_code` with #link(\"https://example.com/docs\")[docs] \
+and math $f(x) = x^2 + 1$ with $x >= 0$.\n\n\
+#table(columns: 3,\n\
+[*Metric*], [*Before*], [*After*],\n\
+[`CompileCount`], [`2`], [`1`],\n\
+[`RepeatCompiles`], [`0`], [`0`],\n\
+)\n\n";
+        let source = base_para.repeat(4);
+        let segment = cx.update(|cx| {
+            let catalog = TypstFontCatalog::global_or_init(cx);
+            Arc::new(PreparedTypstSegment::new(
+                &source,
+                0..source.len(),
+                &HashMap::default(),
+                catalog,
+            ))
+        });
+
+        struct ThreadLikeListView {
+            list_state: ListState,
+            segment: Arc<PreparedTypstSegment>,
+        }
+
+        impl Render for ThreadLikeListView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                let seg = self.segment.clone();
+                div().size_full().child(
+                    list(
+                        self.list_state.clone(),
+                        cx.processor(move |_this, _ix: usize, _window, _cx| {
+                            div()
+                                .flex()
+                                .w_full()
+                                .justify_center()
+                                .child(div().max_w(px(720.0)).w_full().child(
+                                    div().flex().flex_col().w_full().child(div().w_full().child(
+                                        TypstFrameElement::new(
+                                            seg.clone(),
+                                            TypstRenderStyle::default(),
+                                        ),
+                                    )),
+                                ))
+                                .into_any_element()
+                        }),
+                    )
+                    .size_full(),
+                )
+            }
+        }
+
+        segment.reset_compile_count();
+        let (view, cx) = cx.add_window_view(|_window, _cx| ThreadLikeListView {
+            list_state: ListState::new(3, ListAlignment::Bottom, px(200.0)),
+            segment: segment.clone(),
+        });
+        cx.simulate_resize(size(px(900.0), px(800.0)));
+        cx.run_until_parked();
+        assert_eq!(
+            segment.compile_count(),
+            1,
+            "initial list layout should compile only once at the resolved width, skipping synthetic min-content probes"
+        );
+        assert_eq!(segment.cached_page_widths(), vec![Some(720.0)]);
+
+        segment.reset_compile_count();
+        for _ in 0..5 {
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            segment.compile_count(),
+            0,
+            "repeat frames at unchanged width should reuse cached Typst layouts"
+        );
+
+        let broken_stream = format!(
+            "{source}\n#table(columns: 3,\n[*Col1*], [#nonexistent_typst_fn()], [*Col3*]\n)"
+        );
+        let broken_segment = cx.update(|_window, cx| {
+            let catalog = TypstFontCatalog::global_or_init(cx);
+            Arc::new(PreparedTypstSegment::new(
+                &broken_stream,
+                0..broken_stream.len(),
+                &HashMap::default(),
+                catalog,
+            ))
+        });
+        let salvaged = broken_segment.layout_for_style(&TypstRenderStyle {
+            page_width_pt: Some(720.0),
+            ..TypstRenderStyle::default()
+        });
+        assert!(
+            salvaged.rendered_text().contains("Layout Caching Overview")
+                && !salvaged
+                    .rendered_text()
+                    .contains("= Layout Caching Overview"),
+            "valid prefix blocks should salvage as rich Typst when trailing block has a syntax/eval error, got {:?}",
+            salvaged.rendered_text()
+        );
+        assert!(
+            salvaged.rendered_text().contains("#nonexistent_typst_fn()"),
+            "invalid trailing block should fall back to escaped plain text, got {:?}",
+            salvaged.rendered_text()
+        );
+    }
 }

@@ -104,10 +104,10 @@ impl RenderOnce for Vector {
             .text_color(self.color.color(cx))
             .with_transformation(self.transformation)
             .when_some(self.rotation_period, |svg, period| {
-                svg.with_timed_transformation(TimedTransformation::rotation(
-                    period,
-                    self.transformation,
-                ))
+                svg.with_timed_transformation(
+                    TimedTransformation::rotation(period, self.transformation)
+                        .with_max_fps(crate::traits::transformable::ROTATION_ANIMATION_MAX_FPS),
+                )
             })
     }
 }

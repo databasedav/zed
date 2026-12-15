@@ -4901,7 +4901,7 @@ impl StreamingTextBuffer {
                 .markdown
                 .update(cx, |markdown, cx| markdown.append(&revealed, cx));
         }
-        true
+        self.cursor.pending_bytes > 0
     }
 }
 
@@ -7764,6 +7764,9 @@ impl AcpThread {
             return;
         }
         self.flush_streaming_text(cx);
+        if text_len == 0 {
+            return;
+        }
 
         let _reveal_task = self.start_streaming_reveal(cx);
         let bytes_to_reveal = (text_len as f32 / StreamingTextBuffer::REVEAL_TARGET
@@ -30989,6 +30992,53 @@ mod tests {
             assert!(!thread.is_loading_history());
             assert!(thread.streaming_text_buffer.is_none());
             assert_eq!(markdown.read(cx).source(), "Hello, replayed world!");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_streaming_reveal_timer_stops_when_drained_and_restarts(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [Path::new(path!("/test"))], cx).await;
+        let connection = Rc::new(FakeAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(project, PathList::new(&[Path::new(path!("/test"))]), cx)
+            })
+            .await
+            .expect("session");
+
+        let markdown = thread.update(cx, |thread, cx| {
+            thread.push_assistant_content_block("Hello".into(), false, cx);
+            let markdown = thread
+                .streaming_content_target(None, false, false)
+                .map(|(_, target)| target.markdown)
+                .expect("streaming target");
+            thread.push_assistant_content_block(", world".into(), false, cx);
+            assert!(thread.streaming_text_buffer.is_some());
+            markdown
+        });
+
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+
+        thread.update(cx, |thread, cx| {
+            assert!(
+                thread.streaming_text_buffer.is_none(),
+                "streaming reveal timer should stop once all pending bytes are revealed"
+            );
+            assert_eq!(markdown.read(cx).source(), "Hello, world");
+
+            thread.push_assistant_content_block(" again!".into(), false, cx);
+            assert!(thread.streaming_text_buffer.is_some());
+        });
+
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+
+        thread.read_with(cx, |thread, cx| {
+            assert!(thread.streaming_text_buffer.is_none());
+            assert_eq!(markdown.read(cx).source(), "Hello, world again!");
         });
     }
 

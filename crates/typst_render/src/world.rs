@@ -290,6 +290,25 @@ fn normalize_typst_font_info(mut info: FontInfo) -> FontInfo {
     info
 }
 
+pub(crate) fn font_instance_cache_key(font_instance: &FontInstance) -> (usize, usize, u32, u16) {
+    let font = font_instance.font();
+    let wght_tag = Tag::from_bytes(b"wght");
+    let effective_weight = font_instance
+        .variations()
+        .0
+        .iter()
+        .find_map(|(tag, value)| (*tag == wght_tag).then_some(value.0))
+        .unwrap_or_else(|| font.info().variant.weight.to_number() as f32)
+        .clamp(100.0, 900.0);
+    let data = font.data().as_slice();
+    (
+        data.as_ptr() as usize,
+        data.len(),
+        font.index(),
+        effective_weight.round() as u16,
+    )
+}
+
 pub fn resolve_gpui_font_id(
     text_system: &TextSystem,
     font_instance: &FontInstance,

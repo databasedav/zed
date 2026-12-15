@@ -654,6 +654,7 @@ pub(crate) fn render_mermaid_diagram(
                                     "mermaid-loading-pulse",
                                     Animation::new(Duration::from_secs(2))
                                         .repeat()
+                                        .with_max_fps(30.0)
                                         .with_easing(pulsating_between(0.4, 0.8)),
                                     |label, delta| label.alpha(delta),
                                 ),

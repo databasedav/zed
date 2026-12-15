@@ -1336,6 +1336,12 @@ impl Markdown {
         let asset_source = cx.asset_source().clone();
         let language_registry = self.language_registry.clone();
         let fallback = self.fallback_code_block_language.clone();
+        let previous_typst_segments: Arc<[Arc<PreparedTypstSegment>]> =
+            if self.parsed_markdown.prefer_typst_markup == prefer_typst_markup {
+                self.parsed_markdown.typst_segments.clone()
+            } else {
+                Arc::default()
+            };
 
         let parsed = cx.background_spawn(async move {
             if should_parse_links_only {
@@ -1355,6 +1361,7 @@ impl Markdown {
                         fallback_code_block_language: None,
                         code_block_highlights: Arc::default(),
                         typst_segments: Arc::default(),
+                        prefer_typst_markup,
                     },
                     Default::default(),
                 );
@@ -1391,30 +1398,100 @@ impl Markdown {
             } else {
                 let font_catalog = TypstFontCatalog::shared(asset_source.as_ref());
                 let empty_links = HashMap::default();
+                let fallback_block_style = previous_typst_segments.iter().rev().find_map(|prev| {
+                    prev.last_linked_variant_prewarm()
+                        .map(|(_, style)| style)
+                        .or_else(|| prev.last_compiled_style())
+                        .filter(|style| !style.tight_bounds)
+                });
+                let fallback_inline_math_style =
+                    previous_typst_segments.iter().rev().find_map(|prev| {
+                        prev.last_compiled_style()
+                            .filter(|style| style.tight_bounds)
+                    });
                 typst_sources
                     .into_iter()
                     .map(|source_item| match source_item {
                         ParsedTypstSource::Markup(source_range) => {
-                            Arc::new(PreparedTypstSegment::new(
-                                &source[source_range.clone()],
-                                source_range,
+                            let raw_slice = &source[source_range.clone()];
+                            if let Some(reused) = previous_typst_segments.iter().find(|prev| {
+                                prev.source_range() == source_range
+                                    && prev.raw_fallback_text() == raw_slice
+                            }) {
+                                return reused.clone();
+                            }
+
+                            let segment = Arc::new(PreparedTypstSegment::new(
+                                raw_slice,
+                                source_range.clone(),
                                 &empty_links,
                                 font_catalog.clone(),
-                            ))
+                            ));
+
+                            // Precompile modified/streaming segments on this background worker
+                            // using the last observed layout style so the main UI thread hits
+                            // the cache instead of stalling in `window.draw()`.
+                            let prev_at_start = previous_typst_segments
+                                .iter()
+                                .find(|prev| prev.source_range().start == source_range.start);
+                            if let Some((prev_links, linked_style)) =
+                                prev_at_start.and_then(|prev| prev.last_linked_variant_prewarm())
+                            {
+                                let carried_links: HashMap<Range<usize>, SharedString> = prev_links
+                                    .into_iter()
+                                    .filter(|(range, _)| {
+                                        segment
+                                            .inline_code_spans()
+                                            .iter()
+                                            .any(|span| span.full_range == *range)
+                                    })
+                                    .collect();
+                                if !carried_links.is_empty() {
+                                    let linked = segment.with_inline_code_links(&carried_links);
+                                    drop(linked.layout_for_style(&linked_style));
+                                } else {
+                                    drop(segment.layout_for_style(&linked_style));
+                                }
+                            } else if let Some(style) = prev_at_start
+                                .and_then(|prev| prev.last_compiled_style())
+                                .filter(|style| !style.tight_bounds)
+                                .or_else(|| fallback_block_style.clone())
+                            {
+                                drop(segment.layout_for_style(&style));
+                            }
+
+                            segment
                         }
                         ParsedTypstSource::Math {
                             full_range,
                             math_content,
                             display,
                         } => {
+                            let raw_slice = &source[full_range.clone()];
+                            if let Some(reused) = previous_typst_segments.iter().find(|prev| {
+                                prev.source_range() == full_range
+                                    && prev.raw_fallback_text() == raw_slice
+                            }) {
+                                return reused.clone();
+                            }
+
                             let typst_math =
                                 typst_render::convert_math_to_typst(&math_content, display);
-                            Arc::new(PreparedTypstSegment::from_exact_typst(
+                            let segment = Arc::new(PreparedTypstSegment::from_exact_typst(
                                 typst_math,
-                                source[full_range.clone()].to_string(),
+                                raw_slice.to_string(),
                                 full_range,
                                 font_catalog.clone(),
-                            ))
+                            ));
+                            let prewarm_style = if display {
+                                fallback_block_style.as_ref()
+                            } else {
+                                fallback_inline_math_style.as_ref()
+                            };
+                            if let Some(style) = prewarm_style {
+                                drop(segment.layout_for_style(style));
+                            }
+                            segment
                         }
                     })
                     .collect::<Vec<_>>()
@@ -1497,6 +1574,7 @@ impl Markdown {
                 fallback_code_block_language,
                 code_block_highlights: Arc::default(),
                 typst_segments,
+                prefer_typst_markup,
             };
             parsed.code_block_highlights = Arc::new(compute_code_block_highlights(&parsed));
             (parsed, images_by_source_offset)
@@ -1651,6 +1729,7 @@ pub struct ParsedMarkdown {
     pub(crate) fallback_code_block_language: Option<Arc<Language>>,
     pub(crate) code_block_highlights: Arc<CodeBlockHighlights>,
     pub(crate) typst_segments: Arc<[Arc<PreparedTypstSegment>]>,
+    pub(crate) prefer_typst_markup: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -10968,5 +11047,64 @@ mod tests {
                 .any(|line| line.layout.text().contains("Markdown Heading")),
             "expected surrounding Markdown prose to stay on standard Markdown lines"
         );
+    }
+
+    #[gpui::test]
+    fn test_streaming_typst_append_reuses_unchanged_segments_and_precompiles_tail(
+        cx: &mut TestAppContext,
+    ) {
+        ensure_theme_initialized(cx);
+        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+
+        let initial = "= Header\n\nFirst prose block.\n\n```rust\nlet x = 1;\n```\n\nSecond block";
+        let options = MarkdownOptions {
+            render_typst: true,
+            prefer_typst_markup: true,
+            ..Default::default()
+        };
+        let markdown =
+            cx.new(|cx| Markdown::new_with_options(initial.into(), None, None, options, cx));
+        cx.run_until_parked();
+
+        // Render once so `PreparedTypstSegment` records the active width/style.
+        let _ = cx.draw(
+            Default::default(),
+            size(px(640.0), px(400.0)),
+            |_window, _cx| {
+                MarkdownElement::new(markdown.clone(), MarkdownStyle::default())
+                    .code_block_renderer(CodeBlockRenderer::Default {
+                        copy_button_visibility: CopyButtonVisibility::Hidden,
+                        wrap_button_visibility: WrapButtonVisibility::Hidden,
+                        border: false,
+                    })
+            },
+        );
+
+        let first_segment_before = markdown.read_with(cx, |markdown, _| {
+            assert_eq!(markdown.parsed_markdown.typst_segments.len(), 2);
+            markdown.parsed_markdown.typst_segments[0].clone()
+        });
+
+        markdown.update(cx, |markdown, cx| {
+            markdown.append(" with more streamed text.", cx);
+        });
+        cx.run_until_parked();
+
+        markdown.read_with(cx, |markdown, _| {
+            assert_eq!(markdown.parsed_markdown.typst_segments.len(), 2);
+            assert!(
+                Arc::ptr_eq(
+                    &first_segment_before,
+                    &markdown.parsed_markdown.typst_segments[0]
+                ),
+                "unchanged earlier Typst segments must be reused across streaming appends"
+            );
+            assert!(
+                markdown.parsed_markdown.typst_segments[1]
+                    .last_compiled_style()
+                    .is_some(),
+                "modified trailing Typst segment should be precompiled on the background thread"
+            );
+        });
     }
 }

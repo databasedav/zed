@@ -9087,6 +9087,7 @@ impl ThreadView {
                                     "edit-label",
                                     Animation::new(Duration::from_secs(2))
                                         .repeat()
+                                        .with_max_fps(30.0)
                                         .with_easing(pulsating_between(0.3, 0.7)),
                                     |label, delta| label.alpha(delta),
                                 ),
@@ -12122,6 +12123,7 @@ impl ThreadView {
         let centered_container = move |content: AnyElement| {
             h_flex().w_full().justify_center().child(
                 div()
+                    .min_w_0()
                     .when_some(max_content_width, |this, max_w| this.max_w(max_w))
                     .w_full()
                     .child(content),
@@ -18113,7 +18115,9 @@ impl ThreadView {
 
             modified.with_animation(
                 ElementId::Integer(n),
-                Animation::new(Duration::from_secs(2)).repeat(),
+                Animation::new(Duration::from_secs(2))
+                    .repeat()
+                    .with_max_fps(30.0),
                 move |tab, delta| {
                     let delta = (delta - 0.15 * n as f32) / 0.7;
                     let delta = 1.0 - (0.5 - delta).abs() * 2.;
