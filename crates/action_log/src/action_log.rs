@@ -484,6 +484,11 @@ impl ActionLog {
         buffer_snapshot: text::BufferSnapshot,
         cx: &mut AsyncApp,
     ) -> Result<()> {
+        let external_previous_text = match &author {
+            ChangeAuthor::ExternalAgent { previous_text } => Some(previous_text.clone()),
+            ChangeAuthor::User | ChangeAuthor::Agent => None,
+        };
+        let is_user_change = matches!(author, ChangeAuthor::User);
         let rebase = this.update(cx, |this, cx| {
             let tracked_buffer = this
                 .tracked_buffers
@@ -497,7 +502,7 @@ impl ActionLog {
                 let unreviewed_edits = tracked_buffer.unreviewed_edits.clone();
                 let edits = diff_snapshots(&old_snapshot, &new_snapshot);
                 async move {
-                    if let ChangeAuthor::User = author {
+                    if is_user_change {
                         apply_non_conflicting_edits(
                             &unreviewed_edits,
                             edits,
@@ -514,6 +519,57 @@ impl ActionLog {
         })??;
         let (new_base_text, new_diff_base) = rebase.await;
 
+        Self::update_diff(
+            this,
+            buffer,
+            buffer_snapshot,
+            new_base_text,
+            new_diff_base,
+            cx,
+        )
+        .await?;
+
+        if let Some(previous_text) = external_previous_text {
+            Self::restore_external_edit_base(this, buffer, previous_text, cx).await?;
+        }
+        Ok(())
+    }
+
+    /// Reverts the regions of the diff base that were rebased onto the current buffer text by a
+    /// reload which actually came from an agent's direct disk write, so those regions show up as
+    /// unreviewed agent edits again. Regions overlapping existing unreviewed edits are untouched.
+    async fn restore_external_edit_base(
+        this: &WeakEntity<ActionLog>,
+        buffer: &Entity<Buffer>,
+        previous_text: Rope,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let (buffer_snapshot, restore) = this.read_with(cx, |this, cx| {
+            let tracked_buffer = this
+                .tracked_buffers
+                .get(buffer)
+                .context("buffer not tracked")?;
+            let buffer_snapshot = tracked_buffer.snapshot.clone();
+            let unreviewed_edits = tracked_buffer.unreviewed_edits.clone();
+            let mut base_text = tracked_buffer.diff_base.clone();
+            let current_text = buffer_snapshot.as_rope().clone();
+            let restore = cx.background_spawn(async move {
+                let edits =
+                    language::line_diff(&current_text.to_string(), &previous_text.to_string())
+                        .into_iter()
+                        .map(|(old, new)| Edit { old, new })
+                        .collect::<Vec<_>>();
+                apply_non_conflicting_edits(
+                    &unreviewed_edits,
+                    edits,
+                    &mut base_text,
+                    &previous_text,
+                );
+                (Arc::<str>::from(base_text.to_string().as_str()), base_text)
+            });
+            anyhow::Ok((buffer_snapshot, restore))
+        })??;
+        let (new_base_text, new_diff_base) = restore.await;
         Self::update_diff(
             this,
             buffer,
@@ -730,6 +786,66 @@ impl ActionLog {
     /// Mark a buffer as edited by agent, so we can refresh it in the context
     pub fn buffer_edited(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
         self.buffer_edited_impl(buffer, true, cx);
+    }
+
+    /// Track an edit that an agent wrote straight to disk (bypassing Zed's buffer APIs), once
+    /// `buffer` already holds the new on-disk contents. `previous_text` is the file's content
+    /// before the write, or `None` when the agent created the file.
+    pub fn buffer_edited_externally(
+        &mut self,
+        buffer: Entity<Buffer>,
+        previous_text: Option<Rope>,
+        cx: &mut Context<Self>,
+    ) {
+        self.buffer_edited_externally_impl(buffer, previous_text, true, cx);
+    }
+
+    fn buffer_edited_externally_impl(
+        &mut self,
+        buffer: Entity<Buffer>,
+        previous_text: Option<Rope>,
+        record_file_read_time: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(linked_action_log) = &self.linked_action_log {
+            linked_action_log.update(cx, |log, cx| {
+                log.buffer_edited_externally_impl(buffer.clone(), previous_text.clone(), false, cx);
+            });
+        }
+        if record_file_read_time {
+            self.update_file_read_time(&buffer, cx);
+        }
+        let new_version = buffer.read(cx).version();
+
+        if self.tracked_buffers.contains_key(&buffer) {
+            // The buffer may have reloaded from disk before we heard about the agent's write,
+            // in which case that reload was folded into the diff base as a user edit. Restoring
+            // the pre-write text for those regions keeps the agent's change reviewable.
+            let tracked_buffer = self.track_buffer_internal(buffer, false, cx);
+            if let TrackedBufferStatus::Deleted = tracked_buffer.status {
+                tracked_buffer.status = TrackedBufferStatus::Modified;
+            }
+            tracked_buffer.version = new_version;
+            let author = match previous_text {
+                Some(previous_text) => ChangeAuthor::ExternalAgent { previous_text },
+                None => ChangeAuthor::Agent,
+            };
+            tracked_buffer.schedule_diff_update(author, cx);
+            return;
+        }
+
+        let tracked_buffer = self.track_buffer_internal(buffer, previous_text.is_none(), cx);
+        match previous_text {
+            Some(previous_text) => tracked_buffer.diff_base = previous_text,
+            None => {
+                tracked_buffer.status = TrackedBufferStatus::Created {
+                    existing_file_content: None,
+                };
+                tracked_buffer.diff_base = Rope::default();
+            }
+        }
+        tracked_buffer.version = new_version;
+        tracked_buffer.schedule_diff_update(ChangeAuthor::Agent, cx);
     }
 
     fn buffer_edited_impl(
@@ -1631,10 +1747,14 @@ fn point_to_row_edit(edit: Edit<Point>, old_text: &Rope, new_text: &Rope) -> Edi
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 enum ChangeAuthor {
     User,
     Agent,
+    /// An agent wrote this change directly to disk; `previous_text` is the pre-write content.
+    ExternalAgent {
+        previous_text: Rope,
+    },
 }
 
 #[derive(Debug)]
@@ -1786,6 +1906,152 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+    }
+
+    #[gpui::test]
+    async fn test_buffer_edited_externally_tracks_untracked_buffer(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "abc\nDEF\nghi"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        action_log.update(cx, |log, cx| {
+            log.buffer_edited_externally(buffer.clone(), Some(Rope::from("abc\ndef\nghi")), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer,
+                vec![HunkStatus {
+                    range: Point::new(1, 0)..Point::new(2, 0),
+                    diff_status: DiffHunkStatusKind::Modified,
+                    old_text: "def\n".into(),
+                }],
+            )]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_buffer_edited_externally_tracks_created_file(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"new_file": "hello\n"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let file_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("dir/new_file", cx)
+            })
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        action_log.update(cx, |log, cx| {
+            log.buffer_edited_externally(buffer.clone(), None, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer,
+                vec![HunkStatus {
+                    range: Point::new(0, 0)..Point::new(1, 0),
+                    diff_status: DiffHunkStatusKind::Added,
+                    old_text: "".into(),
+                }],
+            )]
+        );
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_buffer_edited_externally_restores_edits_folded_by_reload(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "abc\ndef\nghi\njkl\nmno"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        // An earlier agent edit that is still awaiting review.
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(4, 2)..Point::new(4, 3), "O")], None, cx)
+                    .unwrap()
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        // The agent then writes to disk directly and the buffer reloads before Zed hears
+        // about it, so the reload is folded into the diff base as if the user made it.
+        let previous_text = buffer.read_with(cx, |buffer, _| buffer.as_rope().clone());
+        buffer.update(cx, |buffer, cx| {
+            buffer
+                .edit([(Point::new(1, 0)..Point::new(1, 3), "DEF")], None, cx)
+                .unwrap()
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![HunkStatus {
+                    range: Point::new(4, 0)..Point::new(4, 3),
+                    diff_status: DiffHunkStatusKind::Modified,
+                    old_text: "mno".into(),
+                }],
+            )]
+        );
+
+        action_log.update(cx, |log, cx| {
+            log.buffer_edited_externally(buffer.clone(), Some(previous_text), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer,
+                vec![
+                    HunkStatus {
+                        range: Point::new(1, 0)..Point::new(2, 0),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "def\n".into(),
+                    },
+                    HunkStatus {
+                        range: Point::new(4, 0)..Point::new(4, 3),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "mno".into(),
+                    }
+                ],
+            )]
+        );
     }
 
     #[gpui::test]

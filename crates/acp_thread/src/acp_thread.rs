@@ -61,7 +61,7 @@ use std::{
 pub use submission::*;
 use task::{Shell, ShellBuilder};
 pub use terminal::*;
-use text::Bias;
+use text::{Bias, LineEnding, Rope};
 use ui::App;
 use util::markdown::{MarkdownCodeBlock, MarkdownEscaped};
 use util::path_list::PathList;
@@ -11176,6 +11176,105 @@ impl AcpThread {
         })
     }
 
+    /// Records an edit an agent already wrote to disk outside of ACP's `fs/write_text_file`, so it
+    /// shows up in the action log for review like edits made through Zed's buffers.
+    /// `previous_text` is the file's content before the write (`None` if the agent created it).
+    pub fn track_external_edit(
+        &self,
+        path: PathBuf,
+        previous_text: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let project = self.project.clone();
+        let action_log = self.action_log.clone();
+        let should_update_agent_location = self.parent_session_id.is_none();
+        cx.spawn(async move |_, cx| {
+            let load = project.update(cx, |project, cx| {
+                let project_path = project
+                    .project_path_for_absolute_path(&path, cx)
+                    .context("path is outside of the project")?;
+                anyhow::Ok(project.open_buffer(project_path, cx))
+            });
+            let buffer = load?.await?;
+            let fs = project.read_with(cx, |project, _| project.fs().clone());
+            let mut new_text = fs.load(&path).await?;
+            LineEnding::normalize(&mut new_text);
+            let mtime = fs.metadata(&path).await?.map(|metadata| metadata.mtime);
+            let previous_text = previous_text.map(|mut text| {
+                LineEnding::normalize(&mut text);
+                text
+            });
+
+            let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+            let current_text = snapshot.text();
+            if current_text == new_text {
+                // The buffer already reflects the write (it was just opened, or it reloaded from
+                // disk first), so diff it against the pre-write content directly.
+                cx.update(|cx| {
+                    action_log.update(cx, |action_log, cx| {
+                        action_log.buffer_edited_externally(
+                            buffer.clone(),
+                            previous_text.as_deref().map(Rope::from),
+                            cx,
+                        );
+                    });
+                });
+                return Ok(());
+            }
+            if previous_text.as_deref() != Some(current_text.as_str()) {
+                // The user has unsaved edits in this buffer; leave conflict handling to the
+                // normal disk-reload path instead of overwriting their changes.
+                return Ok(());
+            }
+
+            let edits = cx
+                .background_executor()
+                .spawn(async move {
+                    text_diff(current_text.as_str(), &new_text)
+                        .into_iter()
+                        .map(|(range, replacement)| {
+                            (snapshot.anchor_range_inside(range), replacement)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+
+            cx.update(|cx| {
+                if should_update_agent_location {
+                    project.update(cx, |project, cx| {
+                        project.set_agent_location(
+                            Some(AgentLocation {
+                                buffer: buffer.downgrade(),
+                                position: edits
+                                    .last()
+                                    .map(|(range, _)| range.end)
+                                    .unwrap_or(Anchor::min_for_buffer(buffer.read(cx).remote_id())),
+                            }),
+                            cx,
+                        );
+                    });
+                }
+                action_log.update(cx, |action_log, cx| {
+                    action_log.buffer_read(buffer.clone(), cx);
+                });
+                buffer.update(cx, |buffer, cx| {
+                    buffer.start_transaction();
+                    buffer.edit(edits, None, cx);
+                    buffer.end_transaction_with_source(BufferEditSource::Agent, cx);
+                    // The new text is already on disk, so mark the buffer clean at the file's
+                    // current mtime; the file watcher then has nothing left to reload.
+                    let version = buffer.version();
+                    let line_ending = buffer.line_ending();
+                    buffer.did_reload(version, line_ending, mtime, cx);
+                });
+                action_log.update(cx, |action_log, cx| {
+                    action_log.buffer_edited(buffer.clone(), cx);
+                });
+            });
+            Ok(())
+        })
+    }
+
     #[cfg(not(target_os = "windows"))]
     fn build_terminal_command(
         shell: String,
@@ -19154,6 +19253,115 @@ mod tests {
             "zero\none\ntwo\nthree\nfour\nfive\n"
         );
         request.await.unwrap();
+    }
+
+    fn unreviewed_hunk_count(thread: &Entity<AcpThread>, cx: &TestAppContext) -> usize {
+        thread.read_with(cx, |thread, cx| {
+            thread
+                .action_log()
+                .read(cx)
+                .changed_buffers(cx)
+                .map(|(buffer, diff)| diff.read(cx).snapshot(cx).hunks(buffer.read(cx)).count())
+                .sum()
+        })
+    }
+
+    #[gpui::test]
+    async fn test_track_external_edit_before_buffer_reload(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/tmp"), json!({"foo": "one\ntwo\nthree\n"}))
+            .await;
+        let project = Project::test(fs.clone(), [], cx).await;
+        let (worktree, pathbuf) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(path!("/tmp/foo"), true, cx)
+            })
+            .await
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_buffer((worktree.read(cx).id(), pathbuf), cx)
+            })
+            .await
+            .unwrap();
+        let connection = Rc::new(FakeAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(project, PathList::new(&[Path::new(path!("/tmp"))]), cx)
+            })
+            .await
+            .unwrap();
+
+        // The agent writes straight to disk; Zed hears about it before the watcher reloads.
+        fs.insert_file(path!("/tmp/foo"), b"one\nTWO\nthree\n".to_vec())
+            .await;
+        thread
+            .update(cx, |thread, cx| {
+                thread.track_external_edit(
+                    path!("/tmp/foo").into(),
+                    Some("one\ntwo\nthree\n".to_string()),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        buffer.read_with(cx, |buffer, _| {
+            assert_eq!(buffer.text(), "one\nTWO\nthree\n");
+            assert!(!buffer.is_dirty());
+        });
+        assert_eq!(unreviewed_hunk_count(&thread, cx), 1);
+    }
+
+    #[gpui::test]
+    async fn test_track_external_edit_after_buffer_reload(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/tmp"), json!({"foo": "one\ntwo\nthree\n"}))
+            .await;
+        let project = Project::test(fs.clone(), [], cx).await;
+        project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(path!("/tmp/foo"), true, cx)
+            })
+            .await
+            .unwrap();
+        let connection = Rc::new(FakeAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(project, PathList::new(&[Path::new(path!("/tmp"))]), cx)
+            })
+            .await
+            .unwrap();
+
+        // Reading through ACP tracks the buffer, so the later reload counts as a user edit.
+        thread
+            .update(cx, |thread, cx| {
+                thread.read_text_file(path!("/tmp/foo").into(), None, None, false, cx)
+            })
+            .await
+            .unwrap();
+        fs.insert_file(path!("/tmp/foo"), b"one\nTWO\nthree\n".to_vec())
+            .await;
+        cx.run_until_parked();
+        assert_eq!(unreviewed_hunk_count(&thread, cx), 0);
+
+        thread
+            .update(cx, |thread, cx| {
+                thread.track_external_edit(
+                    path!("/tmp/foo").into(),
+                    Some("one\ntwo\nthree\n".to_string()),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(unreviewed_hunk_count(&thread, cx), 1);
     }
 
     #[gpui::test]

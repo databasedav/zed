@@ -46,7 +46,10 @@ use util::ResultExt as _;
 use util::path_list::PathList;
 
 use anyhow::{Context as _, Result};
-use gpui::{App, AppContext as _, AsyncApp, Entity, SharedString, Subscription, Task, WeakEntity};
+use gpui::{
+    App, AppContext as _, AsyncApp, Entity, SharedString, Subscription, Task, TaskExt as _,
+    WeakEntity,
+};
 
 use acp_thread::{AcpThread, LoadError, TerminalProviderEvent};
 use terminal::TerminalBuilder;
@@ -83,6 +86,7 @@ const ZED_RENAME_THREAD_META_KEY: &str = "zed_rename_thread";
 const ZED_REPARENT_THREAD_META_KEY: &str = "zed_reparent_thread";
 const ZED_MANAGE_THREAD_QUEUE_META_KEY: &str = "zed_manage_thread_queue";
 const ZED_LOAD_EARLIER_HISTORY_META_KEY: &str = "zed_load_earlier_history";
+const ZED_TRACK_EXTERNAL_EDIT_META_KEY: &str = "zed_track_external_edit";
 
 fn is_zero_usize(value: &usize) -> bool {
     *value == 0
@@ -158,6 +162,19 @@ struct ZedInterruptForFollowUpNotification {
 #[serde(rename_all = "camelCase")]
 struct ZedSubagentContinuationNotification {
     session_id: acp::SessionId,
+}
+
+/// Sent by agents whose file-editing tools write straight to disk, so Zed can still show
+/// those edits in the action log for review. `previous_text` is the pre-write file content
+/// (absent when the agent created the file).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcNotification)]
+#[notification(method = "_zed/track_external_edit")]
+#[serde(rename_all = "camelCase")]
+struct ZedTrackExternalEditNotification {
+    session_id: acp::SessionId,
+    path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonRpcNotification)]
@@ -1092,6 +1109,10 @@ fn client_builder(
             agent_client_protocol::on_receive_notification!(),
         )
         .on_receive_notification(
+            on_notification!(handle_zed_track_external_edit),
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_notification(
             on_notification!(handle_zed_discard_last_assistant_message),
             agent_client_protocol::on_receive_notification!(),
         )
@@ -1119,6 +1140,7 @@ fn client_capabilities_for_agent(agent_id: &AgentId) -> acp::ClientCapabilities 
         (ZED_TRUNCATE_SESSION_META_KEY.into(), true.into()),
         (ZED_VALIDATE_TYPST_META_KEY.into(), true.into()),
         (ZED_LOAD_EARLIER_HISTORY_META_KEY.into(), true.into()),
+        (ZED_TRACK_EXTERNAL_EDIT_META_KEY.into(), true.into()),
     ]);
 
     meta.insert("zed_markup_format".into(), "typst".into());
@@ -14620,6 +14642,31 @@ fn handle_zed_subagent_continuation(
             })
             .ok();
     }
+}
+
+fn handle_zed_track_external_edit(
+    notification: ZedTrackExternalEditNotification,
+    cx: &mut AsyncApp,
+    ctx: &ClientContext,
+) {
+    let session_id = acp_v2::SessionId::new(notification.session_id.0);
+    let thread = {
+        let sessions = ctx.sessions.borrow();
+        sessions
+            .get(&session_id)
+            .map(|session| session.thread.clone())
+    };
+    let Some(thread) = thread else {
+        log::warn!("Received _zed/track_external_edit for unknown session: {session_id:?}");
+        return;
+    };
+    thread
+        .update(cx, |thread, cx| {
+            thread
+                .track_external_edit(notification.path, notification.previous_text, cx)
+                .detach_and_log_err(cx);
+        })
+        .log_err();
 }
 
 fn handle_session_notification(
