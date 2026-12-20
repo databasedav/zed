@@ -41,6 +41,20 @@ pub(crate) struct CrossThreadReplyTarget {
     pub target_title: String,
     pub target_agent_id: String,
     pub target_workspace: String,
+    pub is_subagent_report_back: bool,
+}
+
+impl CrossThreadReplyTarget {
+    fn reply_hop_for(&self, target_hop: u8) -> u8 {
+        if self.is_subagent_report_back {
+            // Direct subagent report-back returns to the parent's prior hop depth so
+            // sequential sibling subagents do not exhaust `DEFAULT_MAX_CROSS_THREAD_HOPS`,
+            // while recursive subagent nesting still caps at depth `DEFAULT_MAX_CROSS_THREAD_HOPS`.
+            target_hop.saturating_sub(1)
+        } else {
+            target_hop.saturating_add(1)
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1691,6 +1705,7 @@ pub(crate) fn create_thread(
                         target_title: display_title.to_string(),
                         target_agent_id: resolved_agent_id.0.to_string(),
                         target_workspace: workspace_display,
+                        is_subagent_report_back: resolved_parent_session_id.is_some(),
                     };
                     attach_initial_turn_reply_watcher(
                         &conversation_view,
@@ -2167,6 +2182,7 @@ pub(crate) fn message_thread(
                 target_title: target_title.clone(),
                 target_agent_id: target_agent_id.clone(),
                 target_workspace: target_workspace.clone(),
+                is_subagent_report_back: false,
             })
         } else {
             None
@@ -2696,7 +2712,7 @@ fn attach_initial_turn_reply_watcher(
             }
         };
         if let Some(reply_body) = finished_text {
-            let reply_hop = target_hop.saturating_add(1);
+            let reply_hop = reply_to.reply_hop_for(target_hop);
             let envelope = format_cross_thread_reply_envelope(&reply_to, &reply_body, reply_hop);
             cx.spawn(async move |cx| {
                 cx.update(|cx| {
@@ -2740,7 +2756,7 @@ fn attach_initial_turn_reply_watcher(
         };
         let reply_body =
             format!("(Target thread failed to connect before producing a reply: {error})");
-        let reply_hop = target_hop.saturating_add(1);
+        let reply_hop = reply_to.reply_hop_for(target_hop);
         let envelope = format_cross_thread_reply_envelope(&reply_to, &reply_body, reply_hop);
         deliver_reply_to_sender(&reply_to, envelope, reply_body, reply_hop, cx).log_err();
         let _ = done_tx.send(());
@@ -2822,7 +2838,7 @@ pub(crate) fn watch_for_cross_thread_reply(
                 "(Target thread closed before its reply could be read.)".to_string()
             });
 
-        let reply_hop = target_hop.saturating_add(1);
+        let reply_hop = reply_to.reply_hop_for(target_hop);
         let envelope = format_cross_thread_reply_envelope(&reply_to, &reply_body, reply_hop);
         cx.update(|cx| {
             deliver_reply_to_sender(&reply_to, envelope, reply_body, reply_hop, cx).log_err();
@@ -4650,7 +4666,7 @@ mod tests {
         cx.run_until_parked();
 
         acp_thread_a.read_with(cx, |thread, cx| {
-            assert_eq!(thread.cross_thread_hop(), 2);
+            assert_eq!(thread.cross_thread_hop(), 0);
             let md = thread.to_markdown(cx);
             assert!(
                 md.contains("<thread_reply "),
@@ -4663,6 +4679,84 @@ mod tests {
         });
         conn_a.end_turn(session_a.clone(), acp_v1::StopReason::EndTurn);
         cx.run_until_parked();
+
+        // 2b. Sequential sibling subagents (> DEFAULT_MAX_CROSS_THREAD_HOPS) all succeed without
+        // exhausting the parent's hop budget, while recursive depth > DEFAULT_MAX_CROSS_THREAD_HOPS
+        // is still rejected.
+        for round in 2..=(DEFAULT_MAX_CROSS_THREAD_HOPS + 2) {
+            let sibling = cx
+                .update(|cx| {
+                    create_thread(
+                        Some(session_a.clone()),
+                        None,
+                        SiblingThreadRequest {
+                            title: format!("Sequential Subagent Round {round}").into(),
+                            prompt: format!("Run round {round}"),
+                            agent_id: Some("zed".to_string()),
+                            model: None,
+                            workspace_query: None,
+                            use_new_worktree: false,
+                            worktree_name: None,
+                            base_ref: None,
+                            activate: false,
+                            as_subagent: true,
+                            parent_thread_id: None,
+                            report_back: Some(true),
+                        },
+                        cx,
+                    )
+                })
+                .await
+                .unwrap_or_else(|error| panic!("sequential subagent round {round} failed: {error}"));
+            assert!(sibling.report_back);
+            cx.run_until_parked();
+            fake_provider.send_last_text(&default_model, format!("Round {round} complete"));
+            fake_provider.end_last(&default_model);
+            cx.run_until_parked();
+            acp_thread_a.read_with(cx, |thread, _| {
+                assert_eq!(
+                    thread.cross_thread_hop(),
+                    0,
+                    "direct subagent report-back should preserve parent hop depth"
+                );
+            });
+            conn_a.end_turn(session_a.clone(), acp_v1::StopReason::EndTurn);
+            cx.run_until_parked();
+        }
+
+        acp_thread_a.update(cx, |thread, _| {
+            thread.set_cross_thread_hop(DEFAULT_MAX_CROSS_THREAD_HOPS);
+        });
+        let too_deep = cx
+            .update(|cx| {
+                create_thread(
+                    Some(session_a.clone()),
+                    None,
+                    SiblingThreadRequest {
+                        title: "Too Deep Nested Subagent".into(),
+                        prompt: "Should fail depth limit".to_string(),
+                        agent_id: Some("zed".to_string()),
+                        model: None,
+                        workspace_query: None,
+                        use_new_worktree: false,
+                        worktree_name: None,
+                        base_ref: None,
+                        activate: false,
+                        as_subagent: true,
+                        parent_thread_id: None,
+                        report_back: Some(true),
+                    },
+                    cx,
+                )
+            })
+            .await;
+        assert!(
+            too_deep.is_err(),
+            "recursive subagent nesting beyond DEFAULT_MAX_CROSS_THREAD_HOPS must still be rejected"
+        );
+        acp_thread_a.update(cx, |thread, _| {
+            thread.set_cross_thread_hop(0);
+        });
 
         // 3. Reparent the child thread from A to B.
         let moved = cx
