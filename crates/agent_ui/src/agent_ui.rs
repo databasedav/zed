@@ -1061,6 +1061,7 @@ impl agent_servers::NativeSubagentBridge for AgentUiNativeSubagentBridge {
             prompt: request.prompt,
             agent_id: request.agent,
             model: request.model,
+            effort: request.effort,
             workspace_query: request.workspace_query,
             use_new_worktree: request.use_new_worktree,
             worktree_name: request.worktree_name,

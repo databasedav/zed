@@ -760,6 +760,7 @@ fn enqueue_notification<Notif>(
 #[derive(Clone)]
 struct ConfigOptions {
     config_options: Rc<RefCell<Vec<acp_v2::SessionConfigOption>>>,
+    explicitly_set: Rc<RefCell<collections::HashSet<acp_v2::SessionConfigId>>>,
     tx: Rc<RefCell<watch::Sender<()>>>,
     rx: watch::Receiver<()>,
 }
@@ -769,6 +770,7 @@ impl ConfigOptions {
         let (tx, rx) = watch::channel(());
         Self {
             config_options,
+            explicitly_set: Rc::new(RefCell::new(collections::HashSet::default())),
             tx: Rc::new(RefCell::new(tx)),
             rx,
         }

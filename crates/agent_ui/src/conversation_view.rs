@@ -1150,6 +1150,433 @@ impl ConnectedServerState {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct AppliedModelOverride {
+    pub session_id: String,
+    pub model: Option<String>,
+}
+
+pub(crate) struct InitialModelOverride {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub result_tx:
+        Option<futures::channel::oneshot::Sender<std::result::Result<AppliedModelOverride, String>>>,
+}
+
+impl InitialModelOverride {
+    fn fail(self, error: impl Into<String>) {
+        if let Some(tx) = self.result_tx {
+            let _ = tx.send(Err(error.into()));
+        }
+    }
+
+    fn succeed(self, applied: AppliedModelOverride) {
+        if let Some(tx) = self.result_tx {
+            let _ = tx.send(Ok(applied));
+        }
+    }
+}
+
+fn split_model_and_effort_suffix(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim();
+    if let Some(open_paren) = trimmed.rfind('(')
+        && trimmed.ends_with(')')
+        && open_paren > 0
+    {
+        let base = trimmed[..open_paren].trim();
+        let inner = trimmed[open_paren + 1..trimmed.len() - 1].trim();
+        if !base.is_empty() && !inner.is_empty() && normalize_effort_alias(inner).is_some() {
+            return Some((base, inner));
+        }
+    }
+    let lowered = trimmed.to_lowercase();
+    for suffix in [
+        "-extra_high",
+        "-extra-high",
+        "-xhigh",
+        "-extra",
+        "-minimal",
+        "-medium",
+        "-high",
+        "-low",
+        "-max",
+        "-none",
+        "-off",
+    ] {
+        if lowered.ends_with(suffix) && trimmed.len() > suffix.len() {
+            let split_at = trimmed.len() - suffix.len();
+            return Some((&trimmed[..split_at], &trimmed[split_at + 1..]));
+        }
+    }
+    None
+}
+
+fn normalize_effort_alias(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_lowercase().as_str() {
+        "xhigh" | "extra" | "extra_high" | "extra-high" | "extra high" => Some("xhigh"),
+        "high" => Some("high"),
+        "medium" | "med" => Some("medium"),
+        "low" => Some("low"),
+        "minimal" | "min" => Some("minimal"),
+        "max" => Some("max"),
+        "none" | "off" => Some("none"),
+        _ => None,
+    }
+}
+
+fn flatten_select_options(
+    select: &acp_v2::SessionConfigSelect,
+) -> Vec<&acp_v2::SessionConfigSelectOption> {
+    match &select.options {
+        acp_v2::SessionConfigSelectOptions::Ungrouped(options) => options.iter().collect(),
+        acp_v2::SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter()
+            .flat_map(|group| group.options.iter())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn normalize_model_display_name(name: &str) -> String {
+    name.trim()
+        .to_lowercase()
+        .replace(['-', '_'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn match_config_select_option<'a>(
+    options: &[&'a acp_v2::SessionConfigSelectOption],
+    query: &str,
+) -> Option<&'a acp_v2::SessionConfigSelectOption> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 1. Exact value ID match (case-insensitive).
+    if let Some(opt) = options
+        .iter()
+        .copied()
+        .find(|opt| opt.value.0.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(opt);
+    }
+    // 2. Exact display name match (case-insensitive).
+    if let Some(opt) = options
+        .iter()
+        .copied()
+        .find(|opt| opt.name.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(opt);
+    }
+    // 3. Separator-normalized match (e.g. `Model 2 Pro` <-> `model-2-pro`).
+    let normalized_query = normalize_model_display_name(trimmed);
+    options.iter().copied().find(|opt| {
+        normalize_model_display_name(&opt.name) == normalized_query
+            || normalize_model_display_name(&opt.value.0) == normalized_query
+    })
+}
+
+fn match_effort_select_option<'a>(
+    options: &[&'a acp_v2::SessionConfigSelectOption],
+    requested: &str,
+) -> Option<&'a acp_v2::SessionConfigSelectOption> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(opt) = options
+        .iter()
+        .copied()
+        .find(|opt| opt.value.0.eq_ignore_ascii_case(trimmed) || opt.name.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(opt);
+    }
+    let canonical = normalize_effort_alias(trimmed)?;
+    options.iter().copied().find(|opt| {
+        normalize_effort_alias(&opt.value.0) == Some(canonical)
+            || normalize_effort_alias(&opt.name) == Some(canonical)
+    })
+}
+
+fn find_model_config_option(
+    options: &[acp_v2::SessionConfigOption],
+) -> Option<&acp_v2::SessionConfigOption> {
+    options
+        .iter()
+        .find(|opt| matches!(opt.category, Some(acp_v2::SessionConfigOptionCategory::Model)))
+        .or_else(|| options.iter().find(|opt| opt.config_id.0.as_ref() == "model"))
+}
+
+fn find_thought_level_config_option(
+    options: &[acp_v2::SessionConfigOption],
+) -> Option<&acp_v2::SessionConfigOption> {
+    options
+        .iter()
+        .find(|opt| {
+            matches!(
+                opt.category,
+                Some(acp_v2::SessionConfigOptionCategory::ThoughtLevel)
+            )
+        })
+        .or_else(|| {
+            options.iter().find(|opt| {
+                matches!(
+                    opt.config_id.0.as_ref(),
+                    "thought_level" | "thinking_level" | "reasoning_effort" | "effort"
+                )
+            })
+        })
+}
+
+async fn apply_session_model_override(
+    connection: &Rc<dyn AgentConnection>,
+    thread: &Entity<AcpThread>,
+    agent_id: &str,
+    model_override: Option<&str>,
+    effort_override: Option<&str>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> std::result::Result<AppliedModelOverride, String> {
+    let session_id = cx
+        .update(|_, cx| thread.read(cx).session_id().clone())
+        .map_err(|_| "Window closed before applying model override".to_string())?;
+    let session_id_str = session_id.0.to_string();
+
+    let requested_model = model_override.map(str::trim).filter(|s| !s.is_empty());
+    let requested_effort = effort_override.map(str::trim).filter(|s| !s.is_empty());
+
+    if requested_model.is_none() && requested_effort.is_none() {
+        return Ok(AppliedModelOverride {
+            session_id: session_id_str,
+            model: None,
+        });
+    }
+
+    // 1. Native Zed Agent thread.
+    if let Some(native_connection) = connection.clone().downcast::<agent::NativeAgentConnection>() {
+        let native_thread = cx
+            .update(|_, cx| native_connection.thread(&session_id, cx))
+            .map_err(|_| "Window closed before applying native model override".to_string())?
+            .ok_or_else(|| format!("Native thread not found for session {session_id_str}"))?;
+        let applied_model = cx
+            .update(|_, cx| {
+                crate::agent_panel::apply_native_model_override(
+                    &native_thread,
+                    requested_model,
+                    requested_effort,
+                    cx,
+                )
+            })
+            .map_err(|_| "Window closed before applying native model override".to_string())??;
+        return Ok(AppliedModelOverride {
+            session_id: session_id_str,
+            model: applied_model,
+        });
+    }
+
+    // 2. External ACP agent exposing `AgentSessionConfigOptions` (e.g. `model` + `thought_level`).
+    let config_options = cx
+        .update(|_, cx| connection.session_config_options(&session_id, cx))
+        .map_err(|_| "Window closed before reading ACP config options".to_string())?;
+
+    if let Some(config_options) = config_options {
+        let mut current_options = config_options.config_options();
+        let mut applied_model_id: Option<String> = None;
+        let mut effective_effort: Option<String> = requested_effort.map(ToOwned::to_owned);
+
+        if let Some(req_model) = requested_model {
+            let model_opt = find_model_config_option(&current_options).ok_or_else(|| {
+                format!("Agent {agent_id:?} does not expose a `model` config option via ACP.")
+            })?;
+            let acp_v2::SessionConfigKind::Select(select) = &model_opt.kind else {
+                return Err(format!(
+                    "Agent {agent_id:?} `model` config option is not selectable."
+                ));
+            };
+            let choices = flatten_select_options(select);
+            let matched = if let Some(direct) = match_config_select_option(&choices, req_model) {
+                Some((direct.value.clone(), None))
+            } else if let Some((base, inferred_effort)) = split_model_and_effort_suffix(req_model) {
+                match_config_select_option(&choices, base).map(|opt| {
+                    let effort_part = if effective_effort.is_none() {
+                        Some(inferred_effort.to_string())
+                    } else {
+                        None
+                    };
+                    (opt.value.clone(), effort_part)
+                })
+            } else {
+                None
+            };
+
+            let Some((matched_value, inferred_effort)) = matched else {
+                let available = choices
+                    .iter()
+                    .map(|opt| format!("{} ({})", opt.value.0, opt.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "Model {req_model:?} is not available on agent {agent_id:?}. Available models: {available}."
+                ));
+            };
+            if let Some(inferred) = inferred_effort {
+                effective_effort = Some(inferred);
+            }
+
+            let model_config_id = model_opt.config_id.clone();
+            let set_task = cx
+                .update(|_, cx| {
+                    config_options.set_config_option(
+                        model_config_id,
+                        acp_v2::SessionConfigOptionValue::id(matched_value.0.to_string()),
+                        cx,
+                    )
+                })
+                .map_err(|_| "Window closed before setting ACP model".to_string())?;
+            current_options = set_task.await.map_err(|error| {
+                format!("Agent {agent_id:?} rejected model {matched_value:?}: {error}")
+            })?;
+            applied_model_id = Some(matched_value.0.to_string());
+        }
+
+        if let Some(req_effort) = effective_effort.as_deref() {
+            let thought_opt =
+                find_thought_level_config_option(&current_options).ok_or_else(|| {
+                    format!(
+                        "Thinking effort {req_effort:?} was requested, but agent {agent_id:?} does not expose a thought-level config option."
+                    )
+                })?;
+            let acp_v2::SessionConfigKind::Select(select) = &thought_opt.kind else {
+                return Err(format!(
+                    "Agent {agent_id:?} thought-level config option is not selectable."
+                ));
+            };
+            let choices = flatten_select_options(select);
+            let Some(matched_effort) = match_effort_select_option(&choices, req_effort) else {
+                let available = choices
+                    .iter()
+                    .map(|opt| format!("{} ({})", opt.value.0, opt.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "Thinking effort {req_effort:?} is not available{} on agent {agent_id:?}. Available effort levels: {available}.",
+                    applied_model_id
+                        .as_deref()
+                        .map(|m| format!(" for model {m:?}"))
+                        .unwrap_or_default()
+                ));
+            };
+            let effort_value = matched_effort.value.0.to_string();
+            let thought_config_id = thought_opt.config_id.clone();
+            let set_task = cx
+                .update(|_, cx| {
+                    config_options.set_config_option(
+                        thought_config_id,
+                        acp_v2::SessionConfigOptionValue::id(effort_value.clone()),
+                        cx,
+                    )
+                })
+                .map_err(|_| "Window closed before setting ACP thought level".to_string())?;
+            set_task.await.map_err(|error| {
+                format!(
+                    "Agent {agent_id:?} rejected thinking effort {effort_value:?}: {error}"
+                )
+            })?;
+            if let Some(base) = applied_model_id.as_mut() {
+                *base = format!("{base}-{effort_value}");
+            }
+        }
+
+        return Ok(AppliedModelOverride {
+            session_id: session_id_str,
+            model: applied_model_id,
+        });
+    }
+
+    // 3. External ACP agent exposing legacy `AgentModelSelector`.
+    let model_selector = connection.model_selector(&session_id);
+    if let Some(selector) = model_selector {
+        let Some(req_model) = requested_model else {
+            return Err(format!(
+                "Agent {agent_id:?} only exposes legacy model selection and does not support standalone effort overrides."
+            ));
+        };
+        let list_task = cx
+            .update(|_, cx| selector.list_models(cx))
+            .map_err(|_| "Window closed before listing ACP models".to_string())?;
+        let model_list = list_task
+            .await
+            .map_err(|error| format!("Failed listing models for agent {agent_id:?}: {error}"))?;
+        let all_models: Vec<acp_thread::AgentModelInfo> = match model_list {
+            acp_thread::AgentModelList::Flat(models) => models,
+            acp_thread::AgentModelList::Grouped(groups) => {
+                groups.into_values().flatten().collect()
+            }
+        };
+        let mut candidate_queries: Vec<String> = Vec::new();
+        if let Some(eff) = requested_effort {
+            candidate_queries.push(format!("{req_model}-{eff}"));
+            candidate_queries.push(format!("{req_model} ({eff})"));
+            if let Some(canonical) = normalize_effort_alias(eff)
+                && !canonical.eq_ignore_ascii_case(eff)
+            {
+                candidate_queries.push(format!("{req_model}-{canonical}"));
+                candidate_queries.push(format!("{req_model} ({canonical})"));
+            }
+        } else {
+            candidate_queries.push(req_model.to_string());
+        }
+        let matched = candidate_queries.iter().find_map(|query| {
+            all_models
+                .iter()
+                .find(|m| {
+                    m.id.as_str().eq_ignore_ascii_case(query)
+                        || m.name.eq_ignore_ascii_case(query)
+                })
+                .or_else(|| {
+                    let norm = normalize_model_display_name(query);
+                    all_models.iter().find(|m| {
+                        normalize_model_display_name(&m.name) == norm
+                            || normalize_model_display_name(m.id.as_str()) == norm
+                    })
+                })
+        });
+        let Some(matched) = matched else {
+            let available = all_models
+                .iter()
+                .map(|m| format!("{} ({})", m.id.as_str(), m.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let requested_label = match requested_effort {
+                Some(eff) => format!("{req_model} (effort: {eff})"),
+                None => req_model.to_string(),
+            };
+            return Err(format!(
+                "Model {requested_label:?} is not available on agent {agent_id:?}. Available models: {available}."
+            ));
+        };
+        let matched_id = matched.id.clone();
+        let select_task = cx
+            .update(|_, cx| selector.select_model(matched_id.clone(), cx))
+            .map_err(|_| "Window closed before selecting ACP model".to_string())?;
+        select_task.await.map_err(|error| {
+            format!(
+                "Agent {agent_id:?} rejected model {}: {error}",
+                matched_id.as_str()
+            )
+        })?;
+        return Ok(AppliedModelOverride {
+            session_id: session_id_str,
+            model: Some(matched_id.as_str().to_string()),
+        });
+    }
+
+    Err(format!(
+        "Agent {agent_id:?} does not support model or effort overrides via ACP."
+    ))
+}
+
 impl ConversationView {
     pub fn new(
         agent: Rc<dyn AgentServer>,
@@ -1160,6 +1587,42 @@ impl ConversationView {
         work_dirs: Option<PathList>,
         title: Option<SharedString>,
         initial_content: Option<AgentInitialContent>,
+        workspace: WeakEntity<Workspace>,
+        project: Entity<Project>,
+        thread_store: Option<Entity<ThreadStore>>,
+        source: AgentThreadSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_model_override(
+            agent,
+            connection_store,
+            connection_key,
+            resume_session_id,
+            thread_id,
+            work_dirs,
+            title,
+            initial_content,
+            None,
+            workspace,
+            project,
+            thread_store,
+            source,
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn new_with_model_override(
+        agent: Rc<dyn AgentServer>,
+        connection_store: Entity<AgentConnectionStore>,
+        connection_key: Agent,
+        resume_session_id: Option<acp_v2::SessionId>,
+        thread_id: Option<ThreadId>,
+        work_dirs: Option<PathList>,
+        title: Option<SharedString>,
+        initial_content: Option<AgentInitialContent>,
+        model_override: Option<InitialModelOverride>,
         workspace: WeakEntity<Workspace>,
         project: Entity<Project>,
         thread_store: Option<Entity<ThreadStore>>,
@@ -1227,6 +1690,7 @@ impl ConversationView {
                 title,
                 project,
                 initial_content,
+                model_override,
                 source,
                 true,
                 window,
@@ -1385,6 +1849,7 @@ impl ConversationView {
             title,
             self.project.clone(),
             None,
+            None,
             AgentThreadSource::AgentPanel,
             // Explicit retries, including after a successful login, must reach the agent
             // even if its last reported snapshot still says signed out.
@@ -1404,6 +1869,7 @@ impl ConversationView {
         title: Option<SharedString>,
         project: Entity<Project>,
         initial_content: Option<AgentInitialContent>,
+        mut model_override: Option<InitialModelOverride>,
         source: AgentThreadSource,
         preflight_new_session: bool,
         window: &mut Window,
@@ -1412,6 +1878,9 @@ impl ConversationView {
         if project.read(cx).is_via_collab()
             && agent.clone().downcast::<NativeAgentServer>().is_none()
         {
+            if let Some(override_req) = model_override.take() {
+                override_req.fail("External agents are not yet supported in shared projects.");
+            }
             return ServerState::LoadError {
                 error: LoadError::Other(
                     "External agents are not yet supported in shared projects.".into(),
@@ -1445,10 +1914,14 @@ impl ConversationView {
         let side = crate::agent_sidebar_side(cx);
         let thread_location = "current_worktree";
 
+        let agent_id_for_override = agent.agent_id().0.to_string();
         let load_task = cx.spawn_in(window, async move |this, cx| {
             let connection = match connect_result.await {
                 Ok(AgentConnectedState { connection, .. }) => connection,
                 Err(err) => {
+                    if let Some(override_req) = model_override.take() {
+                        override_req.fail(err.to_string());
+                    }
                     this.update_in(cx, |this, window, cx| {
                         this.handle_load_error(err, window, cx);
                         cx.notify();
@@ -1486,6 +1959,9 @@ impl ConversationView {
                 && resume_session_id.is_none()
                 && Self::preflight_auth(&this, &connection, cx).await.is_err()
             {
+                if let Some(override_req) = model_override.take() {
+                    override_req.fail("Authentication is required before starting a session.");
+                }
                 // The view or its pending startup was replaced.
                 return;
             }
@@ -1566,6 +2042,9 @@ impl ConversationView {
 
             let result = match result.await {
                 Err(error) => {
+                    if let Some(override_req) = model_override.take() {
+                        override_req.fail(error.to_string());
+                    }
                     if let Some(auth_required) = AuthRequired::from_error(&error) {
                         cx.update(|window, cx| {
                             Self::handle_auth_required(
@@ -1582,7 +2061,41 @@ impl ConversationView {
                     }
                     Err(error)
                 }
-                Ok(load_start) => Ok(load_start),
+                Ok(load_start) => {
+                    if let Some(override_req) = model_override.take() {
+                        let override_thread = match &load_start {
+                            LoadStart::Ready(thread) => Some(thread.clone()),
+                            LoadStart::Streaming(StreamingLoadSession { thread, .. }) => {
+                                Some(thread.clone())
+                            }
+                        };
+                        if let Some(override_thread) = override_thread {
+                            match apply_session_model_override(
+                                &connection,
+                                &override_thread,
+                                &agent_id_for_override,
+                                override_req.model.as_deref(),
+                                override_req.effort.as_deref(),
+                                cx,
+                            )
+                            .await
+                            {
+                                Ok(applied) => {
+                                    override_req.succeed(applied);
+                                    Ok(load_start)
+                                }
+                                Err(error_msg) => {
+                                    override_req.fail(error_msg.clone());
+                                    Err(anyhow!(error_msg))
+                                }
+                            }
+                        } else {
+                            Ok(load_start)
+                        }
+                    } else {
+                        Ok(load_start)
+                    }
+                }
             };
 
             this.update_in(cx, |this, window, cx| {
@@ -27777,5 +28290,569 @@ pub(crate) mod tests {
             Some(0)
         );
         assert!(connection.take_load_earlier_history_calls().is_empty());
+    }
+
+    #[test]
+    fn test_split_model_and_effort_suffix_and_matching() {
+        assert_eq!(
+            split_model_and_effort_suffix("model-2-pro-high"),
+            Some(("model-2-pro", "high"))
+        );
+        assert_eq!(
+            split_model_and_effort_suffix("model-2-pro-xhigh"),
+            Some(("model-2-pro", "xhigh"))
+        );
+        assert_eq!(
+            split_model_and_effort_suffix("Model Pro (High)"),
+            Some(("Model Pro", "High"))
+        );
+        assert_eq!(
+            split_model_and_effort_suffix("Model Pro (Extra High)"),
+            Some(("Model Pro", "Extra High"))
+        );
+        assert_eq!(split_model_and_effort_suffix("model-2-pro"), None);
+
+        let opt_default = acp_v2::SessionConfigSelectOption::new("model-2-default", "Model Default");
+        let opt_pro = acp_v2::SessionConfigSelectOption::new("model-2-pro", "Model Pro");
+        let choices = vec![&opt_default, &opt_pro];
+
+        assert_eq!(
+            match_config_select_option(&choices, "model-2-pro").map(|o| o.value.0.as_ref()),
+            Some("model-2-pro")
+        );
+        assert_eq!(
+            match_config_select_option(&choices, "Model Pro").map(|o| o.value.0.as_ref()),
+            Some("model-2-pro")
+        );
+        assert_eq!(
+            match_config_select_option(&choices, "Model 2 Pro").map(|o| o.value.0.as_ref()),
+            Some("model-2-pro")
+        );
+        assert_eq!(
+            match_config_select_option(&choices, "model-pro").map(|o| o.value.0.as_ref()),
+            Some("model-2-pro")
+        );
+        assert!(match_config_select_option(&choices, "missing-model").is_none());
+
+        let eff_low = acp_v2::SessionConfigSelectOption::new("low", "Low");
+        let eff_medium = acp_v2::SessionConfigSelectOption::new("medium", "Medium");
+        let eff_high = acp_v2::SessionConfigSelectOption::new("high", "High");
+        let eff_xhigh = acp_v2::SessionConfigSelectOption::new("xhigh", "Extra");
+        let efforts = vec![&eff_low, &eff_medium, &eff_high, &eff_xhigh];
+
+        assert_eq!(
+            match_effort_select_option(&efforts, "extra").map(|o| o.value.0.as_ref()),
+            Some("xhigh")
+        );
+        assert_eq!(
+            match_effort_select_option(&efforts, "extra-high").map(|o| o.value.0.as_ref()),
+            Some("xhigh")
+        );
+        assert_eq!(
+            match_effort_select_option(&efforts, "med").map(|o| o.value.0.as_ref()),
+            Some("medium")
+        );
+        assert!(match_effort_select_option(&efforts, "ultra").is_none());
+    }
+
+    #[derive(Clone)]
+    struct RecordingConfigOptionsState {
+        events: Arc<Mutex<Vec<String>>>,
+        current_model: Arc<Mutex<String>>,
+        current_effort: Arc<Mutex<String>>,
+    }
+
+    impl RecordingConfigOptionsState {
+        fn new() -> Self {
+            Self {
+                events: Arc::new(Mutex::new(Vec::new())),
+                current_model: Arc::new(Mutex::new("model-2-default".to_string())),
+                current_effort: Arc::new(Mutex::new("xhigh".to_string())),
+            }
+        }
+
+        fn build_options(&self) -> Vec<acp_v2::SessionConfigOption> {
+            let model = self.current_model.lock().clone();
+            let effort = self.current_effort.lock().clone();
+            let mut effort_choices = vec![
+                acp_v2::SessionConfigSelectOption::new("low", "Low"),
+                acp_v2::SessionConfigSelectOption::new("medium", "Medium"),
+                acp_v2::SessionConfigSelectOption::new("high", "High"),
+            ];
+            if model == "model-2-default" {
+                effort_choices.push(acp_v2::SessionConfigSelectOption::new("xhigh", "Extra"));
+            }
+            vec![
+                acp_v2::SessionConfigOption::select(
+                    "model",
+                    "Model",
+                    model,
+                    vec![
+                        acp_v2::SessionConfigSelectOption::new("model-2-default", "Model Default"),
+                        acp_v2::SessionConfigSelectOption::new("model-2-pro", "Model Pro"),
+                    ],
+                )
+                .category(acp_v2::SessionConfigOptionCategory::Model),
+                acp_v2::SessionConfigOption::select(
+                    "thought_level",
+                    "Thinking",
+                    effort,
+                    effort_choices,
+                )
+                .category(acp_v2::SessionConfigOptionCategory::ThoughtLevel),
+            ]
+        }
+    }
+
+    impl acp_thread::AgentSessionConfigOptions for RecordingConfigOptionsState {
+        fn config_options(&self) -> Vec<acp_v2::SessionConfigOption> {
+            self.build_options()
+        }
+
+        fn set_config_option(
+            &self,
+            config_id: acp_v2::SessionConfigId,
+            value: acp_v2::SessionConfigOptionValue,
+            _cx: &mut App,
+        ) -> Task<Result<Vec<acp_v2::SessionConfigOption>>> {
+            let val_str = match value {
+                acp_v2::SessionConfigOptionValue::Id { value } => value.0.to_string(),
+                acp_v2::SessionConfigOptionValue::Boolean { value } => value.to_string(),
+                _ => String::new(),
+            };
+            self.events
+                .lock()
+                .push(format!("set_config:{}={}", config_id.0, val_str));
+            if config_id.0.as_ref() == "model" {
+                *self.current_model.lock() = val_str;
+            } else if config_id.0.as_ref() == "thought_level" {
+                *self.current_effort.lock() = val_str;
+            }
+            Task::ready(Ok(self.build_options()))
+        }
+    }
+
+    #[derive(Clone)]
+    struct RecordingConfigOptionsConnection {
+        state: RecordingConfigOptionsState,
+    }
+
+    impl RecordingConfigOptionsConnection {
+        fn new() -> Self {
+            Self {
+                state: RecordingConfigOptionsState::new(),
+            }
+        }
+
+        fn events(&self) -> Vec<String> {
+            self.state.events.lock().clone()
+        }
+    }
+
+    impl AgentConnection for RecordingConfigOptionsConnection {
+        fn agent_id(&self) -> AgentId {
+            AgentId::new("recording-config-acp")
+        }
+
+        fn telemetry_id(&self) -> SharedString {
+            "recording-config-acp".into()
+        }
+
+        fn new_session(
+            self: Rc<Self>,
+            project: Entity<Project>,
+            _work_dirs: PathList,
+            cx: &mut App,
+        ) -> Task<Result<Entity<AcpThread>>> {
+            Task::ready(Ok(build_test_thread(
+                self,
+                project,
+                "RecordingConfigOptionsConnection",
+                acp_v2::SessionId::new("cfg-sess-1"),
+                cx,
+            )))
+        }
+
+        fn session_config_options(
+            &self,
+            _session_id: &acp_v2::SessionId,
+            _cx: &App,
+        ) -> Option<Rc<dyn acp_thread::AgentSessionConfigOptions>> {
+            Some(Rc::new(self.state.clone()))
+        }
+
+        fn auth_methods(&self) -> &[acp_v2::AuthMethod] {
+            &[]
+        }
+
+        fn authenticate(
+            &self,
+            _method_id: acp_v2::AuthMethodId,
+            _cx: &mut App,
+        ) -> Task<Result<()>> {
+            Task::ready(Ok(()))
+        }
+
+        fn prompt(
+            &self,
+            _params: acp_v2::PromptRequest,
+            _cx: &mut App,
+        ) -> Task<Result<acp_v1::PromptResponse>> {
+            self.state.events.lock().push("prompt".to_string());
+            Task::ready(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+        }
+
+        fn cancel(&self, _session_id: &acp_v2::SessionId, _cx: &mut App) -> Result<()> {
+            Ok(())
+        }
+
+        fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
+            self
+        }
+    }
+
+    #[derive(Clone)]
+    struct RecordingModelSelector {
+        events: Arc<Mutex<Vec<String>>>,
+        models: Vec<acp_thread::AgentModelInfo>,
+    }
+
+    impl acp_thread::AgentModelSelector for RecordingModelSelector {
+        fn list_models(&self, _cx: &mut App) -> Task<Result<acp_thread::AgentModelList>> {
+            Task::ready(Ok(acp_thread::AgentModelList::Flat(self.models.clone())))
+        }
+
+        fn select_model(
+            &self,
+            model_id: acp_thread::AgentModelId,
+            _cx: &mut App,
+        ) -> Task<Result<()>> {
+            self.events
+                .lock()
+                .push(format!("select_model:{}", model_id.as_str()));
+            Task::ready(Ok(()))
+        }
+
+        fn selected_model(&self, _cx: &mut App) -> Task<Result<acp_thread::AgentModelInfo>> {
+            Task::ready(Ok(self.models[0].clone()))
+        }
+    }
+
+    #[derive(Clone)]
+    struct RecordingModelSelectorConnection {
+        events: Arc<Mutex<Vec<String>>>,
+        models: Vec<acp_thread::AgentModelInfo>,
+    }
+
+    impl RecordingModelSelectorConnection {
+        fn new() -> Self {
+            Self {
+                events: Arc::new(Mutex::new(Vec::new())),
+                models: vec![
+                    acp_thread::AgentModelInfo {
+                        id: acp_thread::AgentModelId::new("alpha-fast"),
+                        name: "Alpha Fast".into(),
+                        description: None,
+                        icon: None,
+                        is_latest: false,
+                        cost: None,
+                        disabled: None,
+                    },
+                    acp_thread::AgentModelInfo {
+                        id: acp_thread::AgentModelId::new("alpha-pro-high"),
+                        name: "Alpha Pro (High)".into(),
+                        description: None,
+                        icon: None,
+                        is_latest: false,
+                        cost: None,
+                        disabled: None,
+                    },
+                ],
+            }
+        }
+
+        fn events(&self) -> Vec<String> {
+            self.events.lock().clone()
+        }
+    }
+
+    impl AgentConnection for RecordingModelSelectorConnection {
+        fn agent_id(&self) -> AgentId {
+            AgentId::new("recording-selector-acp")
+        }
+
+        fn telemetry_id(&self) -> SharedString {
+            "recording-selector-acp".into()
+        }
+
+        fn new_session(
+            self: Rc<Self>,
+            project: Entity<Project>,
+            _work_dirs: PathList,
+            cx: &mut App,
+        ) -> Task<Result<Entity<AcpThread>>> {
+            Task::ready(Ok(build_test_thread(
+                self,
+                project,
+                "RecordingModelSelectorConnection",
+                acp_v2::SessionId::new("sel-sess-1"),
+                cx,
+            )))
+        }
+
+        fn model_selector(
+            &self,
+            _session_id: &acp_v2::SessionId,
+        ) -> Option<Rc<dyn acp_thread::AgentModelSelector>> {
+            Some(Rc::new(RecordingModelSelector {
+                events: self.events.clone(),
+                models: self.models.clone(),
+            }))
+        }
+
+        fn auth_methods(&self) -> &[acp_v2::AuthMethod] {
+            &[]
+        }
+
+        fn authenticate(
+            &self,
+            _method_id: acp_v2::AuthMethodId,
+            _cx: &mut App,
+        ) -> Task<Result<()>> {
+            Task::ready(Ok(()))
+        }
+
+        fn prompt(
+            &self,
+            _params: acp_v2::PromptRequest,
+            _cx: &mut App,
+        ) -> Task<Result<acp_v1::PromptResponse>> {
+            self.events.lock().push("prompt".to_string());
+            Task::ready(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+        }
+
+        fn cancel(&self, _session_id: &acp_v2::SessionId, _cx: &mut App) -> Result<()> {
+            Ok(())
+        }
+
+        fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
+            self
+        }
+    }
+
+    async fn run_conversation_with_model_override(
+        server: impl AgentServer + 'static,
+        model: Option<&str>,
+        effort: Option<&str>,
+        cx: &mut TestAppContext,
+    ) -> std::result::Result<AppliedModelOverride, String> {
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, vcx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(vcx, |mw, _| mw.workspace().clone());
+        let thread_store = vcx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
+        let connection_store =
+            vcx.update(|_window, cx| cx.new(|cx| AgentConnectionStore::new(project.clone(), cx)));
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let initial_content = AgentInitialContent::ContentBlock {
+            blocks: vec!["Run audit".into()],
+            auto_submit: true,
+        };
+        let _view = vcx.update(|window, cx| {
+            cx.new(|cx| {
+                ConversationView::new_with_model_override(
+                    Rc::new(server),
+                    connection_store.clone(),
+                    Agent::Custom {
+                        id: "test-ext-acp".into(),
+                    },
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(initial_content),
+                    Some(InitialModelOverride {
+                        model: model.map(ToOwned::to_owned),
+                        effort: effort.map(ToOwned::to_owned),
+                        result_tx: Some(tx),
+                    }),
+                    workspace.downgrade(),
+                    project,
+                    Some(thread_store),
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+            })
+        });
+        vcx.run_until_parked();
+        rx.await.expect("model override result must be sent")
+    }
+
+    #[gpui::test]
+    async fn test_initial_model_override_config_options_applies_before_prompt(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        // 1. Combined `<model>-<effort>` slug sets both `model` and `thought_level` strictly before `prompt`.
+        let conn = RecordingConfigOptionsConnection::new();
+        let applied = run_conversation_with_model_override(
+            StubAgentServer::new(conn.clone()),
+            Some("model-2-pro-high"),
+            None,
+            cx,
+        )
+        .await
+        .expect("combined model-effort slug should succeed");
+        assert_eq!(applied.model.as_deref(), Some("model-2-pro-high"));
+        assert_eq!(
+            conn.events(),
+            vec![
+                "set_config:model=model-2-pro",
+                "set_config:thought_level=high",
+                "prompt",
+            ]
+        );
+
+        // 2. Display name with parenthesized effort `Model Pro (Medium)` also sets both before `prompt`.
+        let conn = RecordingConfigOptionsConnection::new();
+        let applied = run_conversation_with_model_override(
+            StubAgentServer::new(conn.clone()),
+            Some("Model Pro (Medium)"),
+            None,
+            cx,
+        )
+        .await
+        .expect("display name with effort should succeed");
+        assert_eq!(applied.model.as_deref(), Some("model-2-pro-medium"));
+        assert_eq!(
+            conn.events(),
+            vec![
+                "set_config:model=model-2-pro",
+                "set_config:thought_level=medium",
+                "prompt",
+            ]
+        );
+
+        // 3. Separate `model` and `effort` parameters apply both before `prompt`.
+        let conn = RecordingConfigOptionsConnection::new();
+        let applied = run_conversation_with_model_override(
+            StubAgentServer::new(conn.clone()),
+            Some("model-2-pro"),
+            Some("low"),
+            cx,
+        )
+        .await
+        .expect("separate model + effort should succeed");
+        assert_eq!(applied.model.as_deref(), Some("model-2-pro-low"));
+        assert_eq!(
+            conn.events(),
+            vec![
+                "set_config:model=model-2-pro",
+                "set_config:thought_level=low",
+                "prompt",
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_initial_model_override_config_options_fails_loudly_without_prompt(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        // 1. Unknown model fails loudly listing available models and never sends a prompt.
+        let conn = RecordingConfigOptionsConnection::new();
+        let err = run_conversation_with_model_override(
+            StubAgentServer::new(conn.clone()),
+            Some("nonexistent-model"),
+            None,
+            cx,
+        )
+        .await
+        .expect_err("unknown model must fail loudly");
+        assert!(
+            err.contains("nonexistent-model") && err.contains("model-2-pro"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !conn.events().iter().any(|e| e == "prompt"),
+            "prompt must never be sent when model override fails: {:?}",
+            conn.events()
+        );
+
+        // 2. Unsupported effort for the selected model fails loudly after model switch and sends zero prompts.
+        let conn = RecordingConfigOptionsConnection::new();
+        let err = run_conversation_with_model_override(
+            StubAgentServer::new(conn.clone()),
+            Some("model-2-pro"),
+            Some("xhigh"),
+            cx,
+        )
+        .await
+        .expect_err("unsupported effort for selected model must fail loudly");
+        assert!(
+            err.contains("xhigh") && err.contains("high"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(conn.events(), vec!["set_config:model=model-2-pro"]);
+    }
+
+    #[gpui::test]
+    async fn test_initial_model_override_legacy_model_selector_before_prompt_and_errors(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        // 1. Matching `model` + `effort` selects combined model ID strictly before `prompt`.
+        let conn = RecordingModelSelectorConnection::new();
+        let applied = run_conversation_with_model_override(
+            StubAgentServer::new(conn.clone()),
+            Some("alpha-pro"),
+            Some("high"),
+            cx,
+        )
+        .await
+        .expect("matching combined legacy model should succeed");
+        assert_eq!(applied.model.as_deref(), Some("alpha-pro-high"));
+        assert_eq!(conn.events(), vec!["select_model:alpha-pro-high", "prompt"]);
+
+        // 2. Requesting an unsupported effort on a legacy model fails loudly rather than silently dropping effort.
+        let conn = RecordingModelSelectorConnection::new();
+        let err = run_conversation_with_model_override(
+            StubAgentServer::new(conn.clone()),
+            Some("alpha-fast"),
+            Some("high"),
+            cx,
+        )
+        .await
+        .expect_err("unsupported effort on legacy selector must fail loudly");
+        assert!(
+            err.contains("alpha-fast") && err.contains("alpha-pro-high"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            conn.events().is_empty(),
+            "no select_model or prompt should fire on mismatch: {:?}",
+            conn.events()
+        );
+
+        // 3. Unknown model fails loudly listing available models and sends zero prompts.
+        let conn = RecordingModelSelectorConnection::new();
+        let err = run_conversation_with_model_override(
+            StubAgentServer::new(conn.clone()),
+            Some("missing-model"),
+            None,
+            cx,
+        )
+        .await
+        .expect_err("unknown legacy model must fail loudly");
+        assert!(
+            err.contains("missing-model") && err.contains("alpha-fast"),
+            "unexpected error: {err}"
+        );
+        assert!(conn.events().is_empty());
     }
 }

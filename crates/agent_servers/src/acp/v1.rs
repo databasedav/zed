@@ -459,6 +459,8 @@ struct ZedCreateThreadRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace_query: Option<String>,
     #[serde(default)]
     use_new_worktree: bool,
@@ -1936,6 +1938,14 @@ impl AcpConnection {
             loop {
                 let current_options = config_options.config_options.borrow().clone();
                 let next_default = current_options.iter().find_map(|option| {
+                    // Never clobber a config option that was explicitly overridden on this session.
+                    if config_options
+                        .explicitly_set
+                        .borrow()
+                        .contains(&option.config_id)
+                    {
+                        return None;
+                    }
                     // Retry deferred or reset defaults after dependent changes, but
                     // do not repeat an attempt in the same state if defaults conflict.
                     if attempted_defaults.iter().any(|(config_id, options)| {
@@ -1998,6 +2008,13 @@ impl AcpConnection {
                     );
                     continue;
                 };
+                if config_options
+                    .explicitly_set
+                    .borrow()
+                    .contains(&config_option.config_id)
+                {
+                    continue;
+                }
                 config_options
                     .set_config_option(
                         &connection,
@@ -8359,6 +8376,142 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn default_config_options_respect_explicit_override(cx: &mut gpui::TestAppContext) {
+        let current_model = Arc::new(Mutex::new("model-default".to_string()));
+        let current_mode = Arc::new(Mutex::new("default".to_string()));
+        let (connection, requests) = connect_config_defaults_test_agent_with_handler(
+            {
+                let current_model = current_model.clone();
+                let current_mode = current_mode.clone();
+                move |request| {
+                    if request.config_id.0.as_ref() == "model" {
+                        if request.value == acp::SessionConfigOptionValue::value_id("model-fast") {
+                            *current_model.lock().expect("model mutex") = "model-fast".to_string();
+                        } else if request.value
+                            == acp::SessionConfigOptionValue::value_id("model-default")
+                        {
+                            *current_model.lock().expect("model mutex") =
+                                "model-default".to_string();
+                        }
+                    } else if request.config_id.0.as_ref() == "mode"
+                        && request.value == acp::SessionConfigOptionValue::value_id("accept-edits")
+                    {
+                        *current_mode.lock().expect("mode mutex") = "accept-edits".to_string();
+                    }
+                    let model_val = current_model.lock().expect("model mutex").clone();
+                    let mode_val = current_mode.lock().expect("mode mutex").clone();
+                    Ok(acp::SetSessionConfigOptionResponse::new(vec![
+                        acp::SessionConfigOption::select(
+                            "model",
+                            "Model",
+                            model_val,
+                            vec![
+                                acp::SessionConfigSelectOption::new("model-default", "Model Default"),
+                                acp::SessionConfigSelectOption::new(
+                                    "model-fast",
+                                    "Model Fast",
+                                ),
+                            ],
+                        )
+                        .category(acp::SessionConfigOptionCategory::Model),
+                        acp::SessionConfigOption::select(
+                            "mode",
+                            "Mode",
+                            mode_val,
+                            vec![
+                                acp::SessionConfigSelectOption::new("default", "Default"),
+                                acp::SessionConfigSelectOption::new(
+                                    "accept-edits",
+                                    "Accept edits",
+                                ),
+                            ],
+                        )
+                        .category(acp::SessionConfigOptionCategory::Mode),
+                    ]))
+                }
+            },
+            cx,
+        )
+        .await;
+        connection.defaults.set(
+            None,
+            HashMap::from_iter([
+                (
+                    "model".to_string(),
+                    AgentConfigOptionValue::ValueId("model-default".to_string()),
+                ),
+                (
+                    "mode".to_string(),
+                    AgentConfigOptionValue::ValueId("accept-edits".to_string()),
+                ),
+            ]),
+        );
+        let config_options = ConfigOptions::new(Rc::new(RefCell::new(vec![
+            acp_v2::SessionConfigOption::select(
+                "model",
+                "Model",
+                "model-default",
+                vec![
+                    acp_v2::SessionConfigSelectOption::new("model-default", "Model Default"),
+                    acp_v2::SessionConfigSelectOption::new("model-fast", "Model Fast"),
+                ],
+            )
+            .category(acp_v2::SessionConfigOptionCategory::Model),
+            acp_v2::SessionConfigOption::select(
+                "mode",
+                "Mode",
+                "default",
+                vec![
+                    acp_v2::SessionConfigSelectOption::new("default", "Default"),
+                    acp_v2::SessionConfigSelectOption::new("accept-edits", "Accept edits"),
+                ],
+            )
+            .category(acp_v2::SessionConfigOptionCategory::Mode),
+        ])));
+        let session_config = AcpSessionConfigOptions {
+            session_id: acp_v2::SessionId::new("session"),
+            connection: connection.connection.clone(),
+            config_options: config_options.clone(),
+        };
+
+        // Explicit model override happens alongside default config option application.
+        let override_task = cx.update(|cx| {
+            use acp_thread::AgentSessionConfigOptions as _;
+            session_config.set_config_option(
+                acp_v2::SessionConfigId::new("model"),
+                acp_v2::SessionConfigOptionValue::id("model-fast"),
+                cx,
+            )
+        });
+        let _default_config_task = connection.apply_default_config_options(
+            &acp_v2::SessionId::new("session"),
+            &config_options,
+            &mut cx.to_async(),
+        );
+        override_task.await.expect("explicit model override");
+        cx.run_until_parked();
+
+        // Explicit `model` must stay `model-fast` while non-overridden `mode` still receives default.
+        assert_eq!(*current_model.lock().expect("model"), "model-fast");
+        assert_eq!(*current_mode.lock().expect("mode"), "accept-edits");
+        let sent_ids: Vec<String> = requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .filter_map(|req| {
+                req.get("configId")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned)
+            })
+            .collect();
+        assert_eq!(
+            sent_ids.iter().filter(|id| id.as_str() == "model").count(),
+            1,
+            "default_config_options must not re-apply an explicitly overridden model"
+        );
+    }
+
+    #[gpui::test]
     async fn default_config_options_cancel_on_session_release(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             let store = settings::SettingsStore::test(cx);
@@ -12033,6 +12186,7 @@ exit 7
             prompt: "Reproduce and fix the flaky test.".to_string(),
             agent: Some("zed".to_string()),
             model: Some("anthropic/claude-sonnet-4".to_string()),
+            effort: None,
             workspace_query: Some("zed".to_string()),
             use_new_worktree: true,
             worktree_name: Some("flaky-fix".to_string()),
@@ -13951,6 +14105,12 @@ impl acp_thread::AgentSessionConfigOptions for AcpSessionConfigOptions {
         value: acp_v2::SessionConfigOptionValue,
         cx: &mut App,
     ) -> Task<Result<Vec<acp_v2::SessionConfigOption>>> {
+        // Mark explicitly overridden synchronously so any background default-config
+        // application task will not overwrite this option after us.
+        self.config_options
+            .explicitly_set
+            .borrow_mut()
+            .insert(config_id.clone());
         let connection = self.connection.clone();
         let session_id = self.session_id.clone();
         let config_options = self.config_options.clone();
@@ -14573,6 +14733,7 @@ fn handle_zed_create_thread(
         prompt: args.prompt,
         agent: args.agent,
         model: args.model,
+        effort: args.effort,
         workspace_query: args.workspace_query,
         use_new_worktree: args.use_new_worktree,
         worktree_name: args.worktree_name,

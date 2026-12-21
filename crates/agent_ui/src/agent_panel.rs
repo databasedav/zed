@@ -1,5 +1,6 @@
+#[cfg(test)]
+use std::cell::Cell;
 use std::{
-    cell::Cell,
     fmt,
     path::PathBuf,
     rc::Rc,
@@ -56,7 +57,7 @@ use crate::{
     ResetTrialUpsell, ShowAllSidebarThreadMetadata, ShowThreadMetadata, ToggleMessageTimestamps,
     ToggleNewThreadMenu, ToggleOptionsMenu,
     conversation_view::{
-        AcpThreadViewEvent, RootThreadUpdated, ThreadView, reset_fast_mode_warnings,
+        AcpThreadViewEvent, ThreadView, reset_fast_mode_warnings,
     },
     copy_thread_id_to_clipboard, copyable_thread_id,
     ui::EndTrialUpsell,
@@ -1097,9 +1098,11 @@ pub struct CreateThreadOptions {
     pub initial_content: Option<AgentInitialContent>,
     /// Agent to use. Defaults to the panel's selected agent.
     pub agent: Option<Agent>,
-    /// Model override, as `provider/model-id`. Only applied when the thread
-    /// uses the native Zed agent.
+    /// Model override (`provider/model-id` for native Zed, or an external ACP
+    /// model ID / display name, optionally with an effort suffix).
     pub model: Option<String>,
+    /// Optional thinking/reasoning effort override (e.g., `low`, `medium`, `high`, `xhigh`).
+    pub effort: Option<String>,
     /// Working directories to attach to the new thread (e.g., the path of a
     /// freshly-created sibling worktree). When `None`, the thread inherits
     /// the project's default path list.
@@ -1107,6 +1110,13 @@ pub struct CreateThreadOptions {
     /// Optional parent session ID to attach immediately so the newly created
     /// thread nests under its parent in the sidebar from its first save.
     pub parent_session_id: Option<acp_v2::SessionId>,
+    /// Optional channel notified once the initial session model/effort override
+    /// has been applied (or failed) prior to submitting `initial_content`.
+    pub(crate) model_override_result_tx: Option<
+        futures::channel::oneshot::Sender<
+            std::result::Result<crate::conversation_view::AppliedModelOverride, String>,
+        >,
+    >,
 }
 
 pub(crate) struct AgentThread {
@@ -3462,14 +3472,29 @@ impl AgentPanel {
         // shouldn't let that change the panel's selected_agent or the
         // last-used-agent preference. Snapshot and restore both.
         let saved_selected_agent = override_used.then(|| self.selected_agent.clone());
-        let thread = self.create_agent_thread_with_server(
+        let initial_model_override =
+            if options.model.is_some()
+                || options.effort.is_some()
+                || options.model_override_result_tx.is_some()
+            {
+                Some(crate::conversation_view::InitialModelOverride {
+                    model: options.model,
+                    effort: options.effort,
+                    result_tx: options.model_override_result_tx,
+                })
+            } else {
+                None
+            };
+        let thread = self.create_agent_thread_inner(
             agent,
+            None,
             None,
             None,
             options.work_dirs,
             options.title.clone(),
             options.initial_content,
-            options.model,
+            initial_model_override,
+            true,
             source,
             window,
             cx,
@@ -4548,6 +4573,17 @@ impl AgentPanel {
         self.retained_threads.remove(thread_id)
     }
 
+    pub(crate) fn discard_unactivated_thread(
+        &mut self,
+        thread_id: ThreadId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_thread_id(cx) != Some(thread_id) {
+            self.remove_retained_thread(&thread_id);
+            cx.notify();
+        }
+    }
+
     fn cleanup_retained_threads(&mut self, cx: &App) {
         let mut potential_removals = self
             .retained_threads
@@ -4995,7 +5031,11 @@ impl AgentPanel {
             work_dirs,
             title,
             initial_content,
-            model_override,
+            model_override.map(|model| crate::conversation_view::InitialModelOverride {
+                model: Some(model),
+                effort: None,
+                result_tx: None,
+            }),
             true,
             source,
             window,
@@ -5048,7 +5088,7 @@ impl AgentPanel {
         work_dirs: Option<PathList>,
         title: Option<SharedString>,
         initial_content: Option<AgentInitialContent>,
-        model_override: Option<String>,
+        model_override: Option<crate::conversation_view::InitialModelOverride>,
         persist_selected_agent: bool,
         source: AgentThreadSource,
         window: &mut Window,
@@ -5073,7 +5113,7 @@ impl AgentPanel {
         let connection_store = self.connection_store.clone();
 
         let conversation_view = cx.new(|cx| {
-            crate::ConversationView::new(
+            crate::ConversationView::new_with_model_override(
                 server,
                 connection_store,
                 agent,
@@ -5082,6 +5122,7 @@ impl AgentPanel {
                 work_dirs,
                 title,
                 initial_content,
+                model_override,
                 workspace.clone(),
                 project,
                 thread_store,
@@ -5113,27 +5154,6 @@ impl AgentPanel {
         // Try installing the host eagerly as well, in case the connection is
         // already established by the time the observe fires.
         self.ensure_sibling_host_installed(&conversation_view, window, cx);
-
-        if let Some(model) = model_override {
-            // The native thread is constructed asynchronously after the
-            // connection establishes. Wait for the first `RootThreadUpdated`
-            // event that yields a native thread, then apply the override once.
-            let applied = Cell::new(false);
-            cx.subscribe(
-                &conversation_view,
-                move |_this, view, _event: &RootThreadUpdated, cx| {
-                    if applied.get() {
-                        return;
-                    }
-                    let Some(native_thread) = view.read(cx).as_native_thread(cx) else {
-                        return;
-                    };
-                    apply_native_model_override(&native_thread, &model, cx);
-                    applied.set(true);
-                },
-            )
-            .detach();
-        }
 
         AgentThread { conversation_view }
     }
@@ -5183,31 +5203,78 @@ impl AgentPanel {
     }
 }
 
-/// Apply a `provider/model-id` model override to a freshly-created native thread.
-/// Best-effort: logs an error and leaves the default model in place if the
-/// string can't be parsed or the model isn't registered.
+/// Apply an optional `provider/model-id` model override and optional effort level
+/// to a freshly-created native Zed thread, failing with an actionable error if the
+/// requested model or effort is not available.
 pub(crate) fn apply_native_model_override(
     thread: &Entity<agent::Thread>,
-    model_id: &str,
+    model_id: Option<&str>,
+    effort: Option<&str>,
     cx: &mut App,
-) {
-    let Some(selected) = parse_provider_slash_model(model_id) else {
-        log::warn!(
-            "create_thread: could not parse model override {model_id:?}; expected `provider/model-id`"
-        );
-        return;
+) -> std::result::Result<Option<String>, String> {
+    let mut resolved_model: Option<String> = None;
+    let active_model = if let Some(model_id) = model_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(selected) = parse_provider_slash_model(model_id) else {
+            return Err(format!(
+                "Could not parse native Zed model override {model_id:?}; expected `provider/model-id`."
+            ));
+        };
+        let model = LanguageModelRegistry::global(cx)
+            .update(cx, |registry, cx| registry.select_model(&selected, cx));
+        let Some(model) = model else {
+            return Err(format!(
+                "Model {model_id:?} is not registered in Zed's LanguageModelRegistry."
+            ));
+        };
+        resolved_model = Some(format!("{}/{}", model.provider_id().0, model.id().0));
+        thread.update(cx, |thread, cx| {
+            thread.set_model(model.clone(), cx);
+        });
+        Some(model)
+    } else {
+        thread.read(cx).model().cloned()
     };
-    let model = LanguageModelRegistry::global(cx)
-        .update(cx, |registry, cx| registry.select_model(&selected, cx));
-    let Some(model) = model else {
-        log::warn!(
-            "create_thread: no model registered for {model_id:?}; using thread's default model"
-        );
-        return;
-    };
-    thread.update(cx, |thread, cx| {
-        thread.set_model(model, cx);
-    });
+
+    if let Some(effort_raw) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = effort_raw.to_lowercase();
+        if let Some(model) = active_model.as_ref() {
+            let supported = model.supported_effort_levels();
+            if !supported.is_empty() {
+                let matched = supported.iter().find(|level| {
+                    level.value.eq_ignore_ascii_case(effort_raw)
+                        || level.name.eq_ignore_ascii_case(effort_raw)
+                        || (matches!(normalized.as_str(), "extra" | "extra_high" | "extra-high")
+                            && level.value.eq_ignore_ascii_case("xhigh"))
+                });
+                if let Some(level) = matched {
+                    thread.update(cx, |thread, cx| {
+                        thread.set_thinking_effort(Some(level.value.to_string()), cx);
+                    });
+                } else {
+                    let choices = supported
+                        .iter()
+                        .map(|level| level.value.as_ref())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(format!(
+                        "Thinking effort {effort_raw:?} is not supported for model {}/{}. Supported efforts: {choices}.",
+                        model.provider_id().0,
+                        model.id().0
+                    ));
+                }
+            } else {
+                thread.update(cx, |thread, cx| {
+                    thread.set_thinking_effort(Some(effort_raw.to_string()), cx);
+                });
+            }
+        } else {
+            thread.update(cx, |thread, cx| {
+                thread.set_thinking_effort(Some(effort_raw.to_string()), cx);
+            });
+        }
+    }
+
+    Ok(resolved_model)
 }
 
 fn parse_provider_slash_model(input: &str) -> Option<language_model::SelectedModel> {

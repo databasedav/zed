@@ -1617,13 +1617,30 @@ pub(crate) fn create_thread(
             auto_submit: true,
         };
 
+        let has_model_override = request
+            .model
+            .as_deref()
+            .is_some_and(|model| !model.trim().is_empty())
+            || request
+                .effort
+                .as_deref()
+                .is_some_and(|effort| !effort.trim().is_empty());
+        let (model_override_result_tx, model_override_result_rx) = if has_model_override {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
         let options = CreateThreadOptions {
             title: Some(display_title.clone()),
             initial_content: Some(initial_content),
             agent: agent_choice.clone(),
             model: request.model.clone(),
+            effort: request.effort.clone(),
             work_dirs: None,
             parent_session_id: resolved_parent_session_id.clone(),
+            model_override_result_tx,
         };
 
         let mut worktree_warning: Option<String> = None;
@@ -1755,6 +1772,40 @@ pub(crate) fn create_thread(
                 )
             })?;
 
+        let (session_id, resolved_model) = if let Some(rx) = model_override_result_rx {
+            match rx.await {
+                Ok(Ok(applied)) => (Some(applied.session_id), applied.model.or(request.model)),
+                Ok(Err(error_msg)) => {
+                    if !request.activate {
+                        target_window
+                            .update(cx, |_root, _window, cx| {
+                                final_panel.update(cx, |panel, cx| {
+                                    panel.discard_unactivated_thread(thread_id, cx);
+                                });
+                            })
+                            .ok();
+                    }
+                    return Err(anyhow!("{error_msg}"));
+                }
+                Err(_) => {
+                    if !request.activate {
+                        target_window
+                            .update(cx, |_root, _window, cx| {
+                                final_panel.update(cx, |panel, cx| {
+                                    panel.discard_unactivated_thread(thread_id, cx);
+                                });
+                            })
+                            .ok();
+                    }
+                    return Err(anyhow!(
+                        "Thread creation ended before the requested model override could be applied."
+                    ));
+                }
+            }
+        } else {
+            (session_id, request.model)
+        };
+
         let thread_id_str = thread_id.to_key_string();
         let link = format_thread_link(&thread_id_str, display_title.as_ref());
 
@@ -1765,7 +1816,7 @@ pub(crate) fn create_thread(
             title: display_title,
             agent_id: resolved_agent_id.0.to_string(),
             agent_label: Some(resolved_agent_label),
-            model: request.model,
+            model: resolved_model,
             workspace_paths: final_workspace_paths,
             link,
             activated: request.activate,
@@ -3552,6 +3603,7 @@ mod tests {
                         prompt: "   ".to_string(),
                         agent_id: Some("zed".to_string()),
                         model: None,
+                        effort: None,
                         workspace_query: None,
                         use_new_worktree: false,
                         worktree_name: None,
@@ -3577,6 +3629,7 @@ mod tests {
                         prompt: "Run checks".to_string(),
                         agent_id: Some("nonexistent-agent".to_string()),
                         model: None,
+                        effort: None,
                         workspace_query: None,
                         use_new_worktree: false,
                         worktree_name: None,
@@ -3607,6 +3660,7 @@ mod tests {
                         prompt: "Run checks".to_string(),
                         agent_id: Some("zed".to_string()),
                         model: None,
+                        effort: None,
                         workspace_query: Some("gamma".to_string()),
                         use_new_worktree: false,
                         worktree_name: None,
@@ -3639,6 +3693,7 @@ mod tests {
                         prompt: "Audit alpha crate".to_string(),
                         agent_id: Some("zed".to_string()),
                         model: None,
+                        effort: None,
                         workspace_query: None,
                         use_new_worktree: false,
                         worktree_name: None,
@@ -3707,6 +3762,7 @@ mod tests {
                         prompt: "Fix beta build".to_string(),
                         agent_id: Some("zed".to_string()),
                         model: None,
+                        effort: None,
                         workspace_query: Some("beta".to_string()),
                         use_new_worktree: false,
                         worktree_name: None,
@@ -4591,6 +4647,7 @@ mod tests {
                         prompt: "Verify alpha crate build".to_string(),
                         agent_id: Some("zed".to_string()),
                         model: None,
+                        effort: None,
                         workspace_query: None,
                         use_new_worktree: false,
                         worktree_name: None,
@@ -4694,6 +4751,7 @@ mod tests {
                             prompt: format!("Run round {round}"),
                             agent_id: Some("zed".to_string()),
                             model: None,
+                            effort: None,
                             workspace_query: None,
                             use_new_worktree: false,
                             worktree_name: None,
@@ -4737,6 +4795,7 @@ mod tests {
                         prompt: "Should fail depth limit".to_string(),
                         agent_id: Some("zed".to_string()),
                         model: None,
+                        effort: None,
                         workspace_query: None,
                         use_new_worktree: false,
                         worktree_name: None,
@@ -5044,5 +5103,129 @@ mod tests {
             }
             ListOpenThreadsToolOutput::Error { error } => panic!("unexpected error: {error}"),
         }
+    }
+
+    #[gpui::test]
+    async fn test_create_thread_model_override_error_discards_thread_and_valid_model_succeeds(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let valid_model = cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            ThreadMetadataStore::init_global(cx);
+            let fake_provider = language_model::LanguageModelRegistry::test(cx);
+            let test_model = fake_provider.model("fake");
+            format!("{}/{}", test_model.provider_id().0, test_model.id().0)
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/alpha"), serde_json::json!({ "a.rs": "" }))
+            .await;
+        let project = Project::test(fs, [path!("/alpha").as_ref()], cx).await;
+
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let conn = StubAgentConnection::new();
+        let panel = workspace.update_in(&mut vcx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<AgentPanel>(window, cx);
+            panel
+        });
+        open_thread_with_connection(&panel, conn.clone(), &mut vcx);
+
+        let (initial_thread_id, caller_session_id) = panel.read_with(cx, |panel, cx| {
+            let cv = panel.active_conversation_view().unwrap().read(cx);
+            let sid = cv.root_thread(cx).unwrap().read(cx).session_id().clone();
+            (cv.thread_id, sid)
+        });
+
+        // 1. Invalid model fails loudly and discards the unactivated background thread.
+        let invalid = cx
+            .update(|cx| {
+                create_thread(
+                    Some(caller_session_id.clone()),
+                    None,
+                    SiblingThreadRequest {
+                        title: "Bad Model".into(),
+                        prompt: "Should not run".to_string(),
+                        agent_id: Some("zed".to_string()),
+                        model: Some("nonexistent/bad-model".to_string()),
+                        effort: None,
+                        workspace_query: None,
+                        use_new_worktree: false,
+                        worktree_name: None,
+                        base_ref: None,
+                        activate: false,
+                        as_subagent: false,
+                        parent_thread_id: None,
+                        report_back: None,
+                    },
+                    cx,
+                )
+            })
+            .await;
+        let err = invalid.expect_err("invalid model must fail loudly").to_string();
+        assert!(
+            err.contains("nonexistent/bad-model"),
+            "error should mention rejected model, got: {err}"
+        );
+        cx.run_until_parked();
+
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.active_thread_id(cx), Some(initial_thread_id));
+        });
+        let listed = cx
+            .update(|cx| {
+                list_open_threads(
+                    Some(caller_session_id.clone()),
+                    ListOpenThreadsToolInput::default(),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        match listed {
+            ListOpenThreadsToolOutput::Ok { threads, .. } => {
+                assert!(
+                    !threads.iter().any(|t| t.title == "Bad Model"),
+                    "failed background thread must be discarded, got: {threads:?}"
+                );
+            }
+            ListOpenThreadsToolOutput::Error { error } => panic!("unexpected error: {error}"),
+        }
+
+        // 2. Valid registered native model succeeds and reports the applied model ID.
+        let created = cx
+            .update(|cx| {
+                create_thread(
+                    Some(caller_session_id.clone()),
+                    None,
+                    SiblingThreadRequest {
+                        title: "Good Model".into(),
+                        prompt: "Run with valid model".to_string(),
+                        agent_id: Some("zed".to_string()),
+                        model: Some(valid_model.clone()),
+                        effort: None,
+                        workspace_query: None,
+                        use_new_worktree: false,
+                        worktree_name: None,
+                        base_ref: None,
+                        activate: false,
+                        as_subagent: false,
+                        parent_thread_id: None,
+                        report_back: None,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .expect("valid native model should succeed");
+        assert_eq!(created.model.as_deref(), Some(valid_model.as_str()));
+        assert!(created.session_id.is_some());
     }
 }

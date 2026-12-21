@@ -67,11 +67,19 @@ pub struct CreateThreadToolInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
 
-    /// Optional model override as `provider/model-id` (e.g.,
-    /// `anthropic/claude-haiku-4-latest`). Only meaningful for Zed's native
-    /// agent. Omit to use the user's configured default.
+    /// Optional model override. For Zed's native agent, pass `provider/model-id`
+    /// (e.g., `anthropic/claude-haiku-4-latest`). For external ACP agents, pass a
+    /// model ID or display name advertised by that agent (optionally with an
+    /// effort suffix such as `model-id-high` or `Model Name (High)`). Omit to
+    /// use the agent's configured default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+
+    /// Optional thinking/reasoning effort override (e.g., `low`, `medium`, `high`,
+    /// `xhigh`, `none`). Supported by native Zed models with effort levels and external
+    /// ACP agents that expose a thought-level config option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 
     /// Optional case-insensitive substring matching an open Zed workspace path to host
     /// the new thread (e.g. "aaro" or "/home/user/project"). Defaults to the current workspace.
@@ -219,6 +227,7 @@ impl AgentTool for CreateThreadTool {
                 prompt: input.prompt,
                 agent_id: input.agent,
                 model: input.model,
+                effort: input.effort,
                 workspace_query: input.workspace_query,
                 use_new_worktree: input.use_new_worktree,
                 worktree_name: input.worktree_name,

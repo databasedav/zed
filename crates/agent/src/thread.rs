@@ -1097,9 +1097,12 @@ pub struct SiblingThreadRequest {
     pub prompt: String,
     /// Optional agent ID to use. Defaults to the native Zed agent or panel default.
     pub agent_id: Option<String>,
-    /// Optional model override, as `provider/model-id`.
+    /// Optional model override (`provider/model-id` for native Zed, or an external ACP model ID
+    /// such as `model-id` or `model-id-high`).
     /// Defaults to the user's configured default model for the agent.
     pub model: Option<String>,
+    /// Optional thinking/reasoning effort override (e.g. `low`, `medium`, `high`, `xhigh`).
+    pub effort: Option<String>,
     /// Optional case-insensitive substring matching an open workspace path to host the new thread.
     pub workspace_query: Option<String>,
     /// Whether to create the thread in a new git worktree workspace.

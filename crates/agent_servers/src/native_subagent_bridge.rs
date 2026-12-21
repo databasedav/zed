@@ -180,6 +180,8 @@ pub struct NativeCreateThreadRequest {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
     pub workspace_query: Option<String>,
     #[serde(default)]
     pub use_new_worktree: bool,
