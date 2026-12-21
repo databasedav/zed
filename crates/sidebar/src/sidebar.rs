@@ -9343,8 +9343,12 @@ fn all_thread_infos_for_workspace(
                             ThreadStatus::Unconfirmed => AgentThreadStatus::Unconfirmed,
                             ThreadStatus::Generating => AgentThreadStatus::Running,
                             ThreadStatus::Idle => {
-                                if (is_root && thread.has_running_subagents(cx))
-                                    || (!is_root && thread_view_ref.is_effectively_generating(cx))
+                                if (is_root
+                                    && (thread.has_running_subagents(cx)
+                                        || thread.has_active_background_commands()))
+                                    || (!is_root
+                                        && (thread_view_ref.is_effectively_generating(cx)
+                                            || thread.has_active_background_commands()))
                                 {
                                     AgentThreadStatus::Running
                                 } else {

@@ -6084,6 +6084,109 @@ async fn test_elicitation_marks_sidebar_thread_waiting_until_responded(cx: &mut 
 }
 
 #[gpui::test]
+async fn test_background_command_maintains_sidebar_thread_spinner(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let connection = StubAgentConnection::new();
+    open_thread_with_connection(&panel, connection.clone(), cx);
+    let session_id = active_session_id(&panel, cx);
+    save_test_thread_metadata(&session_id, &project, cx).await;
+    let thread = cx.update(|_, cx| panel.read(cx).active_agent_thread(cx).unwrap());
+    let thread_status = |cx: &mut VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, _cx| {
+            sidebar
+                .contents
+                .entries
+                .iter()
+                .find_map(|entry| match entry {
+                    ListEntry::Thread(thread)
+                        if thread.metadata.session_id.as_ref() == Some(&session_id) =>
+                    {
+                        Some(thread.status)
+                    }
+                    _ => None,
+                })
+                .expect("Expected thread entry in sidebar")
+        })
+    };
+
+    // Idle thread starts as Completed.
+    assert_eq!(thread_status(cx), AgentThreadStatus::Completed);
+
+    // A scheduled timer alone does not keep the thread spinning.
+    let timer_id = acp_v1::ToolCallId::new("tc-bg-timer");
+    let timer_meta = acp_v1::Meta::from_iter([(
+        acp_thread::BACKGROUND_TASK_INFO_META_KEY.into(),
+        serde_json::json!({
+            "kind": "timer",
+            "task_id": "timer-1",
+            "label": "Wait 5m",
+            "can_cancel": true
+        }),
+    )]);
+    thread.update(cx, |thread, cx| {
+        thread
+            .handle_session_update(
+                acp_v1::SessionUpdate::ToolCall(
+                    acp_v1::ToolCall::new(timer_id.clone(), "Wait 5m")
+                        .kind(acp_v1::ToolKind::Other)
+                        .status(acp_v1::ToolCallStatus::InProgress)
+                        .meta(timer_meta),
+                ),
+                cx,
+            )
+            .expect("timer tool call");
+    });
+    cx.run_until_parked();
+    assert_eq!(thread_status(cx), AgentThreadStatus::Completed);
+
+    // An active background command keeps the sidebar thread status Running (spinner).
+    let cmd_id = acp_v1::ToolCallId::new("tc-bg-cmd");
+    let cmd_meta = acp_v1::Meta::from_iter([(
+        acp_thread::BACKGROUND_TASK_INFO_META_KEY.into(),
+        serde_json::json!({
+            "kind": "command",
+            "task_id": "bg-1",
+            "label": "Build binary",
+            "can_cancel": true
+        }),
+    )]);
+    thread.update(cx, |thread, cx| {
+        thread
+            .handle_session_update(
+                acp_v1::SessionUpdate::ToolCall(
+                    acp_v1::ToolCall::new(cmd_id.clone(), "Build binary")
+                        .kind(acp_v1::ToolKind::Execute)
+                        .status(acp_v1::ToolCallStatus::InProgress)
+                        .meta(cmd_meta),
+                ),
+                cx,
+            )
+            .expect("background command tool call");
+    });
+    cx.run_until_parked();
+    assert_eq!(thread_status(cx), AgentThreadStatus::Running);
+
+    // Completing the background command returns the thread status to Completed.
+    thread.update(cx, |thread, cx| {
+        thread
+            .handle_session_update(
+                acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                    cmd_id.clone(),
+                    acp_v1::ToolCallUpdateFields::new().status(acp_v1::ToolCallStatus::Completed),
+                )),
+                cx,
+            )
+            .expect("complete background command");
+    });
+    cx.run_until_parked();
+    assert_eq!(thread_status(cx), AgentThreadStatus::Completed);
+}
+
+#[gpui::test]
 async fn test_background_thread_completion_triggers_notification(cx: &mut TestAppContext) {
     let project_a = init_test_project_with_agent_panel("/project-a", cx).await;
     let (multi_workspace, cx) =

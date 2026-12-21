@@ -8348,6 +8348,27 @@ impl AcpThread {
         })
     }
 
+    pub fn has_active_background_commands(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            matches!(
+                entry,
+                AgentThreadEntry::ToolCall(call)
+                    if !call.is_subagent()
+                        && call
+                            .background_task_info
+                            .as_ref()
+                            .is_some_and(|info| info.kind == BackgroundTaskKind::Command)
+                        && matches!(
+                            call.status(),
+                            ToolCallStatus::Pending
+                                | ToolCallStatus::WaitingForConfirmation
+                                | ToolCallStatus::InProgress
+                                | ToolCallStatus::Paused
+                        )
+            )
+        })
+    }
+
     pub fn active_background_task_labels(&self, cx: &App) -> Vec<String> {
         self.entries
             .iter()
