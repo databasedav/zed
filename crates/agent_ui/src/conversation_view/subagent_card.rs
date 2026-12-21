@@ -1,6 +1,6 @@
 use acp_thread::{
-    AcpThread, AgentThreadEntry, MessageIdentity, SessionMessage, SessionMessageSide, ToolCall,
-    ToolCallStatus,
+    AcpThread, AgentThreadEntry, MessageIdentity, SessionMessage, SessionMessageSide, ThreadStatus,
+    ToolCall, ToolCallStatus,
 };
 use agent_client_protocol::v2::schema as acp_v2;
 use gpui::{App, Entity, SharedString};
@@ -258,11 +258,24 @@ impl SubagentCardState {
         cx: &App,
     ) -> Self {
         let card = Self::from_tool_call(tool_call, cx);
+        let is_steer = tool_call
+            .subagent_session_info
+            .as_ref()
+            .is_some_and(|info| info.is_steer);
         let Some(SubagentEntries {
             start,
             end: Some(end),
         }) = card.entries
         else {
+            if !is_steer
+                && subagent.is_some_and(|subagent| subagent.status() == ThreadStatus::Generating)
+            {
+                return Self {
+                    status: SubagentStatus::Running,
+                    can_stop: true,
+                    ..card
+                };
+            }
             return card;
         };
         let Some(subagent) = subagent.filter(|subagent| subagent.subagent_association().is_some())

@@ -994,6 +994,40 @@ fn snapshot_open_state(
         });
     }
 
+    // Deduplicate hosted child entries when the same session already exists as its
+    // own top-level `ConversationView` (e.g. `create_thread(as_subagent=true)` also
+    // mounted in its parent's subagent view), preserving active-in-panel state.
+    let mut active_hosted_sessions: HashSet<acp_v2::SessionId> = HashSet::new();
+    let mut top_level_sessions: HashSet<acp_v2::SessionId> = HashSet::new();
+    for record in &thread_records {
+        if let Some(sid) = record.session_id.as_ref() {
+            if record.is_hosted_child {
+                if record.is_active_in_panel {
+                    active_hosted_sessions.insert(sid.clone());
+                }
+            } else {
+                top_level_sessions.insert(sid.clone());
+            }
+        }
+    }
+    thread_records.retain(|record| {
+        !record.is_hosted_child
+            || record
+                .session_id
+                .as_ref()
+                .is_none_or(|sid| !top_level_sessions.contains(sid))
+    });
+    for record in &mut thread_records {
+        if !record.is_hosted_child
+            && record
+                .session_id
+                .as_ref()
+                .is_some_and(|sid| active_hosted_sessions.contains(sid))
+        {
+            record.is_active_in_panel = true;
+        }
+    }
+
     // Roll up running standalone/cross-harness parented child threads into their
     // parent thread's `running_subagents` count without double-counting hosted
     // subagents already captured from `AcpThread::subagents()`.
@@ -5227,5 +5261,117 @@ mod tests {
             .expect("valid native model should succeed");
         assert_eq!(created.model.as_deref(), Some(valid_model.as_str()));
         assert!(created.session_id.is_some());
+    }
+
+    #[gpui::test]
+    async fn test_list_open_threads_deduplicates_top_level_child_mounted_as_subagent(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            ThreadMetadataStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/alpha"), serde_json::json!({ "a.rs": "" }))
+            .await;
+        let project = Project::test(fs, [path!("/alpha").as_ref()], cx).await;
+
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let parent_conn = StubAgentConnection::new();
+        let panel = workspace.update_in(&mut vcx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<AgentPanel>(window, cx);
+            panel
+        });
+        open_thread_with_connection(&panel, parent_conn.clone(), &mut vcx);
+
+        let (parent_thread, parent_session_id) = panel.read_with(cx, |panel, cx| {
+            let cv = panel.active_conversation_view().unwrap().read(cx);
+            let root = cv.root_thread(cx).unwrap();
+            let sid = root.read(cx).session_id().clone();
+            (root, sid)
+        });
+
+        // Create a background parented child thread via `create_thread(as_subagent=true)`.
+        let created = cx
+            .update(|cx| {
+                create_thread(
+                    Some(parent_session_id.clone()),
+                    None,
+                    SiblingThreadRequest {
+                        title: "Mounted Child".into(),
+                        prompt: "Inspect".to_string(),
+                        agent_id: Some("zed".to_string()),
+                        model: None,
+                        effort: None,
+                        workspace_query: None,
+                        use_new_worktree: false,
+                        worktree_name: None,
+                        base_ref: None,
+                        activate: false,
+                        as_subagent: true,
+                        parent_thread_id: None,
+                        report_back: Some(true),
+                    },
+                    cx,
+                )
+            })
+            .await
+            .expect("child thread created");
+        cx.run_until_parked();
+
+        // Also register that exact live child `AcpThread` as a hosted subagent of the parent.
+        let child_thread = panel.read_with(cx, |panel, cx| {
+            panel
+                .conversation_views()
+                .into_iter()
+                .find_map(|view| {
+                    let cv = view.read(cx);
+                    (cv.thread_id.to_key_string() == created.thread_id)
+                        .then(|| cv.root_thread(cx))
+                        .flatten()
+                })
+                .expect("child conversation view must exist")
+        });
+        let child_sid = child_thread.read_with(cx, |thread, _| thread.session_id().clone());
+        parent_thread.update(cx, |parent, cx| {
+            parent.register_subagent(child_thread.clone(), cx);
+        });
+        cx.run_until_parked();
+
+        // `list_open_threads` must report the child session exactly once (no duplicate hosted-child copy).
+        let listed = cx
+            .update(|cx| {
+                list_open_threads(
+                    Some(parent_session_id.clone()),
+                    ListOpenThreadsToolInput::default(),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        match listed {
+            ListOpenThreadsToolOutput::Ok { threads, .. } => {
+                let matching: Vec<_> = threads
+                    .iter()
+                    .filter(|t| t.session_id.as_deref() == Some(child_sid.0.as_ref()))
+                    .collect();
+                assert_eq!(
+                    matching.len(),
+                    1,
+                    "child thread must appear exactly once even when mounted in parent subagents: {matching:?}"
+                );
+            }
+            ListOpenThreadsToolOutput::Error { error } => panic!("unexpected error: {error}"),
+        }
     }
 }

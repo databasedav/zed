@@ -3742,19 +3742,34 @@ impl ConversationView {
         let thread_store = self.thread_store.clone();
         let fallback_work_dirs = work_dirs.clone();
         let fallback_title = provisional_title.clone();
+        let existing_panel_thread = self
+            .workspace
+            .read_with(cx, |workspace, cx| {
+                let panel = workspace.panel::<crate::AgentPanel>(cx)?;
+                panel.read(cx).conversation_views().into_iter().find_map(|view| {
+                    let thread = view.read(cx).root_thread(cx)?;
+                    (thread.read(cx).session_id() == &subagent_id).then_some(thread)
+                })
+            })
+            .ok()
+            .flatten();
         if let Some(connected) = self.as_connected_mut() {
             connected
                 .loading_subagent_sessions
                 .insert(subagent_id.clone());
         }
 
-        let subagent_thread_task = connection.load_session(
-            subagent_id.clone(),
-            self.project.clone(),
-            work_dirs,
-            provisional_title,
-            cx,
-        );
+        let subagent_thread_task = if let Some(existing_thread) = existing_panel_thread {
+            Task::ready(Ok(existing_thread))
+        } else {
+            connection.load_session(
+                subagent_id.clone(),
+                self.project.clone(),
+                work_dirs,
+                provisional_title,
+                cx,
+            )
+        };
 
         let parent_thread = parent_thread.downgrade();
         cx.spawn(async move |this, cx| {
@@ -28854,5 +28869,98 @@ pub(crate) mod tests {
             "unexpected error: {err}"
         );
         assert!(conn.events().is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_running_subagents_drawer_tracks_client_driven_child_thread_and_auto_hides(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let parent_conn = StubAgentConnection::new();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(parent_conn.clone()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+
+        let root_view = active_thread(&conversation_view, cx);
+        let root_thread = root_view.read_with(cx, |view, _| view.thread.clone());
+        let project = conversation_view.read_with(cx, |view, _| view.project.clone());
+
+        let child_conn = Rc::new(StubAgentConnection::new());
+        let finish_tx = child_conn.defer_next_prompt_response();
+        let child_thread = cx
+            .update(|_window, cx| {
+                child_conn
+                    .clone()
+                    .new_session(project.clone(), PathList::default(), cx)
+            })
+            .await
+            .expect("child session");
+        let child_session_id =
+            child_thread.read_with(cx, |thread, _| thread.session_id().0.to_string());
+
+        // Start the child's own client-driven prompt turn.
+        let child_send_task = child_thread.update(cx, |thread, cx| thread.send_raw("audit", cx));
+        cx.run_until_parked();
+        assert_eq!(
+            child_thread.read_with(cx, |thread, _| thread.status()),
+            ThreadStatus::Generating
+        );
+
+        // Parent receives a completed `spawn_agent` tool call pointing to `child_session_id`,
+        // then attaches the live child thread (matching `create_thread(as_subagent=true)`).
+        root_thread.update(cx, |thread, cx| {
+            let meta = acp_v1::Meta::from_iter([
+                ("tool_name".into(), serde_json::json!("spawn_agent")),
+                (
+                    acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
+                    serde_json::json!({
+                        "session_id": child_session_id,
+                        "message_start_index": 0,
+                    }),
+                ),
+            ]);
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new("tc-spawn-child", "Child Reviewer")
+                            .status(acp_v1::ToolCallStatus::Completed)
+                            .meta(meta),
+                    ),
+                    cx,
+                )
+                .expect("spawn_agent tool call");
+            thread.register_subagent(child_thread.clone(), cx);
+        });
+        cx.run_until_parked();
+
+        // Child must remain Generating (no premature green dot) and appear in the Running Subagents drawer.
+        assert_eq!(
+            child_thread.read_with(cx, |thread, _| thread.status()),
+            ThreadStatus::Generating
+        );
+        assert_eq!(
+            root_view.read_with(cx, |view, cx| view.running_subagent_titles(cx)),
+            vec![SharedString::from("Child Reviewer")],
+            "running client-driven child subagent must appear in the Running Subagents drawer"
+        );
+
+        // Once the child finishes its turn, the Running Subagents drawer auto-hides.
+        finish_tx
+            .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+            .expect("release child turn");
+        child_send_task.await.expect("child prompt finishes");
+        cx.run_until_parked();
+
+        assert_eq!(
+            child_thread.read_with(cx, |thread, _| thread.status()),
+            ThreadStatus::Idle
+        );
+        assert!(
+            root_view
+                .read_with(cx, |view, cx| view.running_subagent_titles(cx))
+                .is_empty(),
+            "Running Subagents drawer must auto-hide once the child thread completes"
+        );
     }
 }

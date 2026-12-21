@@ -6415,6 +6415,7 @@ impl AcpThread {
         if self.uses_reported_activity()
             || self.subagent_association.is_some()
             || self.parent_session_id.is_none()
+            || self.running_turn.is_some()
         {
             return;
         }
@@ -32471,5 +32472,86 @@ mod tests {
             assert!(!thread.has_active_background_tasks());
             assert!(thread.active_background_task_labels(cx).is_empty());
         });
+    }
+
+    #[gpui::test]
+    async fn test_register_subagent_preserves_client_driven_running_turn(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let parent_conn = Rc::new(StubAgentConnection::new());
+        let child_conn = Rc::new(StubAgentConnection::new());
+        let finish_tx = child_conn.defer_next_prompt_response();
+
+        let parent = cx
+            .update(|cx| {
+                parent_conn
+                    .clone()
+                    .new_session(project.clone(), PathList::default(), cx)
+            })
+            .await
+            .expect("parent session");
+        let child = cx
+            .update(|cx| {
+                child_conn
+                    .clone()
+                    .new_session(project.clone(), PathList::default(), cx)
+            })
+            .await
+            .expect("child session");
+        let child_session_id = child.read_with(cx, |thread, _| thread.session_id().0.to_string());
+
+        // Start a real client-driven prompt turn on the child thread.
+        let child_send_task = child.update(cx, |thread, cx| thread.send_raw("audit", cx));
+        cx.run_until_parked();
+        assert_eq!(
+            child.read_with(cx, |thread, _| thread.status()),
+            ThreadStatus::Generating
+        );
+
+        // Parent receives a `spawn_agent` tool call that already completed (e.g. `create_thread`
+        // returned immediately after launching the child) with `subagent_session_info`.
+        parent.update(cx, |thread, cx| {
+            let meta = acp_v1::Meta::from_iter([
+                ("tool_name".into(), serde_json::json!("spawn_agent")),
+                (
+                    SUBAGENT_SESSION_INFO_META_KEY.into(),
+                    serde_json::json!({
+                        "session_id": child_session_id,
+                        "message_start_index": 0,
+                    }),
+                ),
+            ]);
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new("tc-spawn-1", "Child Reviewer")
+                            .status(acp_v1::ToolCallStatus::Completed)
+                            .meta(meta),
+                    ),
+                    cx,
+                )
+                .expect("spawn_agent tool call");
+            thread.register_subagent(child.clone(), cx);
+        });
+        cx.run_until_parked();
+
+        // Registering must NOT clobber the child's active client-driven turn back to Idle.
+        assert_eq!(
+            child.read_with(cx, |thread, _| thread.status()),
+            ThreadStatus::Generating
+        );
+        assert!(parent.read_with(cx, |thread, cx| thread.has_running_subagents(cx)));
+
+        // Completing the child turn transitions it cleanly to Idle.
+        finish_tx
+            .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+            .expect("release child turn");
+        child_send_task.await.expect("child prompt completes");
+        cx.run_until_parked();
+        assert_eq!(
+            child.read_with(cx, |thread, _| thread.status()),
+            ThreadStatus::Idle
+        );
+        assert!(!parent.read_with(cx, |thread, cx| thread.has_running_subagents(cx)));
     }
 }
