@@ -16,7 +16,8 @@ use acp_thread::{
 use action_log::ActionLog;
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::{
-    Agent, Client, HandleDispatchFrom, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, Lines,
+    Agent, Client, HandleDispatchFrom, Handled, JsonRpcMessage, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, Lines, UntypedMessage,
     v1::{Builder, ConnectionTo, Responder},
     v2::Builder as V2Builder,
 };
@@ -1097,7 +1098,20 @@ fn client_builder(
             agent_client_protocol::on_receive_notification!(),
         )
         .on_receive_notification(
-            on_notification!(handle_session_notification),
+            {
+                let dispatch_sender = dispatch_sender.clone();
+                async move |message: UntypedMessage, connection: ConnectionTo<Agent>| {
+                    if !acp::SessionNotification::matches_method(message.method()) {
+                        return Ok(Handled::No {
+                            message: (message, connection),
+                            retry: false,
+                        });
+                    }
+                    let notification = parse_v1_session_notification(&message)?;
+                    enqueue_notification(&dispatch_sender, notification, handle_session_notification);
+                    Ok(Handled::Yes)
+                }
+            },
             agent_client_protocol::on_receive_notification!(),
         )
         .on_receive_notification(
@@ -13623,6 +13637,177 @@ exit 7
         });
     }
 
+    #[gpui::test]
+    async fn test_v1_cancelled_background_tasks_clear_drawer_and_apply_terminal_exit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use serde_json::json;
+
+        let (agent_tx, agent_rx) = futures::channel::oneshot::channel();
+        let (connection, project, _, _, _, _, _keep_agent_alive) =
+            connect_fake_agent_with_handle(None, Some(agent_tx), cx).await;
+        let agent = agent_rx.await.expect("agent connection");
+
+        let thread = cx
+            .update(|cx| {
+                connection.clone().new_session(
+                    project,
+                    PathList::new(&[std::path::Path::new("/a")]),
+                    cx,
+                )
+            })
+            .await
+            .expect("new session");
+        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+
+        // Start a background command (with display terminal) and a timer.
+        agent
+            .send_notification(
+                UntypedMessage::new(
+                    "session/update",
+                    json!({
+                        "sessionId": session_id.0.as_ref(),
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tc-bg-cmd",
+                            "title": "Training run",
+                            "kind": "execute",
+                            "status": "in_progress",
+                            "content": [{"type": "terminal", "terminalId": "tc-bg-cmd"}],
+                            "_meta": {
+                                "tool_name": "run_background",
+                                "terminal_info": {"terminal_id": "tc-bg-cmd"},
+                                "background_task_info": {
+                                    "kind": "command",
+                                    "task_id": "bg-1",
+                                    "label": "Training run",
+                                    "can_cancel": true
+                                }
+                            }
+                        }
+                    }),
+                )
+                .expect("bg cmd update"),
+            )
+            .expect("send bg cmd");
+        agent
+            .send_notification(
+                UntypedMessage::new(
+                    "session/update",
+                    json!({
+                        "sessionId": session_id.0.as_ref(),
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tc-bg-timer",
+                            "title": "GPU poll timer",
+                            "kind": "other",
+                            "status": "in_progress",
+                            "_meta": {
+                                "tool_name": "schedule_task",
+                                "background_task_info": {
+                                    "kind": "timer",
+                                    "task_id": "timer-1",
+                                    "label": "GPU poll timer",
+                                    "can_cancel": true
+                                }
+                            }
+                        }
+                    }),
+                )
+                .expect("bg timer update"),
+            )
+            .expect("send bg timer");
+        cx.run_until_parked();
+
+        thread.read_with(cx, |thread, cx| {
+            assert!(thread.has_active_background_tasks());
+            assert_eq!(
+                thread.active_background_task_labels(cx),
+                vec!["Training run".to_string(), "GPU poll timer".to_string()]
+            );
+        });
+
+        // 1. Kill command via raw ACP v1 wire `"status": "cancelled"` + `terminal_exit`.
+        agent
+            .send_notification(
+                UntypedMessage::new(
+                    "session/update",
+                    json!({
+                        "sessionId": session_id.0.as_ref(),
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "tc-bg-cmd",
+                            "title": "Training run",
+                            "status": "cancelled",
+                            "_meta": {
+                                "tool_name": "run_background",
+                                "terminal_info": {"terminal_id": "tc-bg-cmd"},
+                                "terminal_exit": {"terminal_id": "tc-bg-cmd", "exit_code": 130}
+                            }
+                        }
+                    }),
+                )
+                .expect("raw cancelled bg cmd update"),
+            )
+            .expect("send raw cancelled bg cmd");
+        cx.run_until_parked();
+
+        thread.read_with(cx, |thread, cx| {
+            let (_, cmd_call) = thread
+                .tool_call(&acp_v2::ToolCallId::new("tc-bg-cmd"))
+                .expect("bg cmd tool call");
+            assert_eq!(cmd_call.status(), acp_thread::ToolCallStatus::Canceled);
+            let terminal = thread
+                .terminal(acp_v2::TerminalId::new("tc-bg-cmd"))
+                .expect("display terminal");
+            assert_eq!(
+                terminal
+                    .read(cx)
+                    .output()
+                    .and_then(|output| output.exit_status.exit_code),
+                Some(130)
+            );
+            assert!(thread.has_active_background_tasks());
+            assert_eq!(
+                thread.active_background_task_labels(cx),
+                vec!["GPU poll timer".to_string()]
+            );
+        });
+
+        // 2. Cancel timer via spec-valid ACP v1 `"status": "failed"` + `_meta.tool_status = "cancelled"`.
+        agent
+            .send_notification(
+                UntypedMessage::new(
+                    "session/update",
+                    json!({
+                        "sessionId": session_id.0.as_ref(),
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "tc-bg-timer",
+                            "title": "GPU poll timer",
+                            "status": "failed",
+                            "_meta": {
+                                "tool_name": "schedule_task",
+                                "tool_status": "cancelled"
+                            }
+                        }
+                    }),
+                )
+                .expect("meta cancelled bg timer update"),
+            )
+            .expect("send meta cancelled bg timer");
+        cx.run_until_parked();
+
+        thread.read_with(cx, |thread, cx| {
+            let (_, timer_call) = thread
+                .tool_call(&acp_v2::ToolCallId::new("tc-bg-timer"))
+                .expect("bg timer tool call");
+            assert_eq!(timer_call.status(), acp_thread::ToolCallStatus::Canceled);
+            assert!(!thread.has_active_background_tasks());
+            assert!(thread.active_background_task_labels(cx).is_empty());
+        });
+    }
+
     fn release_dropped_entities(cx: &mut gpui::TestAppContext) {
         // Cancelled task futures may own entities until the executor drops them.
         cx.run_until_parked();
@@ -14667,6 +14852,58 @@ fn handle_zed_track_external_edit(
                 .detach_and_log_err(cx);
         })
         .log_err();
+}
+
+fn rich_v1_tool_status_override(
+    params: &serde_json::Value,
+) -> Option<(acp::ToolCallStatus, &'static str)> {
+    let update = params.get("update")?.as_object()?;
+    if !matches!(
+        update.get("sessionUpdate").and_then(|value| value.as_str()),
+        Some("tool_call" | "tool_call_update")
+    ) {
+        return None;
+    }
+    match update.get("status").and_then(|value| value.as_str())? {
+        "cancelled" | "canceled" => Some((acp::ToolCallStatus::Failed, "cancelled")),
+        "paused" => Some((acp::ToolCallStatus::InProgress, "paused")),
+        _ => None,
+    }
+}
+
+fn parse_v1_session_notification(
+    message: &UntypedMessage,
+) -> std::result::Result<acp::SessionNotification, agent_client_protocol::Error> {
+    let mut notification =
+        acp::SessionNotification::parse_message(message.method(), message.params())?;
+
+    // ACP v1's `ToolCallStatus` enum only defines `pending | in_progress | completed | failed`
+    // and uses `DefaultOnError`, so ACP v2 statuses (`cancelled`, `canceled`, `paused`) on the
+    // wire otherwise deserialize silently as `None` (on updates) or `Pending` (on new tool calls).
+    // Preserve them via `_meta.tool_status` so `acp_thread` transitions the tool call cleanly.
+    if let Some((fallback_status, rich_status)) = rich_v1_tool_status_override(message.params()) {
+        match &mut notification.update {
+            acp::SessionUpdate::ToolCall(tool_call) => {
+                tool_call.status = fallback_status;
+                tool_call
+                    .meta
+                    .get_or_insert_with(acp::Meta::new)
+                    .entry(acp_thread::TOOL_STATUS_META_KEY.to_string())
+                    .or_insert_with(|| serde_json::json!(rich_status));
+            }
+            acp::SessionUpdate::ToolCallUpdate(tool_call_update) => {
+                tool_call_update.fields.status = Some(fallback_status);
+                tool_call_update
+                    .meta
+                    .get_or_insert_with(acp::Meta::new)
+                    .entry(acp_thread::TOOL_STATUS_META_KEY.to_string())
+                    .or_insert_with(|| serde_json::json!(rich_status));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(notification)
 }
 
 fn handle_session_notification(

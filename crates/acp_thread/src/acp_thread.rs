@@ -142,6 +142,28 @@ pub fn meta_with_tool_name(tool_name: &str) -> acp_v2::Meta {
     acp_v2::Meta::from_iter([(TOOL_NAME_META_KEY.into(), tool_name.into())])
 }
 
+/// ACP v1 metadata key used to convey tool call statuses not represented in
+/// `acp_v1::ToolCallStatus` (such as `"cancelled"` or `"paused"`).
+pub const TOOL_STATUS_META_KEY: &str = "tool_status";
+
+/// Extracts an ACP v2 tool call status override from tool-call metadata.
+pub fn tool_status_from_meta(meta: &Option<acp_v2::Meta>) -> Option<acp_v2::ToolCallStatus> {
+    let status = meta
+        .as_ref()?
+        .get(TOOL_STATUS_META_KEY)?
+        .as_str()?
+        .trim();
+    match status {
+        "pending" => Some(acp_v2::ToolCallStatus::Pending),
+        "in_progress" => Some(acp_v2::ToolCallStatus::InProgress),
+        "paused" => Some(acp_v2::ToolCallStatus::Paused),
+        "completed" => Some(acp_v2::ToolCallStatus::Completed),
+        "failed" => Some(acp_v2::ToolCallStatus::Failed),
+        "cancelled" | "canceled" => Some(acp_v2::ToolCallStatus::Cancelled),
+        _ => None,
+    }
+}
+
 /// Key used in ACP `AvailableCommand` meta to record which source produced a
 /// slash command, so the completion popup can group commands by category.
 pub const COMMAND_CATEGORY_META_KEY: &str = "command_category";
@@ -1739,13 +1761,21 @@ fn tool_status_from_v1(status: acp_v1::ToolCallStatus) -> Option<acp_v2::ToolCal
     })
 }
 
+fn tool_status_from_v1_with_meta(
+    status: Option<acp_v1::ToolCallStatus>,
+    meta: &Option<acp_v1::Meta>,
+) -> Option<acp_v2::ToolCallStatus> {
+    tool_status_from_meta(meta).or_else(|| status.and_then(tool_status_from_v1))
+}
+
 impl ToolCallPatch {
     fn legacy(fields: acp_v1::ToolCallUpdateFields, meta: Option<acp_v1::Meta>) -> Self {
+        let status = tool_status_from_v1_with_meta(fields.status, &meta);
         Self {
             title: legacy_tool_field(fields.title),
             name: legacy_tool_field(fields.name),
             kind: legacy_tool_field(fields.kind.and_then(tool_kind_from_v1)),
-            status: legacy_tool_field(fields.status.and_then(tool_status_from_v1)),
+            status: legacy_tool_field(status),
             content: legacy_tool_field(fields.content.map(ToolContentPatch::V1)),
             locations: legacy_tool_field(
                 fields
@@ -8546,7 +8576,9 @@ impl AcpThread {
                     && !call.is_background_task()
                     && matches!(
                         call.status(),
-                        ToolCallStatus::Completed | ToolCallStatus::Failed
+                        ToolCallStatus::Completed
+                            | ToolCallStatus::Failed
+                            | ToolCallStatus::Canceled
                     );
                 let subagent_session_id = call
                     .subagent_session_info
@@ -8641,7 +8673,9 @@ impl AcpThread {
         tool_call: acp_v1::ToolCall,
         cx: &mut Context<Self>,
     ) -> Result<(), acp_v1::Error> {
-        let status = ToolCallStatus::from_reported(tool_status_from_v1(tool_call.status).as_ref());
+        let status = ToolCallStatus::from_reported(
+            tool_status_from_v1_with_meta(Some(tool_call.status), &tool_call.meta).as_ref(),
+        );
         if let Some(status) = status {
             self.report_tool_call_completed(status);
         }
@@ -9173,7 +9207,7 @@ impl AcpThread {
         let current_status = self
             .tool_call(&tool_call_id)
             .and_then(|(_, tool_call)| tool_call.permission_status())
-            .or_else(|| tool_call.fields.status.and_then(tool_status_from_v1));
+            .or_else(|| tool_status_from_v1_with_meta(tool_call.fields.status, &tool_call.meta));
         let current_status = ToolCallStatus::from_reported(current_status.as_ref())
             .unwrap_or(ToolCallStatus::Pending);
 
@@ -32260,5 +32294,182 @@ mod tests {
             invisible_worktrees <= MAX_INVISIBLE_EXTERNAL_WORKTREES,
             "expected <= {MAX_INVISIBLE_EXTERNAL_WORKTREES} invisible worktrees, got {invisible_worktrees}"
         );
+    }
+
+    #[gpui::test]
+    async fn test_v1_tool_status_meta_cancelled_clears_background_tasks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let connection = Rc::new(StubAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .new_session(project, PathList::default(), cx)
+            })
+            .await
+            .expect("new session");
+
+        let cmd_id = acp_v1::ToolCallId::new("tc-bg-cmd");
+        let cmd_meta = acp_v1::Meta::from_iter([(
+            BACKGROUND_TASK_INFO_META_KEY.into(),
+            serde_json::json!({
+                "kind": "command",
+                "task_id": "bg-1",
+                "label": "Long GPU job",
+                "started_at_ms": 1_700_000_000_000_u64,
+                "can_cancel": true
+            }),
+        )]);
+        let timer_id = acp_v1::ToolCallId::new("tc-bg-timer");
+        let timer_meta = acp_v1::Meta::from_iter([(
+            BACKGROUND_TASK_INFO_META_KEY.into(),
+            serde_json::json!({
+                "kind": "timer",
+                "task_id": "timer-1",
+                "label": "Poll metrics",
+                "started_at_ms": 1_700_000_000_000_u64,
+                "next_fire_at_ms": 1_700_000_060_000_u64,
+                "can_cancel": true
+            }),
+        )]);
+        let replayed_cancelled_id = acp_v1::ToolCallId::new("tc-bg-replayed-cancelled");
+        let replayed_cancelled_meta = acp_v1::Meta::from_iter([
+            (
+                BACKGROUND_TASK_INFO_META_KEY.into(),
+                serde_json::json!({
+                    "kind": "command",
+                    "task_id": "bg-old",
+                    "label": "Old killed job",
+                    "can_cancel": true
+                }),
+            ),
+            (TOOL_STATUS_META_KEY.into(), serde_json::json!("cancelled")),
+        ]);
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new(cmd_id.clone(), "Long GPU job")
+                            .kind(acp_v1::ToolKind::Execute)
+                            .status(acp_v1::ToolCallStatus::InProgress)
+                            .meta(cmd_meta),
+                    ),
+                    cx,
+                )
+                .expect("start bg command");
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new(timer_id.clone(), "Poll metrics")
+                            .kind(acp_v1::ToolKind::Other)
+                            .status(acp_v1::ToolCallStatus::InProgress)
+                            .meta(timer_meta),
+                    ),
+                    cx,
+                )
+                .expect("start bg timer");
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new(replayed_cancelled_id.clone(), "Old killed job")
+                            .kind(acp_v1::ToolKind::Execute)
+                            .status(acp_v1::ToolCallStatus::Failed)
+                            .meta(replayed_cancelled_meta),
+                    ),
+                    cx,
+                )
+                .expect("replayed cancelled bg command");
+        });
+
+        thread.read_with(cx, |thread, cx| {
+            assert!(thread.has_active_background_tasks());
+            assert_eq!(
+                thread.active_background_task_labels(cx),
+                vec!["Long GPU job".to_string(), "Poll metrics".to_string()]
+            );
+            assert_eq!(
+                thread
+                    .tool_call(&acp_v2::ToolCallId::new("tc-bg-replayed-cancelled"))
+                    .expect("replayed cancelled")
+                    .1
+                    .status(),
+                ToolCallStatus::Canceled
+            );
+        });
+
+        // Cancel command via ACP v1 Failed + `_meta.tool_status = "cancelled"`.
+        thread.update(cx, |thread, cx| {
+            let cancel_meta = acp_v1::Meta::from_iter([(
+                TOOL_STATUS_META_KEY.into(),
+                serde_json::json!("cancelled"),
+            )]);
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCallUpdate(
+                        acp_v1::ToolCallUpdate::new(
+                            cmd_id.clone(),
+                            acp_v1::ToolCallUpdateFields::new()
+                                .status(acp_v1::ToolCallStatus::Failed),
+                        )
+                        .meta(cancel_meta),
+                    ),
+                    cx,
+                )
+                .expect("cancel bg command");
+        });
+
+        thread.read_with(cx, |thread, cx| {
+            assert_eq!(
+                thread
+                    .tool_call(&acp_v2::ToolCallId::new("tc-bg-cmd"))
+                    .expect("bg cmd")
+                    .1
+                    .status(),
+                ToolCallStatus::Canceled
+            );
+            assert!(thread.has_active_background_tasks());
+            assert_eq!(
+                thread.active_background_task_labels(cx),
+                vec!["Poll metrics".to_string()]
+            );
+        });
+
+        // Cancel timer via ACP v1 Failed + `_meta.tool_status = "cancelled"`.
+        thread.update(cx, |thread, cx| {
+            let cancel_meta = acp_v1::Meta::from_iter([(
+                TOOL_STATUS_META_KEY.into(),
+                serde_json::json!("cancelled"),
+            )]);
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCallUpdate(
+                        acp_v1::ToolCallUpdate::new(
+                            timer_id.clone(),
+                            acp_v1::ToolCallUpdateFields::new()
+                                .status(acp_v1::ToolCallStatus::Failed),
+                        )
+                        .meta(cancel_meta),
+                    ),
+                    cx,
+                )
+                .expect("cancel bg timer");
+        });
+
+        thread.read_with(cx, |thread, cx| {
+            assert_eq!(
+                thread
+                    .tool_call(&acp_v2::ToolCallId::new("tc-bg-timer"))
+                    .expect("bg timer")
+                    .1
+                    .status(),
+                ToolCallStatus::Canceled
+            );
+            assert!(!thread.has_active_background_tasks());
+            assert!(thread.active_background_task_labels(cx).is_empty());
+        });
     }
 }
