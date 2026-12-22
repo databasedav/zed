@@ -3742,37 +3742,66 @@ impl ConversationView {
         let thread_store = self.thread_store.clone();
         let fallback_work_dirs = work_dirs.clone();
         let fallback_title = provisional_title.clone();
-        let existing_panel_thread = self
-            .workspace
-            .read_with(cx, |workspace, cx| {
-                let panel = workspace.panel::<crate::AgentPanel>(cx)?;
-                panel.read(cx).conversation_views().into_iter().find_map(|view| {
-                    let thread = view.read(cx).root_thread(cx)?;
-                    (thread.read(cx).session_id() == &subagent_id).then_some(thread)
-                })
-            })
-            .ok()
-            .flatten();
+        let workspace = self.workspace.clone();
+        let self_entity_id = cx.entity_id();
         if let Some(connected) = self.as_connected_mut() {
             connected
                 .loading_subagent_sessions
                 .insert(subagent_id.clone());
         }
 
-        let subagent_thread_task = if let Some(existing_thread) = existing_panel_thread {
-            Task::ready(Ok(existing_thread))
-        } else {
-            connection.load_session(
-                subagent_id.clone(),
-                self.project.clone(),
-                work_dirs,
-                provisional_title,
-                cx,
-            )
-        };
-
         let parent_thread = parent_thread.downgrade();
         cx.spawn(async move |this, cx| {
+            if this.upgrade().is_none() {
+                return anyhow::Ok(());
+            }
+            let already_registered_or_dropped = parent_thread
+                .read_with(cx, |parent_thread, _| {
+                    parent_thread.subagent(&subagent_id).is_some()
+                })
+                .unwrap_or(true);
+            if already_registered_or_dropped {
+                this.update(cx, |this, _| {
+                    if let Some(connected) = this.as_connected_mut() {
+                        connected.loading_subagent_sessions.remove(&subagent_id);
+                    }
+                })
+                .ok();
+                return anyhow::Ok(());
+            }
+
+            // Look up any live sibling panel thread after releasing `self`'s
+            // mutable borrow; `AgentPanel::conversation_views` includes `self`.
+            let subagent_thread_task = cx.update(|cx| {
+                let existing_panel_thread = workspace
+                    .read_with(cx, |workspace, cx| {
+                        let panel = workspace.panel::<crate::AgentPanel>(cx)?;
+                        panel
+                            .read(cx)
+                            .conversation_views()
+                            .into_iter()
+                            .find_map(|view| {
+                                if view.entity_id() == self_entity_id {
+                                    return None;
+                                }
+                                let thread = view.read(cx).root_thread(cx)?;
+                                (thread.read(cx).session_id() == &subagent_id).then_some(thread)
+                            })
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(existing_thread) = existing_panel_thread {
+                    Task::ready(Ok(existing_thread))
+                } else {
+                    connection.load_session(
+                        subagent_id.clone(),
+                        project.clone(),
+                        work_dirs,
+                        provisional_title,
+                        cx,
+                    )
+                }
+            });
             let result = match subagent_thread_task.await {
                 Ok(thread) => Ok(thread),
                 Err(primary_error) if !is_native_parent => {
@@ -28962,5 +28991,161 @@ pub(crate) mod tests {
                 .is_empty(),
             "Running Subagents drawer must auto-hide once the child thread completes"
         );
+    }
+
+    #[gpui::test]
+    async fn test_load_subagent_session_in_agent_panel_avoids_reentrant_read_and_reuses_live_sibling(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            cx.update_flags(true, vec!["agent-v2".to_string()]);
+            agent::ThreadStore::init_global(cx);
+            ThreadMetadataStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+            <dyn Fs>::set_global(fs.clone(), cx);
+        });
+
+        let project = Project::test(fs, [], cx).await;
+        let multi_workspace_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace_handle
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(multi_workspace_handle.into(), cx);
+
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| crate::AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<crate::AgentPanel>(window, cx);
+            panel
+        });
+        cx.run_until_parked();
+
+        // Open a running child thread first so switching to the parent retains it in `AgentPanel`.
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
+        let child_finish_tx = connection.defer_next_prompt_response();
+        panel.update_in(cx, |panel, window, cx| {
+            panel.open_external_thread_with_server(
+                Rc::new(StubAgentServer::new(connection.clone())),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let child_thread = panel
+            .read_with(cx, |panel, cx| panel.active_agent_thread(cx))
+            .expect("child thread should be active");
+        let child_session_id = child_thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let child_send_task = child_thread.update(cx, |thread, cx| thread.send_raw("audit", cx));
+        cx.run_until_parked();
+        assert_eq!(
+            child_thread.read_with(cx, |thread, _| thread.status()),
+            ThreadStatus::Generating
+        );
+
+        // Open the parent thread in the same AgentPanel so `panel.conversation_views()` contains
+        // both the active parent `ConversationView` (first) and the retained child `ConversationView`.
+        panel.update_in(cx, |panel, window, cx| {
+            panel.open_external_thread_with_server(
+                Rc::new(StubAgentServer::new(connection.clone())),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let parent_view = panel
+            .read_with(cx, |panel, _| panel.active_conversation_view().cloned())
+            .expect("parent conversation view should be active");
+        let parent_thread = parent_view
+            .read_with(cx, |view, cx| view.root_thread(cx))
+            .expect("parent root thread");
+        assert_ne!(
+            parent_thread.read_with(cx, |thread, _| thread.session_id().clone()),
+            child_session_id,
+            "parent and child threads should have distinct session IDs"
+        );
+
+        // 1. A tool call referencing a non-open subagent session triggers `load_subagent_session`
+        // while `parent_view` is active in `AgentPanel`; this must not re-entrantly read `self`.
+        let unloaded_subagent_id = acp_v2::SessionId::new("unloaded-subagent");
+        parent_thread.update(cx, |thread, cx| {
+            let meta = acp_v1::Meta::from_iter([
+                ("tool_name".into(), serde_json::json!("spawn_agent")),
+                (
+                    acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
+                    serde_json::json!({
+                        "session_id": unloaded_subagent_id.0.as_ref(),
+                        "message_start_index": 0,
+                    }),
+                ),
+            ]);
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new("tc-unloaded-subagent", "Unloaded Subagent")
+                            .status(acp_v1::ToolCallStatus::Completed)
+                            .meta(meta),
+                    ),
+                    cx,
+                )
+                .expect("unloaded subagent tool call");
+        });
+        cx.run_until_parked();
+
+        assert!(
+            parent_thread
+                .read_with(cx, |thread, _| thread.subagent(&unloaded_subagent_id).is_some()),
+            "referenced subagent not open in panel should be loaded via connection.load_session"
+        );
+
+        // 2. A tool call referencing the retained live sibling thread must reuse that exact
+        // `Entity<AcpThread>` without panicking or losing its active client-driven turn.
+        parent_thread.update(cx, |thread, cx| {
+            let meta = acp_v1::Meta::from_iter([
+                ("tool_name".into(), serde_json::json!("spawn_agent")),
+                (
+                    acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
+                    serde_json::json!({
+                        "session_id": child_session_id.0.as_ref(),
+                        "message_start_index": 0,
+                    }),
+                ),
+            ]);
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new("tc-live-sibling", "Live Sibling")
+                            .status(acp_v1::ToolCallStatus::Completed)
+                            .meta(meta),
+                    ),
+                    cx,
+                )
+                .expect("live sibling tool call");
+        });
+        cx.run_until_parked();
+
+        let attached_sibling = parent_thread
+            .read_with(cx, |thread, _| thread.subagent(&child_session_id).cloned())
+            .expect("live sibling subagent should be attached to parent");
+        assert_eq!(
+            attached_sibling.entity_id(),
+            child_thread.entity_id(),
+            "load_subagent_session should reuse the live sibling AcpThread from AgentPanel"
+        );
+        assert_eq!(
+            attached_sibling.read_with(cx, |thread, _| thread.status()),
+            ThreadStatus::Generating
+        );
+
+        child_finish_tx
+            .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+            .expect("release child turn");
+        child_send_task.await.expect("child prompt completes");
+        cx.run_until_parked();
     }
 }
