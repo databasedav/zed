@@ -1,12 +1,16 @@
 use agent_client_protocol::v2::schema as acp;
 use anyhow::{Context as _, Result, bail};
 use file_icons::FileIcons;
+use gpui::{AsyncApp, Entity};
+use project::{Project, ProjectPath, ResolvedPath};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
+    collections::VecDeque,
     fmt,
     ops::RangeInclusive,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use text::LineEnding;
 use ui::{App, IconName, SharedString};
@@ -14,7 +18,8 @@ use url::Url;
 use urlencoding::decode;
 use util::{
     ResultExt,
-    paths::{PathStyle, PathWithPosition},
+    paths::{PathStyle, PathWithPosition, SanitizedPath},
+    rel_path::{RelPath, RelPathBuf},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Hash)]
@@ -870,6 +875,539 @@ pub fn line_range_suffix(line_range: &RangeInclusive<u32>) -> String {
     } else {
         format!(":{start}-{end}")
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkToValidate {
+    pub url: String,
+    pub line: usize,
+    pub column: usize,
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrokenFileLink {
+    pub url: String,
+    pub line: usize,
+    pub column: usize,
+    pub snippet: String,
+    pub message: String,
+    pub hints: Vec<String>,
+}
+
+enum ClassifiedLinkTarget {
+    Skip,
+    Directory {
+        abs_path: PathBuf,
+        literal_path: Option<PathBuf>,
+    },
+    File {
+        candidates: Vec<PathBuf>,
+        original_fragment: Option<String>,
+        use_file_scheme_hint: bool,
+    },
+}
+
+fn classify_link_for_validation(raw_url: &str, path_style: PathStyle) -> ClassifiedLinkTarget {
+    let trimmed = raw_url.trim();
+    let trimmed = trimmed
+        .strip_prefix('`')
+        .and_then(|inner| inner.strip_suffix('`'))
+        .unwrap_or(trimmed);
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return ClassifiedLinkTarget::Skip;
+    }
+
+    let (without_fragment, original_fragment) = trimmed
+        .split_once('#')
+        .map_or((trimmed, None), |(base, frag)| (base, Some(frag.to_string())));
+
+    if let Ok(mention) = MentionUri::parse_hyperlink(trimmed, path_style) {
+        let literal_abs = MentionUri::parse_hyperlink_literal(trimmed, path_style)
+            .and_then(|literal| literal.abs_path().map(Path::to_path_buf));
+        match mention {
+            MentionUri::Directory { abs_path } => {
+                return ClassifiedLinkTarget::Directory {
+                    abs_path,
+                    literal_path: literal_abs,
+                };
+            }
+            MentionUri::File { abs_path }
+            | MentionUri::Symbol { abs_path, .. }
+            | MentionUri::Selection {
+                abs_path: Some(abs_path),
+                ..
+            }
+            | MentionUri::Skill {
+                skill_file_path: abs_path,
+                ..
+            } => {
+                let mut candidates = vec![abs_path];
+                if let Some(literal) = literal_abs
+                    && !candidates.contains(&literal)
+                {
+                    candidates.push(literal);
+                }
+                return ClassifiedLinkTarget::File {
+                    candidates,
+                    original_fragment,
+                    use_file_scheme_hint: trimmed.starts_with("file://"),
+                };
+            }
+            MentionUri::Fetch { .. }
+            | MentionUri::Thread { .. }
+            | MentionUri::Rule { .. }
+            | MentionUri::Diagnostics { .. }
+            | MentionUri::AgentResponse
+            | MentionUri::TerminalSelection { .. }
+            | MentionUri::GitDiff { .. }
+            | MentionUri::MergeConflict { .. }
+            | MentionUri::PastedImage { .. }
+            | MentionUri::Selection { abs_path: None, .. } => {
+                return ClassifiedLinkTarget::Skip;
+            }
+        }
+    }
+
+    if !path_style.has_root(Path::new(without_fragment))
+        && let Ok(parsed_url) = Url::parse(trimmed)
+        && (!parsed_url.scheme().contains('.')
+            || parsed_url.path().trim_matches(':').is_empty()
+            || !PathWithPosition::parse_str(without_fragment)
+                .path
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(parsed_url.scheme())))
+    {
+        return ClassifiedLinkTarget::Skip;
+    }
+
+    let decoded = decode_path_escapes(without_fragment);
+    let mut candidates = Vec::new();
+    for raw_candidate in std::iter::once(decoded.as_ref())
+        .chain((decoded.as_ref() != without_fragment).then_some(without_fragment))
+    {
+        let normalized = if path_style.is_windows() {
+            PathBuf::from(raw_candidate.replace('\\', "/"))
+        } else {
+            PathBuf::from(raw_candidate)
+        };
+        if !candidates.contains(&normalized) {
+            candidates.push(normalized.clone());
+        }
+        let parsed_position = PathWithPosition::parse_str(&normalized.to_string_lossy());
+        if parsed_position.row.is_some() && !candidates.contains(&parsed_position.path) {
+            candidates.push(parsed_position.path);
+        }
+    }
+
+    if candidates.is_empty() {
+        ClassifiedLinkTarget::Skip
+    } else {
+        ClassifiedLinkTarget::File {
+            candidates,
+            original_fragment,
+            use_file_scheme_hint: false,
+        }
+    }
+}
+
+fn project_has_file_at_path(project: &Project, path: &Path, cx: &App) -> bool {
+    let path_style = project.path_style(cx);
+    let validate_path = |project_path: ProjectPath, relative_path: &str| {
+        if project.get_open_buffer(&project_path, cx).is_none()
+            && !project
+                .entry_for_path(&project_path, cx)
+                .is_some_and(|entry| entry.is_file())
+        {
+            return false;
+        }
+        let Some(worktree) = project.worktree_for_id(project_path.worktree_id, cx) else {
+            return false;
+        };
+        let worktree = worktree.read(cx);
+        let mut prefix = RelPathBuf::new();
+        for component in relative_path.split(path_style.separators_ch()) {
+            match component {
+                "" | "." => {}
+                ".." => {
+                    let Some(entry) = worktree.entry_for_path(&prefix) else {
+                        return false;
+                    };
+                    if !entry.is_dir() || entry.canonical_path.is_some() || !prefix.pop() {
+                        return false;
+                    }
+                }
+                component => {
+                    if prefix.push_component(component).is_err() {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    };
+    let sanitized = SanitizedPath::new(path);
+    let path = sanitized.as_path();
+    if path_style.is_absolute(path) {
+        let Some(project_path) = project.project_path_for_absolute_path(path, cx) else {
+            return false;
+        };
+        let Some(worktree) = project.worktree_for_id(project_path.worktree_id, cx) else {
+            return false;
+        };
+        let root = worktree.read(cx).abs_path();
+        let Some(root_str) = root.to_str() else {
+            return false;
+        };
+        let root_length = root_str.trim_end_matches(path_style.separators_ch()).len();
+        let Some(relative_path) = path
+            .to_str()
+            .and_then(|full| full.get(root_length..))
+            .map(|rest| rest.trim_start_matches(path_style.separators_ch()))
+        else {
+            return false;
+        };
+        validate_path(project_path, relative_path)
+    } else {
+        project.visible_worktrees(cx).any(|worktree| {
+            let worktree = worktree.read(cx);
+            [
+                path.strip_prefix(worktree.root_name().as_std_path()).ok(),
+                Some(path),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|relative_path| {
+                let Ok(rel_path) = RelPath::new(relative_path, path_style) else {
+                    return false;
+                };
+                let Some(relative_str) = relative_path.to_str() else {
+                    return false;
+                };
+                validate_path(
+                    ProjectPath {
+                        worktree_id: worktree.id(),
+                        path: rel_path.into_arc(),
+                    },
+                    relative_str,
+                )
+            })
+        })
+    }
+}
+
+fn expand_local_tilde(path: &Path) -> PathBuf {
+    let Some(path_str) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = path_str.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    path.to_path_buf()
+}
+
+fn find_nearby_file_matches(missing_path: &Path) -> Vec<PathBuf> {
+    const MAX_ANCESTOR_STEPS: usize = 2;
+    const MAX_SEARCH_DEPTH: usize = 3;
+    const MAX_VISITED_ENTRIES: usize = 512;
+    const MAX_SUGGESTIONS: usize = 3;
+    const SKIPPED_DIRS: &[&str] = &[
+        ".git",
+        ".jj",
+        "target",
+        "node_modules",
+        ".venv",
+        "__pycache__",
+        "build",
+        "dist",
+    ];
+
+    let expanded = expand_local_tilde(missing_path);
+    let Some(target_file_name) = expanded.file_name().map(|name| name.to_os_string()) else {
+        return Vec::new();
+    };
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+
+    let mut search_root = None;
+    let mut current_ancestor = expanded.parent();
+    for _ in 0..=MAX_ANCESTOR_STEPS {
+        let Some(dir) = current_ancestor else {
+            break;
+        };
+        if dir.is_dir() {
+            let is_filesystem_root = dir.parent().is_none();
+            let is_home_root = home_dir.as_deref().is_some_and(|home| dir == home);
+            if !is_filesystem_root && !is_home_root {
+                search_root = Some(dir.to_path_buf());
+            }
+            break;
+        }
+        current_ancestor = dir.parent();
+    }
+    let Some(search_root) = search_root else {
+        return Vec::new();
+    };
+
+    let mut queue = VecDeque::new();
+    queue.push_back((search_root, 0usize));
+    let mut visited_entries = 0usize;
+    let mut matches = Vec::new();
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry_result in read_dir {
+            visited_entries += 1;
+            if visited_entries > MAX_VISITED_ENTRIES {
+                return matches;
+            }
+            let Ok(entry) = entry_result else {
+                continue;
+            };
+            let entry_name = entry.file_name();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                if depth < MAX_SEARCH_DEPTH
+                    && !entry_name
+                        .to_str()
+                        .is_some_and(|name| SKIPPED_DIRS.contains(&name))
+                {
+                    queue.push_back((entry.path(), depth + 1));
+                }
+            } else if entry_name == target_file_name {
+                matches.push(entry.path());
+                if matches.len() >= MAX_SUGGESTIONS {
+                    return matches;
+                }
+            }
+        }
+    }
+
+    matches
+}
+
+pub async fn find_broken_file_links(
+    project: Entity<Project>,
+    links: Vec<LinkToValidate>,
+    cx: &mut AsyncApp,
+) -> Vec<BrokenFileLink> {
+    if links.is_empty() {
+        return Vec::new();
+    }
+
+    let (path_style, is_local, worktree_roots): (PathStyle, bool, Vec<(Arc<Path>, PathBuf)>) =
+        project.read_with(cx, |project, cx| {
+            let roots = project
+                .visible_worktrees(cx)
+                .filter_map(|worktree| {
+                    let worktree = worktree.read(cx);
+                    (!worktree.is_single_file())
+                        .then(|| (worktree.abs_path(), worktree.root_name().as_std_path().to_path_buf()))
+                })
+                .collect();
+            (project.path_style(cx), project.is_local(), roots)
+        });
+
+    let mut broken_links = Vec::new();
+    for link in links {
+        match classify_link_for_validation(&link.url, path_style) {
+            ClassifiedLinkTarget::Skip => continue,
+            ClassifiedLinkTarget::Directory {
+                abs_path,
+                literal_path,
+            } => {
+                let mut candidates = vec![abs_path];
+                if let Some(literal) = literal_path
+                    && !candidates.contains(&literal)
+                {
+                    candidates.push(literal);
+                }
+                let mut resolved_dir = false;
+                for candidate in &candidates {
+                    let exists_in_project = project.read_with(cx, |project, cx| {
+                        project
+                            .find_project_path(candidate, cx)
+                            .and_then(|project_path| project.entry_for_path(&project_path, cx))
+                            .is_some_and(|entry| entry.is_dir())
+                    });
+                    if exists_in_project {
+                        resolved_dir = true;
+                        break;
+                    }
+                    if let Some(path_str) = candidate.to_str() {
+                        let resolved = project
+                            .update(cx, |project, cx| project.resolve_abs_path(path_str, cx))
+                            .await;
+                        if matches!(
+                            resolved,
+                            Some(ResolvedPath::AbsPath { is_dir: true, .. })
+                                | Some(ResolvedPath::ProjectPath { is_dir: true, .. })
+                        ) {
+                            resolved_dir = true;
+                            break;
+                        }
+                    }
+                }
+                if !resolved_dir {
+                    broken_links.push(BrokenFileLink {
+                        url: link.url.clone(),
+                        line: link.line,
+                        column: link.column,
+                        snippet: link.snippet,
+                        message: format!(
+                            "broken directory link `{}`: directory does not exist",
+                            link.url
+                        ),
+                        hints: vec![
+                            "verify the exact path on disk before linking, or remove the link and use plain code text"
+                                .to_string(),
+                        ],
+                    });
+                }
+            }
+            ClassifiedLinkTarget::File {
+                candidates,
+                original_fragment,
+                use_file_scheme_hint,
+            } => {
+                let mut resolved_file = false;
+                let mut resolved_as_directory = false;
+                let mut expanded_disk_candidates = Vec::new();
+
+                'candidates: for candidate in &candidates {
+                    if project.read_with(cx, |project, cx| {
+                        project_has_file_at_path(project, candidate, cx)
+                    }) {
+                        resolved_file = true;
+                        break;
+                    }
+
+                    let abs_paths: Vec<PathBuf> =
+                        if path_style.has_root(candidate) || candidate.starts_with("~") {
+                            vec![candidate.clone()]
+                        } else {
+                            worktree_roots
+                                .iter()
+                                .flat_map(|(root, root_name)| {
+                                    [
+                                        candidate.strip_prefix(root_name).ok(),
+                                        Some(candidate.as_path()),
+                                    ]
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(move |rel| {
+                                        (!path_style.has_root(rel))
+                                            .then(|| path_style.join(root, rel))
+                                    })
+                                })
+                                .collect()
+                        };
+
+                    for abs_path in abs_paths {
+                        let Some(path_str) = abs_path.to_str() else {
+                            continue;
+                        };
+                        expanded_disk_candidates.push(abs_path.clone());
+                        let resolve_result = project
+                            .update(cx, |project, cx| {
+                                project.resolve_abs_file_link(path_str, cx)
+                            })
+                            .await;
+                        if matches!(resolve_result, Ok(Some(_))) {
+                            resolved_file = true;
+                            break 'candidates;
+                        }
+                        if !resolved_as_directory {
+                            let resolved_any = project
+                                .update(cx, |project, cx| project.resolve_abs_path(path_str, cx))
+                                .await;
+                            if matches!(
+                                resolved_any,
+                                Some(ResolvedPath::AbsPath { is_dir: true, .. })
+                                    | Some(ResolvedPath::ProjectPath { is_dir: true, .. })
+                            ) {
+                                resolved_as_directory = true;
+                            }
+                        }
+                    }
+                }
+
+                if resolved_file {
+                    continue;
+                }
+
+                let mut hints = Vec::new();
+                if resolved_as_directory {
+                    hints.push(
+                        "add a trailing `/` to link a directory, link a specific file inside it, or use plain code text"
+                            .to_string(),
+                    );
+                } else {
+                    if is_local
+                        && let Some(primary_missing) = expanded_disk_candidates.first().cloned()
+                    {
+                        let nearby_matches = cx
+                            .background_executor()
+                            .spawn(async move {
+                                find_nearby_file_matches(&primary_missing)
+                            })
+                            .await;
+                        for matched_path in nearby_matches {
+                            let formatted = if use_file_scheme_hint {
+                                let mut uri = MentionUri::File {
+                                    abs_path: matched_path,
+                                }
+                                .to_uri();
+                                if let Some(fragment) = &original_fragment {
+                                    uri.set_fragment(Some(fragment));
+                                }
+                                uri.to_string()
+                            } else if let Some(fragment) = &original_fragment {
+                                format!("{}#{fragment}", matched_path.display())
+                            } else {
+                                matched_path.display().to_string()
+                            };
+                            hints.push(format!("did you mean: {formatted}"));
+                        }
+                    }
+                    if hints.is_empty() {
+                        hints.push(
+                            "verify the exact path on disk before linking, or remove the link and use plain code text if no file exists"
+                                .to_string(),
+                        );
+                    }
+                }
+
+                let message = if resolved_as_directory {
+                    format!(
+                        "broken file link `{}`: target is a directory, not a file",
+                        link.url
+                    )
+                } else {
+                    format!(
+                        "broken file link `{}`: file does not exist on disk",
+                        link.url
+                    )
+                };
+
+                broken_links.push(BrokenFileLink {
+                    url: link.url,
+                    line: link.line,
+                    column: link.column,
+                    snippet: link.snippet,
+                    message,
+                    hints,
+                });
+            }
+        }
+    }
+
+    broken_links
 }
 
 #[cfg(test)]
@@ -1837,5 +2375,152 @@ mod tests {
                 format!("[@{expected_link_name}]({})", uri.to_uri())
             );
         }
+    }
+
+    #[test]
+    fn test_find_nearby_file_matches_discovers_nested_file() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let base_dir = temp_dir.path().join("holdout_4859").join("m2_vk");
+        let nested_dir = base_dir.join("views_1to1");
+        std::fs::create_dir_all(&nested_dir).expect("create views_1to1");
+        let real_png = nested_dir.join("provenance_4x_features.png");
+        std::fs::write(&real_png, b"png").expect("write png");
+
+        let missing = base_dir.join("provenance_4x_features.png");
+        let matches = find_nearby_file_matches(&missing);
+        assert_eq!(matches, vec![real_png]);
+    }
+
+    #[gpui::test]
+    async fn test_find_broken_file_links_validates_project_and_external_links(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            settings::init(cx);
+        });
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            "/workspace",
+            serde_json::json!({
+                "src": {
+                    "main.rs": "fn main() {}\n"
+                }
+            }),
+        )
+        .await;
+        fs.insert_tree(
+            "/external/m2_vk",
+            serde_json::json!({
+                "views_1to1": {
+                    "provenance_4x_features.png": "png"
+                }
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [Path::new("/workspace")], cx).await;
+
+        let valid_external = MentionUri::File {
+            abs_path: PathBuf::from("/external/m2_vk/views_1to1/provenance_4x_features.png"),
+        }
+        .to_uri()
+        .to_string();
+        let missing_external = MentionUri::File {
+            abs_path: PathBuf::from("/external/m2_vk/provenance_4x_features.png"),
+        }
+        .to_uri()
+        .to_string();
+        let dir_without_slash = MentionUri::File {
+            abs_path: PathBuf::from("/external/m2_vk/views_1to1"),
+        }
+        .to_uri()
+        .to_string();
+        let dir_with_slash = MentionUri::Directory {
+            abs_path: PathBuf::from("/external/m2_vk/views_1to1"),
+        }
+        .to_uri()
+        .to_string();
+        let missing_dir = MentionUri::Directory {
+            abs_path: PathBuf::from("/external/m2_vk/does_not_exist"),
+        }
+        .to_uri()
+        .to_string();
+
+        let links = vec![
+            LinkToValidate {
+                url: valid_external,
+                line: 1,
+                column: 1,
+                snippet: "valid external png".to_string(),
+            },
+            LinkToValidate {
+                url: "src/main.rs#L1".to_string(),
+                line: 2,
+                column: 1,
+                snippet: "valid relative".to_string(),
+            },
+            LinkToValidate {
+                url: "https://example.com/nope".to_string(),
+                line: 3,
+                column: 1,
+                snippet: "external https".to_string(),
+            },
+            LinkToValidate {
+                url: "zed:///agent/thread/abc".to_string(),
+                line: 4,
+                column: 1,
+                snippet: "thread link".to_string(),
+            },
+            LinkToValidate {
+                url: dir_with_slash,
+                line: 5,
+                column: 1,
+                snippet: "existing dir with slash".to_string(),
+            },
+            LinkToValidate {
+                url: missing_external.clone(),
+                line: 6,
+                column: 1,
+                snippet: "missing png".to_string(),
+            },
+            LinkToValidate {
+                url: dir_without_slash.clone(),
+                line: 7,
+                column: 1,
+                snippet: "dir without slash".to_string(),
+            },
+            LinkToValidate {
+                url: missing_dir.clone(),
+                line: 8,
+                column: 1,
+                snippet: "missing dir".to_string(),
+            },
+        ];
+
+        let broken = cx
+            .spawn({
+                let project = project.clone();
+                async move |mut cx| find_broken_file_links(project, links, &mut cx).await
+            })
+            .await;
+
+        assert_eq!(broken.len(), 3, "expected 3 broken links, got: {broken:?}");
+        assert_eq!(broken[0].url, missing_external);
+        assert!(
+            broken[0].message.contains("does not exist"),
+            "unexpected message: {}",
+            broken[0].message
+        );
+        assert_eq!(broken[1].url, dir_without_slash);
+        assert!(
+            broken[1].message.contains("is a directory"),
+            "expected directory diagnostic, got: {}",
+            broken[1].message
+        );
+        assert_eq!(broken[2].url, missing_dir);
+        assert!(
+            broken[2].message.contains("directory does not exist"),
+            "expected missing directory diagnostic, got: {}",
+            broken[2].message
+        );
     }
 }

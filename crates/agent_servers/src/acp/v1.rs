@@ -14373,39 +14373,75 @@ fn handle_zed_validate_typst(
         Err(e) => return respond_err(responder, e),
     };
 
-    let raw_diagnostics = typst_render::validate_typst_document(&args.text);
-    let valid = raw_diagnostics.is_empty();
-    let formatted_errors = if valid {
-        String::new()
-    } else {
-        typst_render::format_typst_diagnostics(&raw_diagnostics)
-    };
-    let diagnostics = raw_diagnostics
+    let report = typst_render::validate_typst_document_with_links(&args.text);
+    let mut raw_diagnostics = report.diagnostics;
+    let link_inputs: Vec<acp_thread::LinkToValidate> = report
+        .links
         .into_iter()
-        .map(|diag| ZedTypstDiagnostic {
-            line: diag.line,
-            column: diag.column,
-            snippet: diag.snippet,
-            message: diag.message,
-            hints: diag.hints,
+        .map(|link| acp_thread::LinkToValidate {
+            url: link.url,
+            line: link.line,
+            column: link.column,
+            snippet: link.snippet,
         })
         .collect();
 
-    if !valid && args.discard_if_invalid {
-        thread
-            .update(cx, |thread, cx| {
-                thread.discard_last_assistant_response(cx);
-            })
-            .ok();
-    }
+    let project = thread
+        .read_with(cx, |thread, _| thread.project().clone())
+        .ok();
+    let discard_if_invalid = args.discard_if_invalid;
 
-    responder
-        .respond(ZedValidateTypstResponse {
-            valid,
-            diagnostics,
-            formatted_errors,
-        })
-        .log_err();
+    cx.spawn(async move |cx| {
+        if let Some(project) = project
+            && !link_inputs.is_empty()
+        {
+            let broken_links =
+                acp_thread::find_broken_file_links(project, link_inputs, cx).await;
+            for broken in broken_links {
+                raw_diagnostics.push(typst_render::TypstCompileDiagnostic {
+                    line: broken.line,
+                    column: broken.column,
+                    snippet: broken.snippet,
+                    message: broken.message,
+                    hints: broken.hints,
+                });
+            }
+        }
+
+        let valid = raw_diagnostics.is_empty();
+        let formatted_errors = if valid {
+            String::new()
+        } else {
+            typst_render::format_typst_diagnostics(&raw_diagnostics)
+        };
+        let diagnostics = raw_diagnostics
+            .into_iter()
+            .map(|diag| ZedTypstDiagnostic {
+                line: diag.line,
+                column: diag.column,
+                snippet: diag.snippet,
+                message: diag.message,
+                hints: diag.hints,
+            })
+            .collect();
+
+        if !valid && discard_if_invalid {
+            thread
+                .update(cx, |thread, cx| {
+                    thread.discard_last_assistant_response(cx);
+                })
+                .ok();
+        }
+
+        responder
+            .respond(ZedValidateTypstResponse {
+                valid,
+                diagnostics,
+                formatted_errors,
+            })
+            .log_err();
+    })
+    .detach();
 }
 
 fn native_subagent_bridge(

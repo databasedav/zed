@@ -34,7 +34,8 @@ mod unicode_confusables;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use ::ui::IconName;
+use ::ui::{Color, Icon, IconName, IconSize};
+use notifications::status_toast::StatusToast;
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_settings::{AgentProfileId, AgentSettings};
 use anyhow::Context as _;
@@ -246,6 +247,26 @@ pub(crate) fn open_abs_path_at_point(
                     log::warn!(
                         "Could not resolve agent file link to {abs_path:?}: no matching file"
                     );
+                    let display_name = abs_path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| abs_path.display().to_string());
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            let toast = StatusToast::new(
+                                format!("Could not open file `{display_name}`: file not found"),
+                                cx,
+                                |this, _cx| {
+                                    this.icon(
+                                        Icon::new(IconName::Warning)
+                                            .size(IconSize::Small)
+                                            .color(Color::Warning),
+                                    )
+                                },
+                            );
+                            workspace.toggle_status_toast(toast, cx);
+                        })
+                        .ok();
                     return Ok(());
                 };
                 workspace

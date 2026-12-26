@@ -21660,6 +21660,22 @@ pub(crate) fn open_link(
                         log::warn!(
                             "Could not resolve agent file link {url:?} against project roots {roots:?}: {details}"
                         );
+                        workspace
+                            .update(cx, |workspace, cx| {
+                                let toast = StatusToast::new(
+                                    format!("Could not open link `{url}`: file not found"),
+                                    cx,
+                                    |this, _cx| {
+                                        this.icon(
+                                            Icon::new(IconName::Warning)
+                                                .size(IconSize::Small)
+                                                .color(Color::Warning),
+                                        )
+                                    },
+                                );
+                                workspace.toggle_status_toast(toast, cx);
+                            })
+                            .ok();
                         return anyhow::Ok(());
                     };
                     let Some(task) = workspace
@@ -21733,17 +21749,60 @@ pub(crate) fn open_link(
             }
             MentionUri::PastedImage { .. } => {}
             MentionUri::Directory { abs_path } => {
-                let project = workspace.project();
-                let Some(entry_id) = project.update(cx, |project, cx| {
-                    let path = project.find_project_path(abs_path, cx)?;
+                let project = workspace.project().clone();
+                let entry_id = project.update(cx, |project, cx| {
+                    let path = project.find_project_path(&abs_path, cx)?;
                     project.entry_for_path(&path, cx).map(|entry| entry.id)
-                }) else {
-                    return;
-                };
-
-                project.update(cx, |_, cx| {
-                    cx.emit(project::Event::RevealInProjectPanel(entry_id));
                 });
+                if let Some(entry_id) = entry_id {
+                    project.update(cx, |_, cx| {
+                        cx.emit(project::Event::RevealInProjectPanel(entry_id));
+                    });
+                } else {
+                    let workspace_weak = cx.weak_entity();
+                    let is_local = project.read(cx).is_local();
+                    let path_str = abs_path.to_string_lossy().into_owned();
+                    let resolve_task =
+                        project.update(cx, |project, cx| project.resolve_abs_path(&path_str, cx));
+                    window
+                        .spawn(cx, async move |cx| {
+                            let resolved = resolve_task.await;
+                            if is_local
+                                && matches!(
+                                    resolved,
+                                    Some(project::ResolvedPath::AbsPath { is_dir: true, .. })
+                                        | Some(project::ResolvedPath::ProjectPath {
+                                            is_dir: true,
+                                            ..
+                                        })
+                                )
+                            {
+                                cx.update(|_window, cx| cx.reveal_path(&abs_path)).ok();
+                            } else {
+                                workspace_weak
+                                    .update(cx, |workspace, cx| {
+                                        let toast = StatusToast::new(
+                                            format!(
+                                                "Could not open directory `{}`: not found",
+                                                abs_path.display()
+                                            ),
+                                            cx,
+                                            |this, _cx| {
+                                                this.icon(
+                                                    Icon::new(IconName::Warning)
+                                                        .size(IconSize::Small)
+                                                        .color(Color::Warning),
+                                                )
+                                            },
+                                        );
+                                        workspace.toggle_status_toast(toast, cx);
+                                    })
+                                    .ok();
+                            }
+                            anyhow::Ok(())
+                        })
+                        .detach_and_log_err(cx);
+                }
             }
             MentionUri::Symbol {
                 abs_path: path,

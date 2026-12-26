@@ -3,9 +3,10 @@ mod preprocess;
 mod world;
 
 pub use element::{
-    CompiledTypstLayout, PreparedTypstSegment, TypstCompileDiagnostic, TypstFrameElement,
-    TypstGlyphCluster, TypstLinkRegion, format_typst_diagnostics, try_extract_rounded_rect_quad,
-    validate_typst_document,
+    CompiledTypstLayout, ExtractedTypstLink, PreparedTypstSegment, TypstCompileDiagnostic,
+    TypstFrameElement, TypstGlyphCluster, TypstLinkRegion, TypstValidationReport,
+    format_typst_diagnostics, try_extract_rounded_rect_quad, validate_typst_document,
+    validate_typst_document_with_links,
 };
 pub use preprocess::{
     OffsetMap, TypstCodeBlock, TypstDocumentSegment, TypstInlineCodeSpan, convert_math_to_typst,
@@ -1473,5 +1474,37 @@ and math $f(x) = x^2 + 1$ with $x >= 0$.\n\n\
             "invalid trailing block should fall back to escaped plain text, got {:?}",
             salvaged.rendered_text()
         );
+    }
+
+    #[test]
+    fn validate_typst_document_with_links_extracts_clickable_links_and_ignores_code() {
+        let source = concat!(
+            "= Renders\n\n",
+            "See #link(\"file:///tmp/real_a.png\")[A] and [B](file:///tmp/real_b.png#L10).\n",
+            "Plain inline code path: `file:///tmp/plain_code.png`.\n",
+            "Unwrapped backticked link: `#link(\"file:///tmp/backticked_link.png\")[C]`.\n",
+            "External link: #link(\"https://example.com\")[Example].\n\n",
+            "```typst\n",
+            "#link(\"file:///tmp/in_fence.png\")[Ignored]\n",
+            "```\n",
+        );
+        let report = validate_typst_document_with_links(source);
+        assert!(
+            report.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            report.diagnostics
+        );
+        let urls: Vec<&str> = report.links.iter().map(|link| link.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "file:///tmp/real_a.png",
+                "file:///tmp/real_b.png#L10",
+                "file:///tmp/backticked_link.png",
+                "https://example.com",
+            ]
+        );
+        assert_eq!(report.links[0].line, 3);
+        assert!(report.links[0].snippet.contains("real_a.png"));
     }
 }

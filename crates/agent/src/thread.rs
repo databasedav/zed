@@ -4237,7 +4237,7 @@ impl Thread {
                 }
                 if end_turn && !has_ready_subagent_results {
                     if typst_repair_attempts < MAX_TYPST_REPAIR_ATTEMPTS {
-                        let maybe_invalid_draft = this.read_with(cx, |this, _| {
+                        let maybe_validation_input = this.read_with(cx, |this, _| {
                             if !this.validate_typst_output {
                                 return None;
                             }
@@ -4256,13 +4256,46 @@ impl Thread {
                             if combined_text.trim().is_empty() {
                                 return None;
                             }
-                            let diagnostics = typst_render::validate_typst_document(&combined_text);
-                            if diagnostics.is_empty() {
-                                None
-                            } else {
-                                Some(typst_render::format_typst_diagnostics(&diagnostics))
-                            }
+                            Some((combined_text, this.project.clone()))
                         })?;
+
+                        let maybe_invalid_draft =
+                            if let Some((combined_text, project)) = maybe_validation_input {
+                                let report =
+                                    typst_render::validate_typst_document_with_links(&combined_text);
+                                let mut diagnostics = report.diagnostics;
+                                if !report.links.is_empty() {
+                                    let link_inputs = report
+                                        .links
+                                        .into_iter()
+                                        .map(|link| acp_thread::LinkToValidate {
+                                            url: link.url,
+                                            line: link.line,
+                                            column: link.column,
+                                            snippet: link.snippet,
+                                        })
+                                        .collect();
+                                    let broken_links =
+                                        acp_thread::find_broken_file_links(project, link_inputs, cx)
+                                            .await;
+                                    for broken in broken_links {
+                                        diagnostics.push(typst_render::TypstCompileDiagnostic {
+                                            line: broken.line,
+                                            column: broken.column,
+                                            snippet: broken.snippet,
+                                            message: broken.message,
+                                            hints: broken.hints,
+                                        });
+                                    }
+                                }
+                                if diagnostics.is_empty() {
+                                    None
+                                } else {
+                                    Some(typst_render::format_typst_diagnostics(&diagnostics))
+                                }
+                            } else {
+                                None
+                            };
 
                         if let Some(formatted_errors) = maybe_invalid_draft {
                             typst_repair_attempts += 1;
@@ -11757,6 +11790,78 @@ mod tests {
             }
         });
     }
+
+    #[gpui::test]
+    async fn test_broken_file_link_self_repairs_and_discards_draft(cx: &mut TestAppContext) {
+        let (thread, _unused_stream, fake) = setup_thread_for_test(cx).await;
+        let model = cx.update(|cx| {
+            let model = fake.model("fake");
+            thread.update(cx, |thread, cx| {
+                thread.set_model(model.clone(), cx);
+                thread.set_validate_typst_output(true);
+            });
+            model
+        });
+
+        let mut events_rx = cx.update(|cx| {
+            thread.update(cx, |thread, cx| {
+                thread
+                    .send(
+                        ClientUserMessageId::new(),
+                        vec![UserMessageContent::Text("Link the render".to_string())],
+                        cx,
+                    )
+                    .expect("send user prompt")
+            })
+        });
+        cx.run_until_parked();
+
+        // Attempt 1: syntactically valid Typst, but links to a non-existent file.
+        fake.send_last_text(
+            &model,
+            "See #link(\"file:///nonexistent_dir_xyz/missing_render.png\")[missing render].",
+        );
+        fake.end_last(&model);
+        cx.run_until_parked();
+
+        let repair_request = fake
+            .pending_completions()
+            .into_iter()
+            .last()
+            .expect("expected repair completion request for broken file link");
+        let last_req_text = repair_request
+            .messages
+            .last()
+            .expect("repair user message")
+            .string_contents();
+        assert!(
+            last_req_text.contains("broken file link"),
+            "expected broken file link diagnostic in repair prompt, got: {last_req_text}"
+        );
+
+        // Attempt 2: repaired reply without the broken link.
+        fake.send_last_text(&model, "Render not generated yet (`missing_render.png`).");
+        fake.end_last(&model);
+        cx.run_until_parked();
+
+        let mut saw_discard = false;
+        let mut final_texts = Vec::new();
+        while let Ok(Ok(event)) = events_rx.try_recv() {
+            match event {
+                ThreadEvent::AgentText(text) => final_texts.push(text),
+                ThreadEvent::DiscardLastAssistantMessage => {
+                    saw_discard = true;
+                    final_texts.clear();
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_discard, "expected broken-link draft to be discarded");
+        assert_eq!(
+            final_texts.concat(),
+            "Render not generated yet (`missing_render.png`)."
+        );
+    }
 }
 
 fn format_typst_repair_prompt(
@@ -11766,11 +11871,12 @@ fn format_typst_repair_prompt(
 ) -> String {
     format!(
         "<typst_compile_error attempt=\"{attempt}\" max_attempts=\"{max_attempts}\">\n\
-Your previous response failed to compile in Zed's native Typst renderer with the following compiler diagnostic(s):\n\n\
+Your previous response failed Zed's Typst and link validation with the following diagnostic(s):\n\n\
 {formatted_errors}\n\n\
-Re-emit your complete, self-contained response in valid Typst so it compiles cleanly \
-(the failed draft has been discarded from the user's transcript—do not apologize or mention this compiler check; output only the corrected final response).\n\
+Re-emit your complete, self-contained response in valid Typst with working links \
+(the failed draft has been discarded from the user's transcript—do not apologize or mention this validation check; output only the corrected final response).\n\
 Common fixes:\n\
+- Fix every broken file link to point to an existing file on disk (use any `did you mean:` suggestion, verify the exact path with a tool, or remove the link and use plain code text if no file exists).\n\
 - Escape prose currency dollar signs as `\\$` (e.g. `\\$100`), never inside backticks.\n\
 - Close every `#table(...)`, `[...]`, `{{...}}`, `(...)`, `$...$`, `` `...` ``, and fenced ```` ``` ```` block, and keep all delimiters balanced inside each `#table(...)` cell.\n\
 - Inside `$...$` math, quote multi-letter words (`\"bone\"`, `\"Hz\"`) or use valid Typst math/symbol names (`degree`, `times`, `approx`, `plus.minus`, `<=`, `>=`, `!=`, `->`, `<->`)—never backslash-stripped LaTeX macros.\n\

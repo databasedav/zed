@@ -461,9 +461,27 @@ pub struct TypstCompileDiagnostic {
     pub hints: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractedTypstLink {
+    pub url: String,
+    pub line: usize,
+    pub column: usize,
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct TypstValidationReport {
+    pub diagnostics: Vec<TypstCompileDiagnostic>,
+    pub links: Vec<ExtractedTypstLink>,
+}
+
 pub fn validate_typst_document(source: &str) -> Vec<TypstCompileDiagnostic> {
+    validate_typst_document_with_links(source).diagnostics
+}
+
+pub fn validate_typst_document_with_links(source: &str) -> TypstValidationReport {
     if source.trim().is_empty() {
-        return Vec::new();
+        return TypstValidationReport::default();
     }
 
     let segments = segment_typst_document(source);
@@ -479,6 +497,8 @@ pub fn validate_typst_document(source: &str) -> Vec<TypstCompileDiagnostic> {
     let font_catalog = TypstFontCatalog::base();
     let empty_links = HashMap::default();
     let mut diagnostics_out = Vec::new();
+    let mut links_out = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
 
     for segment in segments {
         match segment {
@@ -507,7 +527,7 @@ pub fn validate_typst_document(source: &str) -> Vec<TypstCompileDiagnostic> {
                 }
                 let (normalized, offset_map) =
                     preprocess_typst_segment_strict(raw_segment, source_range.start, &empty_links);
-                collect_segment_diagnostics(
+                collect_segment_diagnostics_and_links(
                     source,
                     &source_range,
                     &normalized,
@@ -516,13 +536,18 @@ pub fn validate_typst_document(source: &str) -> Vec<TypstCompileDiagnostic> {
                     builtin_preamble.as_deref(),
                     &font_catalog,
                     &mut diagnostics_out,
+                    &mut links_out,
+                    &mut seen_urls,
                 );
             }
         }
     }
 
     typst::comemo::evict(30);
-    diagnostics_out
+    TypstValidationReport {
+        diagnostics: diagnostics_out,
+        links: links_out,
+    }
 }
 
 pub fn format_typst_diagnostics(diagnostics: &[TypstCompileDiagnostic]) -> String {
@@ -553,7 +578,19 @@ pub fn format_typst_diagnostics(diagnostics: &[TypstCompileDiagnostic]) -> Strin
     out.trim_end().to_string()
 }
 
-fn collect_segment_diagnostics(
+fn collect_frame_link_urls(frame: &Frame, urls: &mut Vec<String>) {
+    for (_, item) in frame.items() {
+        match item {
+            FrameItem::Group(group) => collect_frame_link_urls(&group.frame, urls),
+            FrameItem::Link(Destination::Url(url), _) => {
+                urls.push(url.as_str().to_string());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_segment_diagnostics_and_links(
     full_source: &str,
     source_range: &Range<usize>,
     normalized_typst: &str,
@@ -562,13 +599,39 @@ fn collect_segment_diagnostics(
     fallback_builtin_preamble: Option<&str>,
     font_catalog: &Arc<TypstFontCatalog>,
     diagnostics_out: &mut Vec<TypstCompileDiagnostic>,
+    links_out: &mut Vec<ExtractedTypstLink>,
+    seen_urls: &mut std::collections::HashSet<String>,
 ) {
     let Ok(world) = ZedTypstWorld::new(preamble, normalized_typst, font_catalog.clone()) else {
         return;
     };
     let warned = typst::compile::<PagedDocument>(&world);
-    let Err(diags) = warned.output else {
-        return;
+    let diags = match warned.output {
+        Ok(document) => {
+            let mut raw_urls = Vec::new();
+            for page in document.pages() {
+                collect_frame_link_urls(&page.frame, &mut raw_urls);
+            }
+            let segment_slice = full_source.get(source_range.clone()).unwrap_or("");
+            for url in raw_urls {
+                if !seen_urls.insert(url.clone()) {
+                    continue;
+                }
+                let offset = segment_slice
+                    .find(url.as_str())
+                    .map(|rel| source_range.start + rel)
+                    .unwrap_or(source_range.start);
+                let (line, column, snippet) = source_line_col_and_snippet(full_source, offset);
+                links_out.push(ExtractedTypstLink {
+                    url,
+                    line,
+                    column,
+                    snippet,
+                });
+            }
+            return;
+        }
+        Err(diags) => diags,
     };
 
     if let Some(builtin_preamble) = fallback_builtin_preamble {
@@ -578,7 +641,7 @@ fn collect_segment_diagnostics(
                 .is_some_and(|range| range.start < world.preamble_byte_len())
         });
         if has_preamble_error {
-            collect_segment_diagnostics(
+            collect_segment_diagnostics_and_links(
                 full_source,
                 source_range,
                 normalized_typst,
@@ -587,6 +650,8 @@ fn collect_segment_diagnostics(
                 None,
                 font_catalog,
                 diagnostics_out,
+                links_out,
+                seen_urls,
             );
             return;
         }
